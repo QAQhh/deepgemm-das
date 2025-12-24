@@ -1,0 +1,26 @@
+#define M_GROUP_GEMM_NT_CONTIGUOUS_PYBIND \
+    m.def("m_grouped_w8a8_gemm_nt_nopad_contiguous", &deepgemm::m_grouped_w8a8_gemm_nt_nopad_contiguous, "m_grouped_w8a8_gemm_nt_nopad_contiguous", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("m_indices"), \
+        py::arg("token_per_expert")); \
+    m.def("m_grouped_w8a8_gemm_nt_contiguous", &deepgemm::m_grouped_w8a8_gemm_nt_contiguous, "m_grouped_w8a8_gemm_nt_contiguous", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("m_indices"), \
+        py::arg("mode")); \
+    m.def("m_grouped_w16a16_gemm_nt_contiguous", &deepgemm::m_grouped_w16a16_gemm_nt_contiguous, "m_grouped_w16a16_gemm_nt_contiguous", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("m_indices"), \
+        py::arg("mode"));
+    
