@@ -58,4 +58,16 @@
         py::arg("output"), \
         py::arg("masked_m"), \
         py::arg("expected_m_per_group"), \
-        py::arg("mode")); 
+        py::arg("mode"));   
+#define MQA_LOGITS_PYBIND \
+    m.def("mqa_logits", &deepgemm::mqa_logits, "mqa_logits", \
+        py::arg("Q"), \
+        py::arg("K"), \
+        py::arg("Weights"), \
+        py::arg("KS"), \
+        py::arg("KE"), \
+        py::arg("q_seq_len"), \
+        py::arg("kv_seq_len"), \
+        py::arg("num_heads"), \
+        py::arg("head_dim"), \
+        py::arg("clean_logits")); 
