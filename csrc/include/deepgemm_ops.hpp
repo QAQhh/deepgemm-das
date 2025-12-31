@@ -22,7 +22,15 @@
         py::arg("a_scale"), \
         py::arg("b_scale"), \
         py::arg("m_indices"), \
-        py::arg("mode")); 
+        py::arg("mode"));  \
+    m.def("m_grouped_fp8_gemm_nt_contiguous", &deepgemm::m_grouped_fp8_gemm_nt_contiguous, "m_grouped_fp8_gemm_nt_contiguous", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("m_indices"), \
+        py::arg("mode"));  
     
 #define M_GROUP_GEMM_NT_MASKED_PYBIND \
     m.def("m_grouped_marlin_w4a8_gemm_nt_masked", &deepgemm::m_grouped_marlin_w4a8_gemm_nt_masked, "m_grouped_marlin_w4a8_gemm_nt_masked", \

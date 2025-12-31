@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "aiter_hip_common.h"
+#include "asm_m_grouped_w16a16_gemm_nt_contiguous.h"
 
 using half_t  = __half;
 using bhalf_t = __hip_bfloat16;
