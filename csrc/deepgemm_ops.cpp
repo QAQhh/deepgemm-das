@@ -5,6 +5,7 @@
 #include "m_grouped_gemm_nt_masked.h"
 #include "mqa_logits.h"
 #include "paged_mqa_logits.h"
+#include "gemm.h"
 #include <torch/extension.h>
 
 #include "deepgemm_ops.hpp"
@@ -15,4 +16,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     M_GROUP_GEMM_NT_MASKED_PYBIND;
     MQA_LOGITS_PYBIND;
     PAGED_MQA_LOGITS_PYBIND;
+    GEMM_NT;
 }

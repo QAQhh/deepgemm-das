@@ -5,7 +5,7 @@ import math
 import torch
 import triton
 from typing import Type
-from deepgemm import m_grouped_f8_gemm_nt_contiguous
+from deepgemm import m_grouped_fp8_gemm_nt_contiguous
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
 
 
@@ -116,7 +116,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, test_iters=100, acc_check=Tr
             w = torch.stack(bm_f8, dim=0)
             b = [w, b_scale]
             for _ in range(1):
-                m_grouped_f8_gemm_nt_contiguous(a, b, d, m_indices)
+                m_grouped_fp8_gemm_nt_contiguous(a, b, d, m_indices)
             torch.cuda.synchronize()
 
             if (acc_check):
@@ -127,7 +127,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, test_iters=100, acc_check=Tr
                     print("精度检查合格！！！")
             
             elapsed_time = 0
-            elapsed_time = triton.testing.do_bench(lambda:m_grouped_f8_gemm_nt_contiguous(a, b, d, m_indices),quantiles=None, return_mode="mean")*1000
+            elapsed_time = triton.testing.do_bench(lambda:m_grouped_fp8_gemm_nt_contiguous(a, b, d, m_indices),quantiles=None, return_mode="mean")*1000
             print(f"deepGemm continue算子速度测试结果 ({out_dtype}) - M{m}xN{n}xK{k}, 平均耗时: {elapsed_time:.2f} us")
 
 test_m_grouped_gemm_contiguous(acc_check=True)

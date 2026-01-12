@@ -20,7 +20,7 @@ def _get_version():
         with open(ROOT_DIR / "version.txt", "r") as f:
             version = f.read().strip()
     else:
-        version = '0.6.0'
+        version = '2.1.0'
     if os.getenv("BUILD_VERSION"):
         version = os.getenv("BUILD_VERSION")
     return version

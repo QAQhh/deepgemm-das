@@ -93,3 +93,19 @@
         py::arg("schedule_meta"), \
         py::arg("max_context_len"), \
         py::arg("clean_logits"));
+
+#define GEMM_NT  \
+    m.def("fp8_gemm_nt", &deepgemm::fp8_gemm_nt, "fp8_gemm_nt", \
+        py::arg("mat_a"), \
+        py::arg("mat_b"), \
+        py::arg("scale_a"), \
+        py::arg("scale_b"), \
+        py::arg("output"), \
+        py::arg("m"),  \
+        py::arg("n"),  \
+        py::arg("k"),  \
+        py::arg("batch"),  \
+        py::arg("transpose_flag"), \
+        py::arg("alpha"), \
+        py::arg("beta"),  \
+        py::arg("bias"));

@@ -5,7 +5,7 @@ from typing import Optional, Type
 import pandas as pd
 import os
 import json
-from deepgemm import m_grouped_i8_gemm_nt_contiguous, m_grouped_f8_gemm_nt_contiguous
+from deepgemm import m_grouped_i8_gemm_nt_contiguous, m_grouped_fp8_gemm_nt_contiguous
 import torch
 import random
 import triton

@@ -4,8 +4,6 @@ import functools
 import os
 import math
 from . import op
-import lightop
-
 
 def fp8_gemm_nt(a: Tuple[torch.Tensor, torch.Tensor],
                      b: Tuple[torch.Tensor, torch.Tensor],
@@ -13,7 +11,12 @@ def fp8_gemm_nt(a: Tuple[torch.Tensor, torch.Tensor],
                      c: Optional[torch.Tensor] = None,
                      recipe: Optional[Tuple[int, int, int]] = None,
                      compiled_dims: str = "nk",
-                     disable_ue8m0_cast: bool = False) -> None:
+                     disable_ue8m0_cast: bool = False):
+    b = b[0].shape[0] if b[0].dim() == 3 else 1
+    m = a[0].shape[1] if a[0].dim() == 3 else a[0].shape[0]
+    n = b[0].shape[1] if b[0].dim() == 3 else b[0].shape[0]
+    alpha = torch.tensor(1, dtype=torch.int32, device='cpu')
+    beta = torch.tensor(0, dtype=torch.int32, device='cpu')
+
+    op.fp8_gemm_nt(b[0], a[0], b[1], a[1], d, m, n, k, b, "NT", alpha, beta, None)
     
-    status, w8a8_out = lightop.gemm_w8a8_smooth(a[0],b[0],a[1],b[1],c,d.dtype)
-    d.copy_(w8a8_out)

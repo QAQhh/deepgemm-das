@@ -22,7 +22,7 @@ op = importlib.import_module('.op', __name__)
 
 from .utils import gfx, DEEPGEMM_ROOT_DIR, DEEPGEMM_ASM_DIR
 from .m_group_gemm_nt_contiguous import m_grouped_i8_gemm_nt_contiguous, m_grouped_i8_gemm_nt_contiguous_nopad, \
-      m_grouped_bf16_gemm_nt_contiguous, m_grouped_f8_gemm_nt_contiguous
+      m_grouped_bf16_gemm_nt_contiguous, m_grouped_fp8_gemm_nt_contiguous
 from .m_group_gemm_nt_masked import m_grouped_w4a8_gemm_nt_masked, m_grouped_fp8_gemm_nt_masked, \
       m_grouped_w8a8_gemm_nt_masked, m_grouped_bf16_gemm_nt_masked
 from .mqa_logits import mqa_logits, get_paged_mqa_logits_metadata, paged_mqa_logits

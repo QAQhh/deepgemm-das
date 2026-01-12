@@ -319,29 +319,42 @@ def torch_version_over110():
 def get_extensions():
     extensions = []
     include_dirs = []
+    library_dirs = []
     define_macros = []
     # 显式设置 TORCH_EXTENSION_NAME 宏，确保编译时正确设置
-    # BuildExtension._define_torch_extension_name 也会设置，但为了确保正确，我们也在这里显式设置
     define_macros.append(('TORCH_EXTENSION_NAME', 'op'))
 
-    # 全局默认编译选项
-    extra_compile_args = {'cxx': ['-O3','-ldl', '-lrocblas','-w'], 'nvcc': ['-O3','-ldl', '-lrocblas','-w','-mllvm -enable-num-vgprs-512=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
+    # 全局默认编译选项（移除链接选项，链接选项应该在 extra_link_args 中）
+    extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w','-mllvm -enable-num-vgprs-512=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
     if torch_version_over110():
         extra_compile_args['nvcc'].append('-DTORCH_VERSION_OVER_110')
+    
+    # 链接选项
+    extra_link_args = ['-ldl', '-lrocblas', '-lhipblaslt', '-lhipblas']
+    
     op_files = glob.glob('./csrc/py_itfs_cu/*.cu') + glob.glob('./csrc/*.cpp')
     extension = CUDAExtension
     rocm_home=_find_rocm_home()
     include_dirs.append(rocm_home+'/hiprand/include')
     include_dirs.append(rocm_home+'/hiprand/include')
     include_dirs.append(rocm_home+'/rocrand/include')
+    include_dirs.append(os.path.abspath('./3rdparty/hipblaslt-install/include'))
+    include_dirs.append(rocm_home+'/hipblas/include')
     include_dirs.append(os.path.abspath('./csrc/include/'))
+    
+    # 添加库目录
+    library_dirs.append(os.path.abspath('./3rdparty/hipblaslt-install/include'))
+    if rocm_home:
+        library_dirs.append(rocm_home+'/lib')
     
     ext_ops = extension(
         name="deepgemm.op",
         sources=op_files,
         include_dirs=include_dirs,
+        library_dirs=library_dirs,
         define_macros=define_macros,
-        extra_compile_args=extra_compile_args)
+        extra_compile_args=extra_compile_args,
+        extra_link_args=extra_link_args)
 
     extensions.append(ext_ops)
     return extensions
@@ -354,8 +367,8 @@ def _get_pytorch_version():
 setup(
     name='deepgemm',
     version=get_version(ROCM_HOME),
-    description='Torch Fast Operator Foundation',
-    keywords='CV, NLP',
+    description='DeepGEMM Library',
+    keywords='GEMM',
     packages=find_packages(),
     include_package_data=False,
     package_data={
