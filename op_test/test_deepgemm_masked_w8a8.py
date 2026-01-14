@@ -53,6 +53,7 @@ def native_w8a8_perChannel_batch_matmul(q_a1_all, weight13, qa1_scale_all, w13_s
 
 def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, masked_m, expected_m_per_group, verify_precision=True):
     
+    # weight13 = torch.ones_like(weight13)
     # -------- 处理 gemm1 权重矩阵 ------------------
     w1_marlin_list = []
     for i in range(weight13.shape[0]):
@@ -65,6 +66,10 @@ def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, m
     w13 = weight13.to(torch.int32)
     inter_out_gemm1 = []
     q_a1_all, qa1_scale_all = per_token_quant_int8(hidden_states)
+
+    # qa1_scale_all = torch.ones_like(qa1_scale_all)
+    # w13_scale = torch.ones_like(w13_scale)
+
 
 
     inter_out_gemm1 = native_w8a8_perChannel_batch_matmul(q_a1_all, w13, qa1_scale_all, w13_scale, output_dtype=hidden_states.dtype)
@@ -87,7 +92,6 @@ def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, m
     # problem_size = masked_m
     # tensor_problem_size = torch.tensor(problem_size, dtype=torch.int32, device=hidden_states.device)
     # warm up
-
     for _ in range(10):
         m_grouped_w8a8_gemm_nt_masked((q_a1_all, qa1_scale_all), 
             (weight13_marlin, w13_scale),
@@ -182,7 +186,8 @@ def main():
     
     # m_list=[8192]
     E=16 
-    expected_m_per_group_list=[32,64,128,256,512,1024]
+    #expected_m_per_group_list=[32,64,128,256,512,1024]
+    expected_m_per_group_list=[8,16,32]
     #expected_m_per_group_list = [256]
     out_dtype=torch.bfloat16
     
@@ -208,7 +213,9 @@ def main():
             print("expected_m_per_group:{} n:{} k:{} ".format(expected_m_per_group, n_list[i],k_list[i]))
             input,weight13,weight13_scale,masked_m=_deepgemm_masked_generate(m=m_list,n=n_list[i],
                     k=k_list[i],E=E,out_dtype=out_dtype,expected_m_per_group=expected_m_per_group)
+            
             asm_cost_gemm = deepgemm_masked_impl_w8a8_ep_benchmark(input, weight13, weight13_scale, masked_m, expected_m_per_group)
+
             deepgemm_asm_costs.append(asm_cost_gemm)
             df_E.append(E)
             df_m.append(m_list)

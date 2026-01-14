@@ -36,14 +36,22 @@ def _get_rocm_arch_flags(cflags: Optional[List[str]] = None) -> List[str]:
         for flag in cflags:
             if 'amdgpu-target' in flag:
                 return ['-fno-gpu-rdc']
-    archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx936;gfx938')
+    dtk_ver = int(str(dtk_version)[:4])
+    if dtk_ver >= 2604:  # dtk>=26042 can support gfx938
+        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx936;gfx938')
+    else:
+        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx936')
     flags = ['--offload-arch=%s' % arch for arch in archs.split(';')]
     flags += ['-fno-gpu-rdc']
     flags +=['--gpu-max-threads-per-block=1024']
     return flags
 
 def _get_rocm_arch_flags_marlin(cflags: Optional[List[str]] = None) -> List[str]:
-    archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx936;gfx938')
+    dtk_ver = int(str(dtk_version)[:4])
+    if dtk_ver >= 2604:  # dtk>=26042 can support gfx938
+        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx936;gfx938')
+    else:
+        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx936')
     flags = ['--offload-arch=%s' % arch for arch in archs.split(';')]
     flags +=['--gpu-max-threads-per-block=512']
     flags +=['-mllvm']

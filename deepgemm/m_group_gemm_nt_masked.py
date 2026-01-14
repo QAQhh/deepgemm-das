@@ -5,6 +5,7 @@ import os
 import math
 from . import op
 from .config_deepgemm import gemm_deepgemm_masked_config
+from .config import get_deepgemm_groupgemm_w8a8_config
 
 
 def round_up_to_next_power_of_2(x):
@@ -32,6 +33,29 @@ def deepgemm_masked_config(m):
     else:
         MODE = 1000
     return MODE
+
+# 读取json文件的方式 待完善
+@functools.lru_cache
+def get_groupgemm_w8a8_mode(expected_m: int, n: int, k: int) -> int:
+    """
+    获取 groupgemm w8a8 kernel 的 mode
+    
+    优先从 JSON 配置文件读取，如果没有则使用默认配置
+    """
+    device_props = torch.cuda.get_device_properties(0)
+    device_name = device_props.gcnArchName.split(':')[0] if hasattr(device_props, 'gcnArchName') else device_props.name
+    num_cus = device_props.multi_processor_count
+    E = 1  # E 不影响 config 选择
+    
+    config, status = get_deepgemm_groupgemm_w8a8_config(
+        E=E, M=expected_m, N=n, K=k,
+        device_name=device_name, num_cus=num_cus)
+    
+    if status and 'MODE' in config:
+        return config['MODE']
+    
+    # 回退到旧的 config 方式
+    return deepgemm_masked_config(expected_m)
 
 
 def m_grouped_w4a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
@@ -81,6 +105,18 @@ def m_grouped_w8a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                         masked_m, expected_m_per_group, mode)
     return output
 
+def m_grouped_w8a8_gemm_nt_masked_impl(a: tuple[torch.Tensor, torch.Tensor],
+                                  b: tuple[torch.Tensor, torch.Tensor],
+                                  d: torch.Tensor,
+                                  masked_m: torch.Tensor,
+                                  expected_m_per_group: int,
+                                  mode) -> torch.Tensor:
+    input, a_scale = a
+    b_qweight, b_scale = b
+    output = d
+    op.m_grouped_marlin_w8a8_gemm_nt_masked(input, b_qweight, output, a_scale, b_scale,
+                                        masked_m, expected_m_per_group, mode)
+    return output
 
 def m_grouped_bf16_gemm_nt_masked(a: torch.Tensor,
                                   b: torch.Tensor,
