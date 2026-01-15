@@ -652,6 +652,126 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
 
 }
 
+template<
+  typename Element, 
+  typename OutputType, 
+  uint16_t WARP_NUM,
+  uint16_t BLOCK_SIZE_M, 
+  uint16_t BLOCK_SIZE_N, 
+  uint16_t BLOCK_SIZE_K, 
+  uint16_t WARP_M, 
+  uint16_t WARP_N, 
+  uint16_t WARP_K,
+  int STAGES
+  > 
+__global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED_PERSISTENT(
+  const Element* __restrict__ input,
+  const Element* __restrict__ qweight,
+  OutputType* __restrict__ output,
+  float* __restrict__ input_scale,
+  float* __restrict__ weight_scale,
+  const int32_t* __restrict__ masked_m,  // [16,1]
+  const int32_t experts_num, // 专家数
+  uint32_t size_m,
+  uint32_t size_n, 
+  uint32_t size_k
+) {
+  constexpr int mfma_m = 16;
+  constexpr int mfma_n = 16;
+  constexpr int mfma_k = 32;
+  constexpr int WARP_K_NUM = BLOCK_SIZE_K / WARP_K;
+  for(int e = 0; e < experts_num; e++){
+    int e_mask = (masked_m[e] + BLOCK_SIZE_M - 1) / BLOCK_SIZE_M;
+    int actual_m = e_mask * BLOCK_SIZE_M; //往上取block的整数幂
+    int bidx = (e % 2 == 0) ? blockIdx.y : gridDim.y - 1 - blockIdx.y;
+    for(; bidx < e_mask; bidx += gridDim.y){
+    // for(int bidx = blockIdx.y ; bidx < e_mask; bidx+= gridDim.y){
+
+      const int bidy = blockIdx.x; // pid_n  n方向
+      const int bidz = e; // pid_k  e方向
+
+      const uint32_t input_offset = bidz * size_m * size_k + bidx * BLOCK_SIZE_M * size_k; 
+      const uint32_t qweight_offset = bidz * size_n * size_k + bidy * BLOCK_SIZE_N * size_k;
+      //const uint32_t qweight_offset = bidz * size_n * size_k + bidy * BLOCK_SIZE_N * 64; // moe
+      const uint32_t output_offset = bidz * size_m * size_n + bidx * BLOCK_SIZE_M * size_n + bidy * BLOCK_SIZE_N; 
+      const uint32_t input_scale_offset = bidz * size_m + bidx * BLOCK_SIZE_M; 
+      const uint32_t weight_scale_offset = bidz * size_n + bidy * BLOCK_SIZE_N; 
+
+      auto g_input = input + input_offset;
+      auto g_qweight = qweight + qweight_offset;
+      auto g_input_scale = input_scale + input_scale_offset;
+      auto g_weight_scale = weight_scale + weight_scale_offset;
+      OutputType* g_output = output + output_offset;
+
+      int warp_id_vec = threadIdx.x / 64; //warp id in a block
+      int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
+      int lane_id = threadIdx.x & 63; // thread_id
+      int row_id = lane_id % 16;
+      int col_id = lane_id / 16;
+      constexpr int warp_n_num = BLOCK_SIZE_N / WARP_N;
+      constexpr int warp_k_num = BLOCK_SIZE_K / WARP_K;
+      int warp_k_id = warp_id % warp_k_num;
+      int warp_n_id = warp_id / warp_k_num;
+
+      extern __shared__ Element smem[]; // 声明lds信息
+      Element* input_lds = (Element*)&(smem); // decode这里没用
+      Element* qweight_lds = input_lds; // decode这里没用
+      OutputType* output_lds = (OutputType*)&(smem); // 重复使用lds,留给output_lds
+      
+      union_vec<Element, WARP_K / 4> A_reg[WARP_M / mfma_m][STAGES]; 
+      union_vec<Element, WARP_K / 4> B_reg[WARP_N / mfma_n][STAGES];
+      intx4 C_reg[1][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0}; 
+
+
+      // device gemm todo 
+      gemm_nt_marlin_decode<Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES>
+        (g_input, g_qweight, input_lds, qweight_lds,
+        A_reg, B_reg, C_reg, warp_id, actual_m, size_m, size_n, size_k, bidx);
+
+      // write global mem
+      if(warp_k_id == 0 || warp_k_num == 1)
+      {
+        for(int min_tile_m = 0; min_tile_m < WARP_M / mfma_m; min_tile_m++){
+          float a_scale = g_input_scale[min_tile_m * mfma_m + row_id];
+          for(int min_tile_n = 0; min_tile_n < WARP_N / mfma_n; min_tile_n++){
+            #pragma unroll  
+            for(int reg_id = 0; reg_id < 4; reg_id++){
+              //float b_scale = b_scale_ptr + min_tile_n * mfma_n + col_id + reg_id * 4;
+              float b_scale = g_weight_scale[warp_n_id * WARP_N + min_tile_n * mfma_n + col_id + reg_id * 4];
+              float value = C_reg[0][min_tile_m * WARP_N/mfma_n + min_tile_n][reg_id] * a_scale * b_scale; 
+              int index = min_tile_m * mfma_m * BLOCK_SIZE_N + min_tile_n * mfma_n + warp_n_id * WARP_N + (lane_id & 15 ) * BLOCK_SIZE_N + reg_id * 4 + lane_id / 16 + (min_tile_m * mfma_m + (lane_id % 16) )/2 * 2/*padding*/;
+              output_lds[index] = f32_to_output<OutputType>(value);
+              // #if defined(__gfx938__)
+              // output_lds[index] = __builtin_hcu_cvt_bf16_f32(value, false, false); //fp32->bf16 精度有问题
+              // #endif
+            }
+          }
+        }
+      }
+
+      __syncthreads();
+
+      
+      {
+        // 最大化利用dwordx4 通用
+        const int tid = threadIdx.x;
+        constexpr int N_thread = BLOCK_SIZE_N / 8;  //N方向需要的线程数 使用dwordx4即8个bf16
+        using vec_bf16_8 = __attribute__((__vector_size__(8 * sizeof(uint16_t)))) unsigned short;
+        int m_idx = threadIdx.x / N_thread;  
+        int n_idx = threadIdx.x % N_thread;  
+        for(; m_idx < BLOCK_SIZE_M; m_idx += (WARP_NUM*64) / N_thread) {
+          if(m_idx < actual_m) {
+            *reinterpret_cast<vec_bf16_8*>(&g_output[m_idx * size_n + n_idx * 8]) = 
+            *reinterpret_cast<vec_bf16_8*>(&output_lds[m_idx * BLOCK_SIZE_N + n_idx * 8 + m_idx/2 * 2/*padding*/]);
+          }
+        } 
+      } 
+    }
+  }
+/////////////////////////////////////////////////src///////////////////////////////////////////////////////////////////
+
+}
+
 /////////////////////////////////////////////////////////
 // 针对小shape的cuda优化版内部接口
 template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename OutputType>
@@ -762,6 +882,51 @@ void launch_grouped_marlin_w8a8_gemm_nt_masked_decode(const GroupGemmParams<T, O
     params.size_n,
     params.size_k);
 }
+
+/////////////////////////////////////////////////////////
+// launch 函数实现 - 用于 kernel map 调用
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename OutputType>
+void launch_grouped_marlin_w8a8_gemm_nt_masked_decode_persistent(const GroupGemmParams<T, OutputType>& params) {
+  constexpr int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
+  dim3 blockDim, gridDim;
+  blockDim.x = WARP_NUM * 64;
+  blockDim.y = 1;
+  blockDim.z = 1;
+
+  const uint32_t size_m = params.size_m;
+  const uint32_t size_n = params.size_n;
+  const uint32_t size_k = params.size_k;
+  
+  // 设置kernel参数
+  static int DCU_CUS = []() {
+                            const char* env = std::getenv("DEEPGEMM_GPU_CUS");
+                            return env ? std::strtol(env, nullptr, 10) : 64;
+                        }();
+  
+  const int n_blocks = DIVIDE(size_n, BLOCK_SIZE_N);     // n方向block数
+  const int persistent_thread_block = std::lcm(n_blocks, DCU_CUS); // * 2; // 持续化线程块数量设置为n_blocks的整数倍，且不小于2*DCU_CUS
+  // std::cout << "zhenggf, DEEPGEMM_GPU_CUS=" << DCU_CUS << std::endl;
+  // std::cout << "zhenggf, persistent_thread_block=" << persistent_thread_block << std::endl;
+  gridDim.z = 1; // m方向
+  gridDim.y = persistent_thread_block/n_blocks;
+  gridDim.x = n_blocks; // n方向
+
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+  const int lds_size = BLOCK_SIZE_M * BLOCK_SIZE_N * (BLOCK_SIZE_K / WARP_K) * 4;
+  
+  DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED_PERSISTENT<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
+  STAGES><<<gridDim, blockDim, lds_size, stream>>>(
+    (const int8_t*)params.ptr_A, 
+    (const int8_t*)params.ptr_B, 
+    params.ptr_C, 
+    params.ptr_A_scale, 
+    params.ptr_B_scale, 
+    params.masked_m,
+    params.experts_num,
+    params.size_m,
+    params.size_n,
+    params.size_k);
+}
 /////////////////////////////////////////////////////////
 
 
@@ -807,7 +972,7 @@ torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
         }
       }
     );
-  } else {
+  } else if(mode < 100) {
     // CUDA 版本 - 通过 kernel map 查找
     if (output.scalar_type() == at::ScalarType::BFloat16) {
       // 创建参数结构体
@@ -843,6 +1008,47 @@ torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
             // 未找到对应的 mode，使用默认配置
             printf("DeepGEMM_Decode: No matching kernel configuration found for mode %d, using default settings\n", mode);
             launch_grouped_marlin_w8a8_gemm_nt_masked_decode<16, 32, 64, 16, 16, 64, 2, int8_t, bhalf_t>(params);
+        }
+      }
+    } else {
+      TORCH_CHECK(false, "m_grouped_marlin_w8a8_gemm_nt_masked only supports BFloat16 output");
+    }
+  }else{
+    // CUDA  版本 持久化kernel- 通过 kernel map 查找
+    if (output.scalar_type() == at::ScalarType::BFloat16) {
+      // 创建参数结构体
+      GroupGemmParams<int8_t, bhalf_t> params(
+        input.data_ptr<int8_t>(),
+        b_qweight.data_ptr<int8_t>(),
+        (bhalf_t*)output.data_ptr(),
+        a_scale.data_ptr<float>(),
+        b_scale.data_ptr<float>(),
+        masked_m.data_ptr<int32_t>(),
+        experts_num,
+        size_m,
+        size_n,
+        size_k,
+        expected_m_per_group
+      );
+
+      // 查找 kernel map
+      if(size_k == 7168){ // gemm1
+        auto it = kernel_maps_groupgemm1_decode.find(mode);
+        if (it != kernel_maps_groupgemm1_decode.end()) {
+            it->second(params);
+        } else {
+            // 未找到对应的 mode，使用默认配置
+            printf("DeepGEMM_Decode: No matching kernel configuration found for mode %d, using default settings\n", mode);
+            launch_grouped_marlin_w8a8_gemm_nt_masked_decode_persistent<16, 32, 64, 16, 16, 64, 2, int8_t, bhalf_t>(params);
+        }
+      } else { // gemm2
+        auto it = kernel_maps_groupgemm2_decode.find(mode);
+        if (it != kernel_maps_groupgemm2_decode.end()) {
+            it->second(params);
+        } else {
+            // 未找到对应的 mode，使用默认配置
+            printf("DeepGEMM_Decode: No matching kernel configuration found for mode %d, using default settings\n", mode);
+            launch_grouped_marlin_w8a8_gemm_nt_masked_decode_persistent<16, 32, 64, 16, 16, 64, 2, int8_t, bhalf_t>(params);
         }
       }
     } else {

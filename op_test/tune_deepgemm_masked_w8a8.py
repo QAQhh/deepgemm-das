@@ -123,6 +123,9 @@ def verify_correctness(mode: int,
     torch.cuda.synchronize()
     
     valid_m = int(expected_m_per_group * 0.7)
+    # print(f"  Verifying mode {mode}...")
+    # print(f"    ref_output: {ref_output[:, :valid_m, :]}")
+    # print(f"    output: {output[:, :valid_m, :]}")
     return torch.allclose(
         ref_output[:, :valid_m, :], 
         output[:, :valid_m, :], 
@@ -170,8 +173,9 @@ def tune_for_expected_m(E: int, m: int, n: int, k: int,
     
     # 获取所有可用 modes
     cuda_modes = [i for i in range(85)]
+    cuda_modes1 = [i for i in range(100, 185)]
     asm_modes = [1000, 1001, 1002]
-    all_modes = cuda_modes + asm_modes
+    all_modes = cuda_modes + cuda_modes1 + asm_modes
 
     
     best_mode = 0
