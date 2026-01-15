@@ -222,12 +222,12 @@ def main():
     parser = argparse.ArgumentParser(description="DeepGEMM Grouped W8A8 GEMM Tuning")
     parser.add_argument("--e", type=int, default=16, help="Number of experts")
     parser.add_argument("--m", type=int, default=4096, help="Total M dimension")
-    parser.add_argument("--n", type=int, nargs='+', default=[4096], 
+    parser.add_argument("--n", type=int, nargs='+', default=[4096, 7168], 
                         help="N dimension(s)")
-    parser.add_argument("--k", type=int, nargs='+', default=[7168], 
+    parser.add_argument("--k", type=int, nargs='+', default=[7168, 2048], 
                         help="K dimension(s)")
     parser.add_argument("--expected-m", type=int, nargs='+', 
-                        default=[8, 16, 32],
+                        default=[4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 32],
                         help="Expected M per group values to tune")
     parser.add_argument("--no-verify", action="store_true", 
                         help="Skip precision verification")

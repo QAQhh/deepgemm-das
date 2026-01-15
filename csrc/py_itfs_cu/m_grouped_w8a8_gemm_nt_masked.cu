@@ -236,6 +236,7 @@ template<
     uint16_t WARP_M, 
     uint16_t WARP_N, 
     uint16_t WARP_K,
+    int SIZE_K,
     int STAGE>                                                                                                            
 __forceinline__ __device__ void  gemm_nt_marlin_decode(
     const Element* input_ptr, 
@@ -369,7 +370,8 @@ __forceinline__ __device__ void  gemm_nt_marlin_decode(
         //  --------------------------------------------- load mmac ---------------------------------- //
         int i = 0;
         if constexpr (STAGE == 4){ //TODO: STAGE为4 尾处理有四种可能方式 需要size_k来确定loop次数，size_k如果为动态传入会有寄存器溢出 目前写死解决 
-            constexpr int epilogue_tile =  ( 7168/BLOCK_SIZE_K - (STAGE - 1)) % STAGE; //( size_k/stage_offset - STAGE - 1) % STAGE;        
+            //constexpr int epilogue_tile =  ( 7168/BLOCK_SIZE_K - (STAGE - 1)) % STAGE; //( size_k/stage_offset - STAGE - 1) % STAGE;        
+            constexpr int epilogue_tile =  ( SIZE_K/BLOCK_SIZE_K - (STAGE - 1)) % STAGE;   
        
             #pragma unroll
             for(; i < epilogue_tile; i++){
@@ -546,6 +548,7 @@ template<
   uint16_t WARP_M, 
   uint16_t WARP_N, 
   uint16_t WARP_K,
+  int SIZE_K,
   int STAGES
   > 
 __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED(
@@ -606,7 +609,7 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
 
 
   // device gemm todo 
-  gemm_nt_marlin_decode<Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES>
+  gemm_nt_marlin_decode<Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, SIZE_K, STAGES>
     (g_input, g_qweight, input_lds, qweight_lds,
      A_reg, B_reg, C_reg, warp_id, actual_m, size_m, size_n, size_k, bidx);
 
@@ -662,6 +665,7 @@ template<
   uint16_t WARP_M, 
   uint16_t WARP_N, 
   uint16_t WARP_K,
+  int SIZE_K,
   int STAGES
   > 
 __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED_PERSISTENT(
@@ -724,7 +728,7 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
 
 
       // device gemm todo 
-      gemm_nt_marlin_decode<Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES>
+      gemm_nt_marlin_decode<Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, SIZE_K, STAGES>
         (g_input, g_qweight, input_lds, qweight_lds,
         A_reg, B_reg, C_reg, warp_id, actual_m, size_m, size_n, size_k, bidx);
 
@@ -772,80 +776,6 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
 
 }
 
-/////////////////////////////////////////////////////////
-// 针对小shape的cuda优化版内部接口
-template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename OutputType>
-void grouped_marlin_w8a8_gemm_nt_masked_decode_impl(
-  torch::Tensor input,
-  torch::Tensor b_qweight,
-  torch::Tensor output,
-  torch::Tensor a_scale,
-  torch::Tensor b_scale,
-  torch::Tensor masked_m,
-  uint32_t expected_m_per_group, 
-  uint32_t experts_num) {
-  
-  const int size_m = input.size(1); 
-  const int size_n = b_qweight.size(1) * 16;  //因为重排的原因 * 16
-  const int size_k = input.size(2);
-
-  //创建marlin的config
-  constexpr int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
-  dim3 blockDim, gridDim;
-  blockDim.x = WARP_NUM*64;
-  blockDim.y = 1;
-  blockDim.z = 1;
-
-  auto need_size_m = std::min(size_m, expected_m_per_group*1.3);
-  size_t globalWorkSize[3] = {1, 1, 1};
-  globalWorkSize[0] = DIVIDE(need_size_m, BLOCK_SIZE_M); // m方向的block数
-  globalWorkSize[1] = DIVIDE(size_n, BLOCK_SIZE_N);     // n方向block数
-  globalWorkSize[2] = experts_num;               //  专家数
-  // gridDim 设置
-  gridDim.z = globalWorkSize[0]; // m方向
-  gridDim.y = globalWorkSize[1]; // n方向
-  gridDim.x = globalWorkSize[2]; // 专家方向
-
-  HipFunctionArgs<OutputType> hipFunctionArgs;
-  hipFunctionArgs.numWorkGroups0 = globalWorkSize[0];
-  hipFunctionArgs.numWorkGroups1 = globalWorkSize[1];
-  hipFunctionArgs.ptr_C = static_cast<OutputType*>(output.data_ptr());
-  hipFunctionArgs.ptr_A = input.data_ptr<int8_t>(); 
-  hipFunctionArgs.ptr_B = b_qweight.data_ptr<int8_t>();
-  hipFunctionArgs.ptr_A_scale = a_scale.data_ptr<float>();
-  hipFunctionArgs.ptr_B_scale = b_scale.data_ptr<float>();
-  hipFunctionArgs.masked_m = masked_m.data_ptr<int32_t>();
-  hipFunctionArgs.experts_num = experts_num;
-  hipFunctionArgs.size_m = size_m;
-  hipFunctionArgs.size_n = size_n;
-  hipFunctionArgs.size_k = size_k;
-  hipFunctionArgs.stride_ase = a_scale.stride(0); 
-  hipFunctionArgs.stride_asm = a_scale.stride(1); 
-  hipFunctionArgs.stride_ask = a_scale.stride(2); 
-  hipFunctionArgs.stride_bse = b_scale.stride(0);
-  hipFunctionArgs.stride_bsn = b_scale.stride(1);
-  hipFunctionArgs.stride_bsk = b_scale.stride(2);
-  // todo ?
-  // hipFunctionArgs.numFullBlocks  = numFullBlocks;
-  // hipFunctionArgs.wgmRemainder1  = wgmRemainder1;
-  // hipFunctionArgs.magicNumberWgmRemainder1 = magicNumberWgmRemainder1;
-  // launch kernel
-  const hipStream_t stream = at::cuda::getCurrentHIPStream();
-  const int lds_size = BLOCK_SIZE_M * BLOCK_SIZE_N * (BLOCK_SIZE_K / WARP_K) * 4;
-  DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
-  STAGES><<<gridDim, blockDim, lds_size, stream>>>(
-    hipFunctionArgs.ptr_A, 
-    hipFunctionArgs.ptr_B, 
-    hipFunctionArgs.ptr_C, 
-    hipFunctionArgs.ptr_A_scale, 
-    hipFunctionArgs.ptr_B_scale, 
-    hipFunctionArgs.masked_m,
-    hipFunctionArgs.experts_num,
-    hipFunctionArgs.size_m,
-    hipFunctionArgs.size_n,
-    hipFunctionArgs.size_k);
-
-}
 
 /////////////////////////////////////////////////////////
 // launch 函数实现 - 用于 kernel map 调用
@@ -869,18 +799,35 @@ void launch_grouped_marlin_w8a8_gemm_nt_masked_decode(const GroupGemmParams<T, O
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
   const int lds_size = BLOCK_SIZE_M * BLOCK_SIZE_N * (BLOCK_SIZE_K / WARP_K) * 4;
   
-  DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
-  STAGES><<<gridDim, blockDim, lds_size, stream>>>(
-    (const int8_t*)params.ptr_A, 
-    (const int8_t*)params.ptr_B, 
-    params.ptr_C, 
-    params.ptr_A_scale, 
-    params.ptr_B_scale, 
-    params.masked_m,
-    params.experts_num,
-    params.size_m,
-    params.size_n,
-    params.size_k);
+  // 模板化size_k是为了避免四级流水寄存器溢出
+  if(params.size_k == 7168){
+    DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, 7168,
+    STAGES><<<gridDim, blockDim, lds_size, stream>>>(
+      (const int8_t*)params.ptr_A, 
+      (const int8_t*)params.ptr_B, 
+      params.ptr_C, 
+      params.ptr_A_scale, 
+      params.ptr_B_scale, 
+      params.masked_m,
+      params.experts_num,
+      params.size_m,
+      params.size_n,
+      params.size_k);
+  } else{
+    DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, 2048,
+    STAGES><<<gridDim, blockDim, lds_size, stream>>>(
+      (const int8_t*)params.ptr_A, 
+      (const int8_t*)params.ptr_B, 
+      params.ptr_C, 
+      params.ptr_A_scale, 
+      params.ptr_B_scale, 
+      params.masked_m,
+      params.experts_num,
+      params.size_m,
+      params.size_n,
+      params.size_k);
+  }
+      
 }
 
 /////////////////////////////////////////////////////////
@@ -914,18 +861,33 @@ void launch_grouped_marlin_w8a8_gemm_nt_masked_decode_persistent(const GroupGemm
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
   const int lds_size = BLOCK_SIZE_M * BLOCK_SIZE_N * (BLOCK_SIZE_K / WARP_K) * 4;
   
-  DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED_PERSISTENT<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
-  STAGES><<<gridDim, blockDim, lds_size, stream>>>(
-    (const int8_t*)params.ptr_A, 
-    (const int8_t*)params.ptr_B, 
-    params.ptr_C, 
-    params.ptr_A_scale, 
-    params.ptr_B_scale, 
-    params.masked_m,
-    params.experts_num,
-    params.size_m,
-    params.size_n,
-    params.size_k);
+  if(params.size_k == 7168){
+    DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED_PERSISTENT<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, 7168,
+    STAGES><<<gridDim, blockDim, lds_size, stream>>>(
+      (const int8_t*)params.ptr_A, 
+      (const int8_t*)params.ptr_B, 
+      params.ptr_C, 
+      params.ptr_A_scale, 
+      params.ptr_B_scale, 
+      params.masked_m,
+      params.experts_num,
+      params.size_m,
+      params.size_n,
+      params.size_k);
+  } else{
+    DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED_PERSISTENT<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, 2048,
+    STAGES><<<gridDim, blockDim, lds_size, stream>>>(
+      (const int8_t*)params.ptr_A, 
+      (const int8_t*)params.ptr_B, 
+      params.ptr_C, 
+      params.ptr_A_scale, 
+      params.ptr_B_scale, 
+      params.masked_m,
+      params.experts_num,
+      params.size_m,
+      params.size_n,
+      params.size_k);
+  }
 }
 /////////////////////////////////////////////////////////
 
