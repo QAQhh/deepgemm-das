@@ -50,7 +50,7 @@ DeepGEMM是一个专为简洁高效的通用矩阵相乘（GEMM）而设计的�
             <td> get_paged_mqa_logits_metadata </td><td>为分页MQA logit构建调度元数据</td>
         </tr>
         <tr>
-            <td> fp8_gemm_nt </td> <td> fp8 gemm</td>
+            <td> fp8_gemm_nt </td> <td> fp8 gemm nt布局， 参数(list[Tenosr(a), Tenosr(ascale)], list[Tenosr(b), Tenosr(bscale)], out)</td>
         </tr>
 </table>
 
