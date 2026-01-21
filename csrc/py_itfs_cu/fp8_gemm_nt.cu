@@ -76,6 +76,27 @@ private:
 
 };
 
+
+hipDataType getDataType(const at::Tensor& t )
+{
+    switch (t.scalar_type())
+    {
+        case at::kHalf:           return HIP_R_16F;
+        case at::kBFloat16:       return HIP_R_16BF;
+        case at::kFloat:          return HIP_R_32F;
+        case at::kDouble:         return HIP_R_64F;
+        case at::kChar:           return HIP_R_8I;
+        case at::kInt:            return HIP_R_32I;
+        case at::kFloat8_e4m3fn:  return HIP_R_8F_E4M3;
+        case at::kFloat8_e5m2:    return HIP_R_8F_E5M2;
+        default:
+            std::cerr << "Unsupported tensor dtype for hipDataType" << std::endl;
+            std::exit(EXIT_FAILURE); 
+    }
+  
+}
+
+
 namespace deepgemm {
 void fp8_gemm_nt(
                     torch::Tensor mat_a,
@@ -109,11 +130,20 @@ void fp8_gemm_nt(
     size_t ldc = n;
     size_t ldd = n;
 
+    hipDataType A_type = getDataType(mat_a);
+    hipDataType B_type = getDataType(mat_b);
+    hipDataType C_type = getDataType(output);
+    hipDataType D_type = getDataType(output);
+
+    if(A_type == HIP_R_8I &&  B_type == HIP_R_8I ) {
+        C_type= HIP_R_32I;
+    }
+
     hipblasLtMatrixLayout_t mat_a_layout, mat_b_layout, mat_c_layout, output_layout;
-    hipblasLtMatrixLayoutCreate(&mat_a_layout, HIP_R_8I, row_a, col_a, lda);
-    hipblasLtMatrixLayoutCreate(&mat_b_layout, HIP_R_8I, row_b, col_b, ldb);
-    hipblasLtMatrixLayoutCreate(&mat_c_layout, HIP_R_32I, n, m, ldc);
-    hipblasLtMatrixLayoutCreate(&output_layout, HIP_R_16BF, n, m, ldd);
+    hipblasLtMatrixLayoutCreate(&mat_a_layout, A_type, row_a, col_a, lda);
+    hipblasLtMatrixLayoutCreate(&mat_b_layout, B_type, row_b, col_b, ldb);
+    hipblasLtMatrixLayoutCreate(&mat_c_layout, C_type, n, m, ldc);
+    hipblasLtMatrixLayoutCreate(&output_layout, D_type, n, m, ldd);
 
     hipblasLtMatrixLayoutSetAttribute(mat_a_layout, 
             HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, 
