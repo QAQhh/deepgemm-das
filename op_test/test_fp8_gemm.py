@@ -39,7 +39,7 @@ def _test_accuracy_once(M, N, K, out_dtype, device):
 @pytest.mark.parametrize("M", [1, 128, 512, 1024, 4096])
 @pytest.mark.parametrize("N", [16, 128, 512, 1024, 4096])
 @pytest.mark.parametrize("K", [512, 1024, 4096, 8192, 16384])
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16])
+@pytest.mark.parametrize("out_dtype", [torch.float8_e4m3fn])
 def test_accuracy(M, N, K, out_dtype):
     _test_accuracy_once(M, N, K, out_dtype, "cuda")
 

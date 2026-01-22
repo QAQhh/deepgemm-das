@@ -19,9 +19,11 @@ def fp8_gemm_nt(a: Tuple[torch.Tensor, torch.Tensor],
     if a[0].dtype == torch.int8:
         alpha = torch.tensor(1, dtype=torch.int32, device='cpu')
         beta = torch.tensor(0, dtype=torch.int32, device='cpu')
-    else a[0].dtype == torch.float8_e4m3fn:
+    elif a[0].dtype == torch.float8_e4m3fn:
         alpha = torch.tensor(1, dtype=torch.float32, device='cpu')
         beta = torch.tensor(0, dtype=torch.float32, device='cpu')
-
+    else:
+        raise ("不支持类型")
     op.fp8_gemm_nt(b[0], a[0], b[1], a[1], d, n, m, k, batch, "TN", alpha, beta, None)
+
     
