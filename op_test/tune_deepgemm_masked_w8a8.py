@@ -18,6 +18,7 @@ from deepgemm import m_grouped_w8a8_gemm_nt_masked_impl
 from deepgemm.config import get_all_groupgemm_modes, save_groupgemm_config
 from lmslim.layers.gemm.int8_utils import per_token_quant_int8
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
+from generate_masked_m import generate_masked_m
 
 
 def to_int8(tensor: torch.Tensor):
@@ -47,6 +48,12 @@ def generate_test_data(E: int, m: int, n: int, k: int,
     masked_m = torch.empty((E,), device='cuda', dtype=torch.int32)
     for j in range(E):
         masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
+
+    # masked_ms = generate_masked_m(E)
+    # masked_m = torch.tensor(masked_ms, device='cuda', dtype=torch.int32).reshape(E)
+
+    # masked_m_list = [17, 18, 11, 19, 14, 17, 13, 17, 14, 14, 20, 12, 20, 20, 12, 11]
+    # masked_m = torch.tensor(masked_m_list, device='cuda', dtype=torch.int)
     
     return input_data, weight, weight_scale, masked_m
 
@@ -122,15 +129,26 @@ def verify_correctness(mode: int,
     )
     torch.cuda.synchronize()
     
-    valid_m = int(expected_m_per_group * 0.7)
+    # import pdb; pdb.set_trace()
+
+    # valid_m = int(expected_m_per_group * 0.7)
     # print(f"  Verifying mode {mode}...")
     # print(f"    ref_output: {ref_output[:, :valid_m, :]}")
     # print(f"    output: {output[:, :valid_m, :]}")
-    return torch.allclose(
-        ref_output[:, :valid_m, :], 
-        output[:, :valid_m, :], 
-        rtol=1e-2, atol=1e-2
-    )
+    # 通过 masked_m 比较 output 和 ref_output 的有效行
+    valid = True
+    for e in range(masked_m.shape[0]):
+        cur_valid_m = int(masked_m[e].item())
+        if cur_valid_m == 0:
+            continue
+        if not torch.allclose(
+            ref_output[e, :cur_valid_m, :],
+            output[e, :cur_valid_m, :],
+            rtol=1e-2, atol=1e-2
+        ):
+            valid = False
+            break
+    return valid
 
 
 def tune_for_expected_m(E: int, m: int, n: int, k: int,
@@ -168,23 +186,30 @@ def tune_for_expected_m(E: int, m: int, n: int, k: int,
     if verify:
         ref_output = native_w8a8_perChannel_batch_matmul(
             q_input, weight.to(torch.int32), a_scale, weight_scale, out_dtype)
-        valid_m = int(expected_m_per_group * 0.7)
-        ref_output[:, valid_m:, :] = 0
+        # valid_m = int(expected_m_per_group * 0.7)
+        # ref_output[:, valid_m:, :] = 0
     
     # 获取所有可用 modes
-    cuda_modes = [i for i in range(85)]
-    cuda_modes1 = [i for i in range(100, 185)]
+    cuda_modes = [i for i in range(85)]         # 不过lds
+    cuda_modes1 = [i for i in range(100, 127)]  # bypass kernel
+    cuda_modes2 = [i for i in range(200, 285)]  # persistent kernel
+    cuda_modes3 = [i for i in range(500, 596)]  # 过lds版本 待完善
     asm_modes = [1000, 1001, 1002]
-    all_modes = cuda_modes + cuda_modes1 + asm_modes
-
     
+    all_modes = cuda_modes + cuda_modes1 + cuda_modes2 + asm_modes
+
+
     best_mode = 0
-    best_time = float('inf')
+    best_time = float('inf')    
     valid_modes = []
     
     print(f"\nTesting {len(all_modes)} modes...")
     
     for mode in all_modes:
+        # if mode >= 152 and mode <= 159:
+        #     continue
+        # if mode in [182, 183, 184]:
+        #     continue
         # 先验证精度
         if verify:
             if not verify_correctness(mode, q_input, a_scale, weight, 
@@ -219,7 +244,7 @@ def tune_for_expected_m(E: int, m: int, n: int, k: int,
 
 
 def main():
-    parser = argparse.ArgumentParser(description="DeepGEMM Grouped W8A8 GEMM Tuning")
+    parser = argparse.ArgumentParser(description="DeepGEMM Grouped W8A8 GEMM Tuning")  
     parser.add_argument("--e", type=int, default=16, help="Number of experts")
     parser.add_argument("--m", type=int, default=4096, help="Total M dimension")
     parser.add_argument("--n", type=int, nargs='+', default=[4096, 7168], 
@@ -227,7 +252,7 @@ def main():
     parser.add_argument("--k", type=int, nargs='+', default=[7168, 2048], 
                         help="K dimension(s)")
     parser.add_argument("--expected-m", type=int, nargs='+', 
-                        default=[4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 32],
+                        default=[16],
                         help="Expected M per group values to tune")
     parser.add_argument("--no-verify", action="store_true", 
                         help="Skip precision verification")

@@ -5,13 +5,22 @@ import math
 import torch
 import triton
 from typing import Type
-from deepgemm import m_grouped_w8a8_gemm_nt_masked
+from deepgemm import m_grouped_w8a8_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_impl
 from lmslim.layers.gemm.int8_utils import per_token_quant_int8
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin  # pyright: ignore[reportMissingImports]
 
 from vllm.platforms import current_platform
+from generate_masked_m import generate_masked_m
 device_name = current_platform.get_device_name().replace(" ", "_")
 num_cus= torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+
+
+seed = 0
+torch.manual_seed(seed)
+
+# PyTorch GPU随机种子
+torch.cuda.manual_seed(seed)
+torch.cuda.manual_seed_all(seed)  # 多GPU情况
 
 def to_int8(tensor: torch.Tensor):
     return torch.round(tensor.clamp(min=-128, max=127)).to(dtype=torch.int8)
@@ -36,15 +45,9 @@ def native_w8a8_perChannel_batch_matmul(q_a1_all, weight13, qa1_scale_all, w13_s
     A = q_a1_all.to(torch.float32)
     B = weight13.to(torch.float32)
 
-    # print("A shape:", A.shape)
-    # print("B shape:", B.shape)
-
     assert A.shape[-1] == B.shape[-1], "Dimension mismatch"
 
     C = torch.bmm(A, B.transpose(1,2))  # [E, M, K]
-    # print("C shape after bmm:", C.shape)
-    # print("qa1_scale_all shape:", qa1_scale_all.shape)
-    # print("w13_scale shape:", w13_scale.shape)
     C = qa1_scale_all * C * w13_scale.transpose(1,2)  # Broadcast per-column scale
     C = C.to(output_dtype)
 
@@ -60,22 +63,17 @@ def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, m
         w1_marlin_in = weight8bit_nt_kpack2_marlin(weight13[i])
         w1_marlin_list.append(w1_marlin_in)
     weight13_marlin = torch.stack(w1_marlin_list, dim=0)
-    
-
-
     w13 = weight13.to(torch.int32)
     inter_out_gemm1 = []
     q_a1_all, qa1_scale_all = per_token_quant_int8(hidden_states)
 
+    # q_a1_all = torch.ones_like(q_a1_all)
     # qa1_scale_all = torch.ones_like(qa1_scale_all)
     # w13_scale = torch.ones_like(w13_scale)
 
 
 
     inter_out_gemm1 = native_w8a8_perChannel_batch_matmul(q_a1_all, w13, qa1_scale_all, w13_scale, output_dtype=hidden_states.dtype)
-
-    inter_out_gemm1[:, math.floor(expected_m_per_group * 0.7):, :] = 0
-
 
     if len(inter_out_gemm1) > 0:
         gemm1_out_cuda = torch.zeros_like(inter_out_gemm1)
@@ -89,17 +87,16 @@ def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, m
 
     dtype = hidden_states.dtype
         
-    # problem_size = masked_m
-    # tensor_problem_size = torch.tensor(problem_size, dtype=torch.int32, device=hidden_states.device)
+
     # warm up
-    for _ in range(10):
+    for _ in range(5):
         m_grouped_w8a8_gemm_nt_masked((q_a1_all, qa1_scale_all), 
             (weight13_marlin, w13_scale),
             gemm1_out_cuda,
             masked_m, 
             expected_m_per_group,
             )
-    # torch.cuda.synchronize()
+    torch.cuda.synchronize()
 
     # gemm1
     asm_gemm1_cost = triton.testing.do_bench(
@@ -107,35 +104,38 @@ def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, m
             (weight13_marlin, w13_scale),
             gemm1_out_cuda,
             masked_m, 
-            expected_m_per_group,
+            expected_m_per_group
             ), quantiles=None, return_mode="mean")*1000
 
-    
-    # torch.cuda.synchronize()
     if(verify_precision):
-        if not (torch.allclose(inter_out_gemm1[:,0:math.floor(expected_m_per_group * 0.7),:], gemm1_out_cuda[:,0:math.floor(expected_m_per_group * 0.7),:], rtol=1e-2, atol=1e-2)):
+        valid = True
+        for e in range(masked_m.shape[0]):
+            cur_valid_m = int(masked_m[e].item())
+            if cur_valid_m == 0:
+                continue
+            if not torch.allclose(inter_out_gemm1[e, :cur_valid_m, :], gemm1_out_cuda[e, :cur_valid_m, :],rtol=1e-2, atol=1e-2):
+                valid = False
+                print("run error index: ", e, "cur_valid_m: ", cur_valid_m)
+                break
+        if valid:
+            print("success deepgemm_masked_w8a8 gemm 精度检查合格")
+        else:
             print("error deepgemm_masked_w8a8 gemm 精度检查不合格！！！")
             print("rocblas:", inter_out_gemm1)
-            # torch.set_printoptions(profile="full") 
             print("asm:",gemm1_out_cuda)
             diff_indices = torch.where(inter_out_gemm1 != gemm1_out_cuda)[0]
-            diff_indices = diff_indices.view(-1, inter_out_gemm1.shape[1])
             print("不同元素的索引:", diff_indices)
-            # torch.set_printoptions(profile="full")  
-            # diff_mask = inter_out_gemm1_out_ref != gemm1_out_cuda
-            # diff_indices = torch.nonzero(diff_mask, as_tuple=False)
-            # print("存在差异的坐标与值如下：")
-            # for idx in diff_indices:
-            #     i, j = idx.tolist()
-            #     print(f"坐标 ({i}, {j}): rocblas={inter_out_gemm1_out_ref[i, j]}, asm={gemm1_out_cuda[i, j]}")
-            # fasm = open('asm_output.txt', 'w')   
-            # print(f'asm_output: {gemm1_out_cuda}', file=fasm)
-            # fasm.close
-            # ftorch = open('torch_output.txt', 'w')   
-            # print(f'torch_output: {inter_out_gemm1_out_ref}', file=ftorch)
-            # ftorch.close
-        else:
-            print("success deepgemm_masked_w8a8 gemm 精度检查合格")
+        
+        # if not (torch.allclose(inter_out_gemm1[:,0:math.floor(expected_m_per_group * 0.7),:], gemm1_out_cuda[:,0:math.floor(expected_m_per_group * 0.7),:], rtol=1e-2, atol=1e-2)):
+        #     print("error deepgemm_masked_w8a8 gemm 精度检查不合格！！！")
+        #     print("rocblas:", inter_out_gemm1)
+        #     # torch.set_printoptions(profile="full") 
+        #     print("asm:",gemm1_out_cuda)
+        #     diff_indices = torch.where(inter_out_gemm1 != gemm1_out_cuda)[0]
+        #     diff_indices = diff_indices.view(-1, inter_out_gemm1.shape[1])
+        #     print("不同元素的索引:", diff_indices)
+        # else:
+        #     print("success deepgemm_masked_w8a8 gemm 精度检查合格")
     
     return asm_gemm1_cost
 
@@ -160,26 +160,25 @@ def _deepgemm_masked_generate(m: int,
     # cuts, _ = torch.sort(cuts)
     # print("sorted cuts:", cuts)
     # tokens_per_expert = torch.diff(torch.cat([torch.tensor([0]), cuts, torch.tensor([m])]))
+
     masked_m = torch.empty((E, ), device='cuda', dtype=torch.int)
     for j in range(E):
         masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
+        #masked_m[j] = int(expected_m_per_group) #masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
+    
+    # masked_m_list = [17, 18, 11, 19, 14, 17, 13, 17, 14, 14, 20, 12, 20, 20, 12, 11]
+    # masked_m = torch.tensor(masked_m_list, device='cuda', dtype=torch.int)
+
+    # masked_ms = generate_masked_m(E)
+    # masked_m = torch.tensor(masked_ms, device='cuda', dtype=torch.int32).reshape(E)
+
     return input,weight13,weight13_scale,masked_m
 
 
 
 
 def main():
-    # PyTorch CPU随机种子
-    seed = 0
-    torch.manual_seed(seed)
-    
-    # PyTorch GPU随机种子
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)  # 多GPU情况
-    # 创建解析器对象
 
-
-    
     m_list=4096
     n_list=[4096, 7168]
     k_list=[7168, 2048]
@@ -187,7 +186,7 @@ def main():
     # m_list=[8192]
     E=16 
     #expected_m_per_group_list=[32,64,128,256,512,1024]
-    expected_m_per_group_list=[4,8,16,32]
+    expected_m_per_group_list=[16]
     #expected_m_per_group_list = [256]
     out_dtype=torch.bfloat16
     

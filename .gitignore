@@ -24,3 +24,4 @@ run.sh
 **/*.log
 **/*.txt
 test/**/*.json
+3rdparty/hipblaslt-install

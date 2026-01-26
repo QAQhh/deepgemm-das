@@ -263,7 +263,9 @@ __forceinline__ __device__ void  gemm_nt_marlin_decode(
     constexpr int warp_k_num = BLOCK_SIZE_K / WARP_K;
     constexpr int warp_n_num = BLOCK_SIZE_N / WARP_N;
     int warp_k_id = warp_id % warp_k_num;
-    int warp_n_id = warp_id / warp_k_num;
+    int warp_n_id = (warp_id / warp_k_num) % warp_n_num;
+    int warp_m_id = (warp_id / warp_k_num) / warp_n_num;
+
 
 
     //warp内部k连续[warpn, 64] warp外部在N方向连续 
@@ -281,13 +283,15 @@ __forceinline__ __device__ void  gemm_nt_marlin_decode(
 
     #pragma unroll
     for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
-        g_row_A[m_tile] = (m_tile * MFMA_M + row_id) * size_k + col_id * 16;
+        int m_offset = warp_m_id * WARP_M + m_tile * MFMA_M + row_id;
+        m_offset = m_offset >= actual_m ? actual_m % BLOCK_SIZE_M : m_offset;
+        g_row_A[m_tile] = m_offset * size_k + col_id * 16;
+        //g_row_A[m_tile] = (m_tile * MFMA_M + row_id) * size_k + col_id * 16;
     }
 
     #pragma unroll
     for(int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++){
         //g_row_B[n_tile] = (warp_n_id * WARP_N + row_id + n_tile * MFMA_N)* 64 + col_id * 16; //warp内部k连续[warpn, 64] warp外部在N方向连续 
-
         int n_offset = warp_n_id * WARP_N + row_id + n_tile * MFMA_N;
         g_row_B[n_tile] = (n_offset / 16) * 16 * size_k + (n_offset % 16) * 16 + col_id * 16 * 16;
     }
@@ -493,10 +497,51 @@ __forceinline__ __device__ void  gemm_nt_marlin_decode(
             }
         }
     }
-
+///////////////////////////////////////////////////////////执行规约/////////////////////////////////////////////////////////
     // warp间的规约 
     extern __shared__ int out_smem[]; // 声明lds信息
+#if 0
+    if constexpr (warp_k_num > 1){
+      constexpr int lds_n_offset = warp_k_num * BLOCK_SIZE_N;
+      #pragma unroll
+      for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
+          #pragma unroll
+          for(int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++){ // todo 连续拷贝还是隔开拷贝 -> 差别不大 n_tile*4 + col_id * 4 *  WARP_N / MFMA_N
+              *(intx4*)( &out_smem[(m_tile * MFMA_M + row_id) * lds_n_offset  + n_tile * 16 + col_id * 4 + warp_n_id * WARP_N + warp_k_id * BLOCK_SIZE_N] ) = C_reg[0][m_tile*(WARP_N/MFMA_N) + n_tile];
+              //*(intx4*)( &out_smem[(m_tile * MFMA_M + row_id) * lds_n_offset  + n_tile*4 + col_id * 4 *  WARP_N / MFMA_N + warp_n_id * WARP_N + warp_k_id * BLOCK_N] ) = C_reg[0][m_tile*(WARP_N/MFMA_N) + n_tile];
+          }
+      }
 
+      __syncthreads();
+
+
+      if(warp_k_id == 0){
+          #pragma unroll
+          for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
+              #pragma unroll
+              for(int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++){
+                  C_reg[0][m_tile*(WARP_N/MFMA_N) + n_tile] = {0, 0, 0, 0};
+              }
+          }
+
+
+          #pragma unroll
+          for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
+              #pragma unroll
+              for(int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++){
+                  #pragma unroll
+                  for(int k_tile = 0; k_tile < warp_k_num; k_tile++){
+                      for(int i = 0; i < 4; ++i){
+                          C_reg[0][m_tile*(WARP_N/MFMA_N) + n_tile][i] += 
+                          out_smem[(m_tile * MFMA_M + row_id) * lds_n_offset  + n_tile * 16 + col_id * 4 + warp_n_id * WARP_N + k_tile * BLOCK_SIZE_N + i];
+                          //out_smem[(m_tile * MFMA_M + row_id) * lds_n_offset  + n_tile*4 + col_id * 4 *  WARP_N / MFMA_N  + warp_n_id * WARP_N + k_tile * BLOCK_N + i];
+                      }
+                  }
+              }
+          }
+      }
+  }
+#else
     if constexpr (warp_k_num > 1){
 
         constexpr int pading_n = WARP_N + 1;
@@ -507,7 +552,7 @@ __forceinline__ __device__ void  gemm_nt_marlin_decode(
                 #pragma unroll
                 for(int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++){ 
                    
-                    *(intx4*)(&out_smem[(m_tile * MFMA_M + row_id) * pading_n  + n_tile * 16 + col_id * 4 + (warp_k_id-1 +  warp_n_id * (warp_k_num-1))  * pading_n * 16])  = C_reg[0][m_tile*(WARP_N/MFMA_N) + n_tile];
+                    *(intx4*)(&out_smem[(warp_m_id * WARP_M + m_tile * MFMA_M + row_id) * pading_n  + n_tile * 16 + col_id * 4 + (warp_k_id-1 +  warp_n_id * (warp_k_num-1))  * pading_n * BLOCK_SIZE_M])  = C_reg[0][m_tile*(WARP_N/MFMA_N) + n_tile];
 
                 }
             }
@@ -523,7 +568,7 @@ __forceinline__ __device__ void  gemm_nt_marlin_decode(
                 for(int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++){
                     #pragma unroll
                     for(int k_tile = 0; k_tile < warp_k_num - 1; k_tile++){
-                        intx4 temp = *(intx4*)(&out_smem[(m_tile * MFMA_M + row_id) * pading_n  + n_tile * 16 + col_id * 4 + (k_tile +  warp_n_id * (warp_k_num-1))  * pading_n * 16]);
+                        intx4 temp = *(intx4*)(&out_smem[(warp_m_id * WARP_M + m_tile * MFMA_M + row_id) * pading_n  + n_tile * 16 + col_id * 4 + (k_tile +  warp_n_id * (warp_k_num-1))  * pading_n * BLOCK_SIZE_M]);
                         #pragma unroll
                         for(int i = 0; i < 4; ++i){
                             C_reg[0][m_tile*(WARP_N/MFMA_N) + n_tile][i] += temp[i];
@@ -534,9 +579,369 @@ __forceinline__ __device__ void  gemm_nt_marlin_decode(
             }
         }
     }
-
+#endif
 }
 
+// gemm_nt_bypass
+template<
+    typename Element, 
+    uint16_t WARP_NUM,
+    uint16_t BLOCK_SIZE_M, 
+    uint16_t BLOCK_SIZE_N, 
+    uint16_t BLOCK_SIZE_K, 
+    uint16_t WARP_M, 
+    uint16_t WARP_N, 
+    uint16_t WARP_K,
+    int SIZE_K,
+    int STAGE>                                                                                                            
+__forceinline__ __device__ void  gemm_nt_marlin_bypass(
+    const Element* input_ptr, 
+    const Element* weight_ptr, 
+    Element* A_lds,
+    Element* B_lds,
+    union_vec<Element,WARP_K/4> A_reg[][STAGE], // 2 = stage
+    union_vec<Element,WARP_K/4> B_reg[][STAGE], // 2 = stage
+    intx4 C_reg[][(WARP_M/16)*(WARP_N/16)],
+    int warp_id, 
+    int actual_m, 
+    const int size_m,
+    const int size_n,
+    const int size_k,
+    const int bidx) {
+
+    int lane_id = threadIdx.x & 63; // thread_id
+    int row_id = lane_id % 16;
+    int col_id = lane_id / 16;
+    constexpr int MFMA_M = 16;
+    constexpr int MFMA_N = 16;
+    constexpr int MFMA_K = 32;
+    constexpr int READ_K = 64; // k方向 4个线程 每个线程读16个int8
+    constexpr int warp_n_num = BLOCK_SIZE_N / WARP_N;
+    int warp_n_id = (warp_id ) % warp_n_num;
+    int warp_m_id = (warp_id ) / warp_n_num;
+
+
+    // 提前读取token_idx到reg
+    int g_row_A[(WARP_M / MFMA_M)][(WARP_K / READ_K)]; 
+    int lds_row_A[(WARP_M / MFMA_M)][(WARP_K / READ_K)];
+    int g_row_B[(WARP_N / MFMA_N)][(WARP_K / READ_K)];
+    
+
+    #pragma unroll
+    for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
+      #pragma unroll
+      for(int k_tile = 0; k_tile < WARP_K / READ_K; k_tile++){
+        int m_offset = warp_m_id * WARP_M + m_tile * MFMA_M + row_id;
+        //int global_offset = (m_offset + bidx * BLOCK_SIZE_M) >= actual_m ? actual_m % BLOCK_SIZE_M : m_offset;
+        int global_offset = m_offset;
+        g_row_A[m_tile][k_tile] = global_offset * size_k + col_id * 16 + k_tile * READ_K;
+        lds_row_A[m_tile][k_tile] = m_offset * WARP_K + col_id * 16 + k_tile * READ_K * BLOCK_SIZE_M;
+      }
+    }
+
+    #pragma unroll
+    for(int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++){
+        int n_offset = warp_n_id * WARP_N + row_id + n_tile * MFMA_N;
+        #pragma unroll
+        for(int k_tile = 0; k_tile < WARP_K / READ_K; k_tile++){
+          g_row_B[n_tile][k_tile] = (n_offset / 16) * 16 * size_k + (n_offset % 16) * 16 + col_id * 16 * 16 + k_tile * READ_K * 16;
+        }
+    }
+
+    // mainloop  不加流水
+    for(int k = 0; k < size_k / WARP_K; ++k){
+      int A_k_offset = k * WARP_K;
+      int B_k_offset = k * WARP_K * 16;
+     
+      auto A_ptr = tcp_cache_swizzle_func<64, Element>(input_ptr + A_k_offset);
+      auto B_ptr = weight_ptr + B_k_offset;
+
+      //读取A矩阵到LDS
+      int A_block_buffer_load_global_offset = 0; 
+      int A_lds_stage_offset_loop = 0;
+      buffer_load_lds_tile_pad_sorted_token_dword_lds4(WARP_NUM, size_k, BLOCK_SIZE_M, WARP_K, Element, A_ptr, A_lds, 
+      A_block_buffer_load_global_offset, A_lds_stage_offset_loop, BLOCK_SIZE_K, warp_id, lane_id); 
+      
+      vmcnt_wait(0);
+      //读取B矩阵到REG
+      #pragma unroll
+      for(int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++){
+          #pragma unroll
+          for(int k_tile = 0; k_tile < WARP_K / READ_K; k_tile++){
+              buffer_load_reg_dwordx4(B_ptr, B_reg[n_tile][0].int4_array[k_tile], 0, g_row_B[n_tile][k_tile]);
+          }
+      }
+
+      vmcnt_wait(0);
+      //读取A矩阵到REG
+      #pragma unroll
+      for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
+          #pragma unroll
+          for(int k_tile = 0; k_tile < WARP_K / READ_K; k_tile++){
+              A_reg[m_tile][0].int4_array[k_tile] = *(intx4*)(A_lds + lds_row_A[m_tile][k_tile]);
+          }
+      }
+      lgkmcnt_wait_barrier(0);
+      //计算
+      #pragma unroll
+      for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
+          #pragma unroll
+          for(int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++){
+              #pragma unroll
+              for(int k_tile = 0; k_tile < WARP_K / MFMA_K; k_tile++){
+                  C_reg[0][m_tile*(WARP_N/MFMA_N) + n_tile] = mmac<Element>(
+                              *(typename vec<Element, 8>::type*)(&A_reg[m_tile][0].int8t_array[k_tile]), 
+                              *(typename vec<Element, 8>::type*)(&B_reg[n_tile][0].int8t_array[k_tile]), 
+                              C_reg[0][m_tile*(WARP_N/MFMA_N) + n_tile]);  
+              }
+          }
+      }
+    }  
+  
+}
+
+// gemm_nt_marlin_prefill
+template<
+    typename Element, 
+    uint16_t WARP_NUM,
+    uint16_t BLOCK_M, 
+    uint16_t BLOCK_N, 
+    uint16_t BLOCK_K, 
+    uint16_t WARP_M, 
+    uint16_t WARP_N, 
+    uint16_t WARP_K,
+    int SIZE_K,
+    int STAGES>                                                                                                             
+__forceinline__ __device__ void  gemm_nt_marlin_prefill(
+  const Element* input_ptr, 
+  const Element* weight_ptr, 
+  Element* A_lds,
+  Element* B_lds,
+  union_vec<Element, 8> A_reg[][WARP_K/32], // 2 = stage
+  union_vec<Element, 8> B_reg[][WARP_K/32], // 2 = stage
+  intx4 C_reg[][(WARP_M/16)*(WARP_N/16)],
+  int warp_id, 
+  int actual_m, 
+  const int size_m,
+  const int size_n,
+  const int size_k,
+  const int bidx) {
+
+
+    int lane_id = threadIdx.x & 63; // thread_id
+    int row_id = lane_id % 16;
+    int col_id = lane_id / 16;
+    constexpr int MFMA_M = 16;
+    constexpr int MFMA_N = 16;
+    constexpr int MFMA_K = 32;
+    const int warp_n_num = BLOCK_N / WARP_N;
+    const int marlin_tile_k = 64;
+    const int marlin_iter_num = marlin_tile_k / WARP_K; // only value 2 or 1
+    const int shift_value = marlin_iter_num - 1;  //  1 or 0
+    const int switch_value = marlin_iter_num >> 1; // 1 or 0
+    const int marlin_warp_k = std::max(marlin_tile_k, WARP_K);
+    const int seqlen_B_stride = WARP_K * 16;
+    constexpr int vec_size = 8;
+    int warp_n_id = warp_id % warp_n_num;
+    int warp_m_id = warp_id / warp_n_num;
+
+    int precompute_A_lds_offset[(WARP_M/MFMA_M)*(WARP_K/MFMA_K)]; 
+    int precompute_B_lds_offset[(WARP_N/MFMA_N)*(WARP_K/MFMA_K)]; 
+    typename vec<Element,8>::type *B_lds_v8i8 = (typename vec<Element,8>::type *)(B_lds);
+    typename vec<Element,8>::type *A_lds_v8i8 = (typename vec<Element,8>::type *)(A_lds);
+
+    int A_lds_stage_offset = STAGES == 1 ? 0 : BLOCK_M * WARP_K; // A tile拿 1 * 16x64的大小
+    int B_lds_stage_offset = STAGES == 1 ? 0 : BLOCK_N * WARP_K; // B tile拿 4 * 32x64的大小,
+#if 1
+    int stage_id_reg_A = 0;
+    int stage_id_reg_B = 0;
+
+    {
+        auto A_ptr = tcp_cache_swizzle_func<64, Element>(input_ptr + 0); // 配置全局显存信息
+        auto B_ptr = tcp_cache_swizzle_func<64, Element>(weight_ptr + 0); // 配置全局显存信息
+
+        #pragma unroll // 预加载STAGES-1的数据
+        for(int stage_id_num=0; stage_id_num<STAGES-1; stage_id_num++){
+
+            if(1) { // 预加载A矩阵
+                int A_block_buffer_load_global_offset = stage_id_num * WARP_K; 
+                int A_lds_stage_offset_loop = stage_id_num * A_lds_stage_offset; 
+                buffer_load_lds_tile_pad_sorted_token(WARP_NUM, size_k, BLOCK_M, WARP_K, Element, A_ptr, A_lds, A_block_buffer_load_global_offset, A_lds_stage_offset_loop, BLOCK_K, warp_id, lane_id, vec_size);                
+            }
+
+            if(1) { // 预加载B矩阵
+                //int B_block_buffer_load_global_offset = (1 - switch_value) * stage_id_num * seqlen_B_stride + switch_value * ((stage_id_num >> shift_value) * seqlen_B_stride + (stage_id_num & shift_value) * WARP_K * 16); 
+                int B_block_buffer_load_global_offset = stage_id_num * seqlen_B_stride;
+                int B_lds_stage_offset_loop = stage_id_num * B_lds_stage_offset; 
+                buffer_load_lds_tile_pad_weight(WARP_NUM, size_k, BLOCK_N, WARP_K, Element, B_ptr, B_lds, B_block_buffer_load_global_offset, B_lds_stage_offset_loop, BLOCK_K, warp_id, lane_id,
+                  vec_size);
+                // buffer_load_lds_tile_pad_weight(WARP_NUM, marlin_warp_k, BLOCK_N, WARP_K, Element, B_ptr, B_lds, B_block_buffer_load_global_offset, B_lds_stage_offset_loop, BLOCK_K, warp_id, lane_id,
+                //                                             vec_size);
+            }
+        }
+    }
+
+    // 构建A矩阵读取索引
+    #pragma unroll 
+    for(int min_tile_m=0; min_tile_m<(WARP_M/MFMA_M); min_tile_m++) { 
+        #pragma unroll
+        for(int min_tile_k=0; min_tile_k<(WARP_K/MFMA_K); min_tile_k++) {
+            // int lds_offset = min_tile_k * 4 + min_tile_n*32 + (lane_id & 15)*16 + ((lane_id & 15)>>2) + ((lane_id/16) & 1)*8 + (lane_id/32); // warp_layout：16x4
+            // 线程布局16x4,取16x64的数据,k方向的stride为WARP_K,也正好是WARP_K个byte,换算成dword:WARP_K/4,k方向每个线程取MFMA_K/4=8个元素,即2个dword
+            // int lds_col = (min_tile_k * MFMA_K) / 4 + (lane_id/16)*2;
+            //int lds_row = (lane_id & 15);
+            // int vec_size_dword = vec_size/4/*dword*/;
+            // int phase = (lds_row/per_phase) % max_phase;
+            // int col_swizzle = ((lds_col/vec_size_dword) ^ phase) * vec_size_dword;
+            int lds_offset = warp_m_id * (WARP_M*WARP_K)/4 + (min_tile_m * MFMA_M + row_id)*WARP_K/4/*dword*/ + col_id * 2 + (min_tile_k * MFMA_K) / 4; 
+            precompute_A_lds_offset[min_tile_m * (WARP_K/MFMA_K) + min_tile_k] = lds_offset; // 装载了两次,
+        }
+    }
+    // 构建B矩阵读取索引
+    #pragma unroll 
+    for(int min_tile_n=0; min_tile_n<(WARP_N/MFMA_N); min_tile_n++) { 
+        #pragma unroll
+        for(int min_tile_k=0; min_tile_k<(WARP_K/MFMA_K); min_tile_k++) { 
+            {
+                // int lds_col = (min_tile_k * MFMA_K) / 4 + (lane_id/16)*2;
+                // int lds_row = (lane_id & 15);
+                // int vec_size_dword = vec_size/4/*dword*/;
+                // int phase = (lds_row/per_phase) % max_phase;
+                // int col_swizzle = ((lds_col/vec_size_dword) ^ phase) * vec_size_dword;
+                //int lds_offset = warp_n_id * (WARP_N*WARP_K)/4 + min_tile_n * (MFMA_N*WARP_K/4) + lds_row * (WARP_K/4);/*dword*/
+
+                int lds_offset = warp_n_id * (WARP_N*WARP_K)/4 + min_tile_n * (MFMA_N*WARP_K/4) + row_id * (WARP_K/4) + col_id * 2 + (min_tile_k * MFMA_K) / 4;/*dword*/
+                //int lds_offset = warp_n_id * (WARP_N*WARP_K)/4 + min_tile_n * (MFMA_N*WARP_K/4) + row_id * (16/4) + col_id % 2 + (col_id / 2) *16*4 + (min_tile_k * MFMA_K * 16) / 4;/*dword*/
+                precompute_B_lds_offset[min_tile_n*(WARP_K/MFMA_K) + min_tile_k] = lds_offset;
+            } 
+        }
+    }
+
+    for(int k=0; k < size_k/WARP_K - (STAGES - 1); k++){
+
+        int k_offset = k * WARP_K;
+        //int b_offset = (1 - switch_value) * k * seqlen_B_stride + switch_value * ((k + (STAGES - 1)) >> shift_value) * seqlen_B_stride;
+        int b_offset =  k * seqlen_B_stride;
+        auto A_ptr = tcp_cache_swizzle_func<64, Element>(input_ptr + k_offset); // 配置全局显存信息
+        auto B_ptr = tcp_cache_swizzle_func<64, Element>(weight_ptr + b_offset); // 配置全局显存信息
+        { 
+            // 预加载A矩阵->lds
+            int A_block_buffer_load_global_offset = (STAGES - 1) * WARP_K; 
+            int A_lds_stage_offset_loop = ((k+(STAGES - 1)) & (STAGES - 1)) * A_lds_stage_offset; 
+            buffer_load_lds_tile_pad_sorted_token(WARP_NUM, size_k, BLOCK_M, WARP_K, Element, A_ptr, A_lds, A_block_buffer_load_global_offset, A_lds_stage_offset_loop, BLOCK_K, warp_id, lane_id,
+                                                        vec_size);                
+
+            // 预加载B矩阵->lds
+            //int B_block_buffer_load_global_offset = (1 - switch_value) * (STAGES - 1) * seqlen_B_stride + switch_value * ((k + (STAGES - 1)) & shift_value) * WARP_K * 16;
+            int B_block_buffer_load_global_offset = (STAGES - 1) * seqlen_B_stride;
+            int B_lds_stage_offset_loop = ((k+(STAGES - 1)) & (STAGES - 1)) * B_lds_stage_offset; 
+
+            buffer_load_lds_tile_pad_weight(WARP_NUM, size_k, BLOCK_N, WARP_K, Element, B_ptr, B_lds, B_block_buffer_load_global_offset, B_lds_stage_offset_loop, BLOCK_K, warp_id, lane_id,
+                                                    vec_size);  
+        }
+
+        vmcnt_wait(((BLOCK_N * WARP_K) / (4*64)/WARP_NUM + (BLOCK_M*WARP_K) / (4*64)/WARP_NUM) * (STAGES - 1));
+
+        stage_id_reg_A = k & (STAGES-1);
+        int A_lds_stage_offset_loop = stage_id_reg_A * A_lds_stage_offset;
+        int B_lds_stage_offset_loop = stage_id_reg_A * B_lds_stage_offset;
+        // 这里就开始从lds里面读取出来到vgpr了
+        for(int k_idx = 0; k_idx < WARP_K / MFMA_K; k_idx++){ 
+            { // 加载A矩阵
+                ds_read2_tile_pad_no_wait(WARP_M, k_idx, WARP_NUM, Element, A_lds_v8i8, precompute_A_lds_offset, A_lds_stage_offset_loop/4, A_reg, stage_id_reg_A); // stage_id_reg_A: 0, 1
+            }
+            { // 加载B矩阵
+                ds_read2_tile_pad_no_wait(WARP_N, k_idx, WARP_NUM, Element, B_lds_v8i8, precompute_B_lds_offset, B_lds_stage_offset_loop/4, B_reg, stage_id_reg_B);
+            }
+        }
+
+        lgkmcnt_wait_barrier(0);
+
+        #pragma unroll
+        for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
+            #pragma unroll
+            for(int min_tile_m=0; min_tile_m<(WARP_M/MFMA_M); min_tile_m++) { 
+                #pragma unroll
+                for(int min_tile_n=0; min_tile_n<(WARP_N/MFMA_N); min_tile_n++) {
+                    C_reg[0][min_tile_m*(WARP_N / MFMA_N) + min_tile_n] = mmac<Element>(
+                        *(typename vec<Element, 8>::type*)(&A_reg[stage_id_reg_A * (WARP_M/MFMA_M) + min_tile_m][min_tile_k].scalar_array[0]), 
+                        *(typename vec<Element, 8>::type*)(&B_reg[min_tile_n][min_tile_k].scalar_array[0]), 
+                        C_reg[0][min_tile_m*(WARP_N/MFMA_N) + min_tile_n]);        
+                }
+            }
+        }
+    }
+
+    ///////////////////////////////////////////////////// for 迭代完 ///////////////////////////////////////////////////////////////////////////
+    #pragma unroll
+    for(int stage_id=0; stage_id<STAGES-2; stage_id++){
+        vmcnt_wait(((BLOCK_N * WARP_K) / (4*64)/WARP_NUM + (BLOCK_M*WARP_K) / (4*64)/WARP_NUM) * (STAGES-2-stage_id));
+        {
+            stage_id_reg_A = stage_id+1;
+            int A_lds_stage_offset_loop = stage_id_reg_A * A_lds_stage_offset;
+            int B_lds_stage_offset_loop = stage_id_reg_A * B_lds_stage_offset;
+            // 这里就开始从lds里面读取出来到vgpr了
+            for(int k_idx = 0; k_idx < WARP_K / MFMA_K; k_idx++){ 
+                // 加载A矩阵
+                ds_read2_tile_pad_no_wait(WARP_M, k_idx, WARP_NUM, Element, A_lds_v8i8, precompute_A_lds_offset, A_lds_stage_offset_loop/4, A_reg, stage_id_reg_A); // stage_id_reg_A: 0, 1     
+                // 加载B矩阵
+                ds_read2_tile_pad_no_wait(WARP_N, k_idx, WARP_NUM, Element, B_lds_v8i8, precompute_B_lds_offset, B_lds_stage_offset_loop/4, B_reg, stage_id_reg_B);
+            }
+        }
+
+        lgkmcnt_wait_barrier(0);
+
+        #pragma unroll
+        for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
+            #pragma unroll
+            for(int min_tile_m=0; min_tile_m<(WARP_M/MFMA_M); min_tile_m++) { 
+                #pragma unroll
+                for(int min_tile_n=0; min_tile_n < (WARP_N/MFMA_N); min_tile_n++) {
+                    C_reg[0][min_tile_m*(WARP_N/MFMA_N) + min_tile_n] = mmac<Element>(
+                        *(typename vec<Element, 8>::type*)(&A_reg[stage_id_reg_A * (WARP_M/MFMA_M) + min_tile_m][min_tile_k].scalar_array[0]), 
+                        *(typename vec<Element, 8>::type*)(&B_reg[min_tile_n][min_tile_k].scalar_array[0]), 
+                        C_reg[0][min_tile_m*(WARP_N/MFMA_N) + min_tile_n]); 
+                }
+            }
+        }
+    }
+
+    // 为了最后一次等到vmcnt_wait=0
+    vmcnt_wait(0);
+    {
+        stage_id_reg_A = STAGES-1;
+        int A_lds_stage_offset_loop = stage_id_reg_A * A_lds_stage_offset;
+        int B_lds_stage_offset_loop = stage_id_reg_A * B_lds_stage_offset;
+        // 这里就开始从lds里面读取出来到vgpr了
+        for(int k_idx = 0; k_idx < WARP_K / MFMA_K; k_idx++){ 
+            // 加载A矩阵
+            ds_read2_tile_pad_no_wait(WARP_M, k_idx, WARP_NUM, Element, A_lds_v8i8, precompute_A_lds_offset, A_lds_stage_offset_loop/4, A_reg, stage_id_reg_A); // stage_id_reg_A: 0, 1     
+            // 加载B矩阵
+            ds_read2_tile_pad_no_wait(WARP_N, k_idx, WARP_NUM, Element, B_lds_v8i8, precompute_B_lds_offset, B_lds_stage_offset_loop/4, B_reg, stage_id_reg_B);
+        }
+    }
+
+    lgkmcnt_wait_barrier(0);
+
+    #pragma unroll
+    for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
+        #pragma unroll
+        for(int min_tile_m=0; min_tile_m<(WARP_M/MFMA_M); min_tile_m++) { 
+            #pragma unroll
+            for(int min_tile_n=0; min_tile_n < (WARP_N/MFMA_N); min_tile_n++) {
+                C_reg[0][min_tile_m*(WARP_N/MFMA_N) + min_tile_n] = mmac<Element>(
+                    *(typename vec<Element, 8>::type*)(&A_reg[stage_id_reg_A * (WARP_M/MFMA_M) + min_tile_m][min_tile_k].scalar_array[0]), 
+                    *(typename vec<Element, 8>::type*)(&B_reg[min_tile_n][min_tile_k].scalar_array[0]), 
+                    C_reg[0][min_tile_m*(WARP_N/MFMA_N) + min_tile_n]); 
+            }
+        }
+    }
+    lgkmcnt_wait_barrier(0);
+
+#endif
+}
+
+// cuda deepgemm kernel 过lds版本
 // cuda deepgemm kernel
 template<
   typename Element, 
@@ -551,7 +956,7 @@ template<
   int SIZE_K,
   int STAGES
   > 
-__global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED(
+__global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_PREFILL_MARLIN_TN_GROUPGEMM_MASKED(
   const Element* __restrict__ input,
   const Element* __restrict__ qweight,
   OutputType* __restrict__ output,
@@ -594,37 +999,35 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
   int row_id = lane_id % 16;
   int col_id = lane_id / 16;
   constexpr int warp_n_num = BLOCK_SIZE_N / WARP_N;
-  constexpr int warp_k_num = BLOCK_SIZE_K / WARP_K;
-  int warp_k_id = warp_id % warp_k_num;
-  int warp_n_id = warp_id / warp_k_num;
+  int warp_n_id = warp_id % warp_n_num;
+  int warp_m_id = warp_id / warp_n_num;
 
   extern __shared__ Element smem[]; // 声明lds信息
   Element* input_lds = (Element*)&(smem); // decode这里没用
-  Element* qweight_lds = input_lds; // decode这里没用
+  Element* qweight_lds = input_lds + STAGES * (BLOCK_SIZE_M * WARP_K); // 按照最简单的方式分块
   OutputType* output_lds = (OutputType*)&(smem); // 重复使用lds,留给output_lds
-  
-  union_vec<Element, WARP_K / 4> A_reg[WARP_M / mfma_m][STAGES]; 
-  union_vec<Element, WARP_K / 4> B_reg[WARP_N / mfma_n][STAGES];
+
+  union_vec<Element, 8> A_reg[WARP_M / mfma_m * STAGES][WARP_K/mfma_k]; 
+  union_vec<Element, 8> B_reg[WARP_N / mfma_n][WARP_K/mfma_k];
   intx4 C_reg[1][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0}; 
 
 
   // device gemm todo 
-  gemm_nt_marlin_decode<Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, SIZE_K, STAGES>
+  gemm_nt_marlin_prefill<Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, SIZE_K, STAGES>
     (g_input, g_qweight, input_lds, qweight_lds,
      A_reg, B_reg, C_reg, warp_id, actual_m, size_m, size_n, size_k, bidx);
 
   // write global mem
-  if(warp_k_id == 0 || warp_k_num == 1)
   {
     for(int min_tile_m = 0; min_tile_m < WARP_M / mfma_m; min_tile_m++){
-      float a_scale = g_input_scale[min_tile_m * mfma_m + row_id];
+      float a_scale = g_input_scale[warp_m_id * WARP_M + min_tile_m * mfma_m + row_id];
       for(int min_tile_n = 0; min_tile_n < WARP_N / mfma_n; min_tile_n++){
         #pragma unroll  
         for(int reg_id = 0; reg_id < 4; reg_id++){
-          //float b_scale = b_scale_ptr + min_tile_n * mfma_n + col_id + reg_id * 4;
           float b_scale = g_weight_scale[warp_n_id * WARP_N + min_tile_n * mfma_n + col_id + reg_id * 4];
           float value = C_reg[0][min_tile_m * WARP_N/mfma_n + min_tile_n][reg_id] * a_scale * b_scale; 
-          int index = min_tile_m * mfma_m * BLOCK_SIZE_N + min_tile_n * mfma_n + warp_n_id * WARP_N + (lane_id & 15 ) * BLOCK_SIZE_N + reg_id * 4 + lane_id / 16 + (min_tile_m * mfma_m + (lane_id % 16) )/2 * 2/*padding*/;
+          int index = warp_m_id * WARP_M * BLOCK_SIZE_N + min_tile_m * mfma_m * BLOCK_SIZE_N + min_tile_n * mfma_n + warp_n_id * WARP_N + 
+          (lane_id & 15 ) * BLOCK_SIZE_N + reg_id * 4 + lane_id / 16 + (min_tile_m * mfma_m + warp_m_id * WARP_M + (lane_id % 16) )/2 * 2/*padding*/;
           output_lds[index] = f32_to_output<OutputType>(value);
           // #if defined(__gfx938__)
           // output_lds[index] = __builtin_hcu_cvt_bf16_f32(value, false, false); //fp32->bf16 精度有问题
@@ -645,7 +1048,8 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
     int m_idx = threadIdx.x / N_thread;  
     int n_idx = threadIdx.x % N_thread;  
     for(; m_idx < BLOCK_SIZE_M; m_idx += (WARP_NUM*64) / N_thread) {
-      if(m_idx < actual_m) {
+      //if(m_idx < actual_m) 
+      {
         *reinterpret_cast<vec_bf16_8*>(&g_output[m_idx * size_n + n_idx * 8]) = 
         *reinterpret_cast<vec_bf16_8*>(&output_lds[m_idx * BLOCK_SIZE_N + n_idx * 8 + m_idx/2 * 2/*padding*/]);
       }
@@ -653,6 +1057,261 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
   } 
 /////////////////////////////////////////////////src///////////////////////////////////////////////////////////////////
 
+}
+
+// A过lds B读到reg
+// 不用slick
+template<
+  typename Element, 
+  typename OutputType, 
+  uint16_t WARP_NUM,
+  uint16_t BLOCK_SIZE_M, 
+  uint16_t BLOCK_SIZE_N, 
+  uint16_t BLOCK_SIZE_K, 
+  uint16_t WARP_M, 
+  uint16_t WARP_N, 
+  uint16_t WARP_K,
+  int SIZE_K
+  > 
+__global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_BYPASS_MASKED(
+  const Element* __restrict__ input,
+  const Element* __restrict__ qweight,
+  OutputType* __restrict__ output,
+  float* __restrict__ input_scale,
+  float* __restrict__ weight_scale,
+  const int32_t* __restrict__ masked_m,  // [16,1]
+  const int32_t experts_num, // 专家数
+  uint32_t size_m,
+  uint32_t size_n, 
+  uint32_t size_k
+) {
+  constexpr int mfma_m = 16;
+  constexpr int mfma_n = 16;
+  constexpr int mfma_k = 32;
+  constexpr int STAGES = BLOCK_SIZE_K / WARP_K;
+  const int bidx = blockIdx.z; // pid_m  m方向z
+  const int bidy = blockIdx.y; // pid_n  n方向
+  const int bidz = blockIdx.x; // pid_k  e方向
+  const int real_m = masked_m[bidz];
+  const int actual_m = ((real_m + BLOCK_SIZE_M - 1) / BLOCK_SIZE_M) * BLOCK_SIZE_M; //往上取block的整数幂
+
+
+  if(bidx * BLOCK_SIZE_M >= actual_m) {
+    return; // 对于无效的block,直接返回
+  }
+
+  const uint32_t input_offset = bidz * size_m * size_k + bidx * BLOCK_SIZE_M * size_k; 
+  const uint32_t qweight_offset = bidz * size_n * size_k + bidy * BLOCK_SIZE_N * size_k;
+  const uint32_t output_offset = bidz * size_m * size_n + bidx * BLOCK_SIZE_M * size_n + bidy * BLOCK_SIZE_N; 
+  const uint32_t input_scale_offset = bidz * size_m + bidx * BLOCK_SIZE_M; 
+  const uint32_t weight_scale_offset = bidz * size_n + bidy * BLOCK_SIZE_N; 
+
+  auto g_input = input + input_offset;
+  auto g_qweight = qweight + qweight_offset;
+  auto g_input_scale = input_scale + input_scale_offset;
+  auto g_weight_scale = weight_scale + weight_scale_offset;
+  OutputType* g_output = output + output_offset;
+
+  int warp_id_vec = threadIdx.x / 64; //warp id in a block
+  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
+  int lane_id = threadIdx.x & 63; // thread_id
+  int row_id = lane_id % 16;
+  int col_id = lane_id / 16;
+  constexpr int warp_n_num = BLOCK_SIZE_N / WARP_N;
+  constexpr int warp_m_num = WARP_M / mfma_m;
+  int warp_n_id = (warp_id) % warp_n_num;
+  int warp_m_id = (warp_id) / warp_n_num;
+
+  extern __shared__ Element smem[]; // 声明lds信息
+  Element* input_lds = (Element*)&(smem); // decode这里没用
+  Element* qweight_lds = input_lds + STAGES * (BLOCK_SIZE_M * WARP_K);
+  OutputType* output_lds = (OutputType*)&(smem); // 重复使用lds,留给output_lds
+  
+  union_vec<Element, WARP_K / 4> A_reg[WARP_M / mfma_m][STAGES]; 
+  union_vec<Element, WARP_K / 4> B_reg[WARP_N / mfma_n][STAGES];
+  intx4 C_reg[1][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0}; 
+
+  gemm_nt_marlin_bypass<Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, SIZE_K, STAGES>
+    (g_input, g_qweight, input_lds, qweight_lds,
+     A_reg, B_reg, C_reg, warp_id, real_m, size_m, size_n, size_k, bidx);
+    
+
+
+  // write global mem
+#if 1
+ 
+  for(int min_tile_m = 0; min_tile_m < WARP_M / mfma_m; min_tile_m++){
+
+    float a_scale = g_input_scale[warp_m_id * WARP_M + min_tile_m * mfma_m + row_id];
+    for(int min_tile_n = 0; min_tile_n < WARP_N / mfma_n; min_tile_n++){
+      #pragma unroll  
+      for(int reg_id = 0; reg_id < 4; reg_id++){
+        float b_scale = g_weight_scale[warp_n_id * WARP_N + min_tile_n * mfma_n + col_id + reg_id * 4];
+        float value = C_reg[0][min_tile_m * WARP_N/mfma_n + min_tile_n][reg_id] * a_scale * b_scale; 
+        //int m_offset = min_tile_m * mfma_m + warp_m_id * WARP_M + row_id;
+        int m_offset = warp_m_id * WARP_M + row_id;
+        int index = m_offset * BLOCK_SIZE_N + min_tile_n * mfma_n + warp_n_id * WARP_N + reg_id * 4 + col_id + ( m_offset )/2 * 2/*padding*/;
+        output_lds[index] = f32_to_output<OutputType>(value);
+        // #if defined(__gfx938__)
+        // output_lds[index] = __builtin_hcu_cvt_bf16_f32(value, false, false); //fp32->bf16 精度有问题
+        // #endif
+      }
+    }
+
+    __syncthreads();
+
+    // 最大化利用dwordx4 通用
+    const int tid = threadIdx.x;
+    constexpr int N_thread = BLOCK_SIZE_N / 8;  //N方向需要的线程数 使用dwordx4即8个bf16
+    constexpr int WARP_M_LOOP_NUM = WARP_M / mfma_m;
+    using vec_bf16_8 = __attribute__((__vector_size__(8 * sizeof(uint16_t)))) unsigned short;
+    int m_idx = threadIdx.x / N_thread;  
+    int n_idx = threadIdx.x % N_thread;  
+    for(; m_idx < BLOCK_SIZE_M; m_idx += (WARP_NUM*64) / N_thread) {
+      if (WARP_M_LOOP_NUM > 1) {
+        if(m_idx + bidx * BLOCK_SIZE_M < real_m) {
+          int global_m_idx = (m_idx / mfma_m) * WARP_M + (m_idx % mfma_m) + min_tile_m * mfma_m;
+          *reinterpret_cast<vec_bf16_8*>(&g_output[global_m_idx * size_n + n_idx * 8]) = 
+          //*reinterpret_cast<vec_bf16_8*>(&output_lds[m_idx * BLOCK_SIZE_N + n_idx * 8 ]);
+          *reinterpret_cast<vec_bf16_8*>(&output_lds[m_idx * BLOCK_SIZE_N + n_idx * 8 + m_idx/2 * 2/*padding*/]);
+        }
+      } else{
+        if(m_idx + bidx * BLOCK_SIZE_M < real_m) {
+          *reinterpret_cast<vec_bf16_8*>(&g_output[m_idx * size_n + n_idx * 8]) = 
+          *reinterpret_cast<vec_bf16_8*>(&output_lds[m_idx * BLOCK_SIZE_N + n_idx * 8 + m_idx/2 * 2/*padding*/]);
+        }
+      }
+    } 
+    lgkmcnt_wait_barrier(0);
+
+  } // for min_tile_m
+  
+    
+
+  
+    
+#endif
+}
+
+// cuda deepgemm kernel 
+// A和B都不过LDS  用的slick
+template<
+  typename Element, 
+  typename OutputType, 
+  uint16_t WARP_NUM,
+  uint16_t BLOCK_SIZE_M, 
+  uint16_t BLOCK_SIZE_N, 
+  uint16_t BLOCK_SIZE_K, 
+  uint16_t WARP_M, 
+  uint16_t WARP_N, 
+  uint16_t WARP_K,
+  int SIZE_K,
+  int STAGES
+  > 
+__global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED(
+  const Element* __restrict__ input,
+  const Element* __restrict__ qweight,
+  OutputType* __restrict__ output,
+  float* __restrict__ input_scale,
+  float* __restrict__ weight_scale,
+  const int32_t* __restrict__ masked_m,  // [16,1]
+  const int32_t experts_num, // 专家数
+  uint32_t size_m,
+  uint32_t size_n, 
+  uint32_t size_k
+) {
+  constexpr int mfma_m = 16;
+  constexpr int mfma_n = 16;
+  constexpr int mfma_k = 32;
+  constexpr int WARP_K_NUM = BLOCK_SIZE_K / WARP_K;
+  const int bidx = blockIdx.z; // pid_m  m方向z
+  const int bidy = blockIdx.y; // pid_n  n方向
+  const int bidz = blockIdx.x; // pid_k  e方向
+  const int real_m = masked_m[bidz];
+  const int actual_m = ((real_m + BLOCK_SIZE_M - 1) / BLOCK_SIZE_M) * BLOCK_SIZE_M; //往上取block的整数幂
+
+
+  if(bidx * BLOCK_SIZE_M >= actual_m) return; // 对于无效的block,直接返回
+
+  const uint32_t input_offset = bidz * size_m * size_k + bidx * BLOCK_SIZE_M * size_k; 
+  const uint32_t qweight_offset = bidz * size_n * size_k + bidy * BLOCK_SIZE_N * size_k;
+  //const uint32_t qweight_offset = bidz * size_n * size_k + bidy * BLOCK_SIZE_N * 64; // moe
+  const uint32_t output_offset = bidz * size_m * size_n + bidx * BLOCK_SIZE_M * size_n + bidy * BLOCK_SIZE_N; 
+  const uint32_t input_scale_offset = bidz * size_m + bidx * BLOCK_SIZE_M; 
+  const uint32_t weight_scale_offset = bidz * size_n + bidy * BLOCK_SIZE_N; 
+
+  auto g_input = input + input_offset;
+  auto g_qweight = qweight + qweight_offset;
+  auto g_input_scale = input_scale + input_scale_offset;
+  auto g_weight_scale = weight_scale + weight_scale_offset;
+  OutputType* g_output = output + output_offset;
+
+  int warp_id_vec = threadIdx.x / 64; //warp id in a block
+  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
+  int lane_id = threadIdx.x & 63; // thread_id
+  int row_id = lane_id % 16;
+  int col_id = lane_id / 16;
+  constexpr int warp_n_num = BLOCK_SIZE_N / WARP_N;
+  constexpr int warp_k_num = BLOCK_SIZE_K / WARP_K;
+
+  int warp_k_id = warp_id % warp_k_num;
+  int warp_n_id = (warp_id / warp_k_num) % warp_n_num;
+  int warp_m_id = (warp_id / warp_k_num) / warp_n_num;
+
+  extern __shared__ Element smem[]; // 声明lds信息
+  Element* input_lds = (Element*)&(smem); // decode这里没用
+  Element* qweight_lds = input_lds; // decode这里没用
+  OutputType* output_lds = (OutputType*)&(smem); // 重复使用lds,留给output_lds
+  
+  union_vec<Element, WARP_K / 4> A_reg[WARP_M / mfma_m][STAGES]; 
+  union_vec<Element, WARP_K / 4> B_reg[WARP_N / mfma_n][STAGES];
+  intx4 C_reg[1][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0}; 
+
+
+  // device gemm todo 
+  gemm_nt_marlin_decode<Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, SIZE_K, STAGES>
+    (g_input, g_qweight, input_lds, qweight_lds,
+     A_reg, B_reg, C_reg, warp_id, real_m, size_m, size_n, size_k, bidx);
+
+  // write global mem
+  if(warp_k_id == 0 || warp_k_num == 1)
+  {
+    for(int min_tile_m = 0; min_tile_m < WARP_M / mfma_m; min_tile_m++){
+      float a_scale = g_input_scale[warp_m_id * WARP_M + min_tile_m * mfma_m + row_id];
+      for(int min_tile_n = 0; min_tile_n < WARP_N / mfma_n; min_tile_n++){
+        #pragma unroll  
+        for(int reg_id = 0; reg_id < 4; reg_id++){
+          float b_scale = g_weight_scale[warp_n_id * WARP_N + min_tile_n * mfma_n + col_id + reg_id * 4];
+          float value = C_reg[0][min_tile_m * WARP_N/mfma_n + min_tile_n][reg_id] * a_scale * b_scale; 
+          int m_offset = min_tile_m * mfma_m + warp_m_id * WARP_M + row_id;
+          int index = m_offset * BLOCK_SIZE_N + min_tile_n * mfma_n + warp_n_id * WARP_N + reg_id * 4 + col_id + ( m_offset )/2 * 2/*padding*/;
+          output_lds[index] = f32_to_output<OutputType>(value);
+          // #if defined(__gfx938__)
+          // output_lds[index] = __builtin_hcu_cvt_bf16_f32(value, false, false); //fp32->bf16 精度有问题
+          // #endif
+        }
+      }
+    }
+  }
+
+  __syncthreads();
+
+  
+  {
+    // 最大化利用dwordx4 通用
+    const int tid = threadIdx.x;
+    constexpr int N_thread = BLOCK_SIZE_N / 8;  //N方向需要的线程数 使用dwordx4即8个bf16
+    using vec_bf16_8 = __attribute__((__vector_size__(8 * sizeof(uint16_t)))) unsigned short;
+    int m_idx = threadIdx.x / N_thread;  
+    int n_idx = threadIdx.x % N_thread;  
+    for(; m_idx < BLOCK_SIZE_M; m_idx += (WARP_NUM*64) / N_thread) {
+      if(m_idx < real_m) {
+        *reinterpret_cast<vec_bf16_8*>(&g_output[m_idx * size_n + n_idx * 8]) = 
+        //*reinterpret_cast<vec_bf16_8*>(&output_lds[m_idx * BLOCK_SIZE_N + n_idx * 8 ]);
+        *reinterpret_cast<vec_bf16_8*>(&output_lds[m_idx * BLOCK_SIZE_N + n_idx * 8 + m_idx/2 * 2/*padding*/]);
+      }
+    } 
+  } 
 }
 
 template<
@@ -685,7 +1344,8 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
   constexpr int mfma_k = 32;
   constexpr int WARP_K_NUM = BLOCK_SIZE_K / WARP_K;
   for(int e = 0; e < experts_num; e++){
-    int e_mask = (masked_m[e] + BLOCK_SIZE_M - 1) / BLOCK_SIZE_M;
+    int real_m = masked_m[e];
+    int e_mask = (real_m + BLOCK_SIZE_M - 1) / BLOCK_SIZE_M;
     int actual_m = e_mask * BLOCK_SIZE_M; //往上取block的整数幂
     int bidx = (e % 2 == 0) ? blockIdx.y : gridDim.y - 1 - blockIdx.y;
     for(; bidx < e_mask; bidx += gridDim.y){
@@ -730,7 +1390,7 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
       // device gemm todo 
       gemm_nt_marlin_decode<Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, SIZE_K, STAGES>
         (g_input, g_qweight, input_lds, qweight_lds,
-        A_reg, B_reg, C_reg, warp_id, actual_m, size_m, size_n, size_k, bidx);
+        A_reg, B_reg, C_reg, warp_id, real_m, size_m, size_n, size_k, bidx);
 
       // write global mem
       if(warp_k_id == 0 || warp_k_num == 1)
@@ -740,9 +1400,8 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
           for(int min_tile_n = 0; min_tile_n < WARP_N / mfma_n; min_tile_n++){
             #pragma unroll  
             for(int reg_id = 0; reg_id < 4; reg_id++){
-              //float b_scale = b_scale_ptr + min_tile_n * mfma_n + col_id + reg_id * 4;
               float b_scale = g_weight_scale[warp_n_id * WARP_N + min_tile_n * mfma_n + col_id + reg_id * 4];
-              float value = C_reg[0][min_tile_m * WARP_N/mfma_n + min_tile_n][reg_id] * a_scale * b_scale; 
+              float value = C_reg[0][min_tile_m * WARP_N/mfma_n + min_tile_n][reg_id]* a_scale * b_scale; 
               int index = min_tile_m * mfma_m * BLOCK_SIZE_N + min_tile_n * mfma_n + warp_n_id * WARP_N + (lane_id & 15 ) * BLOCK_SIZE_N + reg_id * 4 + lane_id / 16 + (min_tile_m * mfma_m + (lane_id % 16) )/2 * 2/*padding*/;
               output_lds[index] = f32_to_output<OutputType>(value);
               // #if defined(__gfx938__)
@@ -764,7 +1423,7 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
         int m_idx = threadIdx.x / N_thread;  
         int n_idx = threadIdx.x % N_thread;  
         for(; m_idx < BLOCK_SIZE_M; m_idx += (WARP_NUM*64) / N_thread) {
-          if(m_idx < actual_m) {
+          if(m_idx < real_m) {
             *reinterpret_cast<vec_bf16_8*>(&g_output[m_idx * size_n + n_idx * 8]) = 
             *reinterpret_cast<vec_bf16_8*>(&output_lds[m_idx * BLOCK_SIZE_N + n_idx * 8 + m_idx/2 * 2/*padding*/]);
           }
@@ -781,7 +1440,7 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
 // launch 函数实现 - 用于 kernel map 调用
 template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename OutputType>
 void launch_grouped_marlin_w8a8_gemm_nt_masked_decode(const GroupGemmParams<T, OutputType>& params) {
-  constexpr int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
+  constexpr int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K) * (BLOCK_SIZE_M / WARP_M);
   dim3 blockDim, gridDim;
   blockDim.x = WARP_NUM * 64;
   blockDim.y = 1;
@@ -797,6 +1456,8 @@ void launch_grouped_marlin_w8a8_gemm_nt_masked_decode(const GroupGemmParams<T, O
   gridDim.x = params.experts_num;
 
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
+  const int paddingN = (WARP_N + 1) * (BLOCK_SIZE_N / WARP_N);
+  //const int lds_size = std::max(BLOCK_SIZE_M * paddingN * (BLOCK_SIZE_K / WARP_K - 1) * 4, BLOCK_SIZE_M * BLOCK_SIZE_N * 4);
   const int lds_size = BLOCK_SIZE_M * BLOCK_SIZE_N * (BLOCK_SIZE_K / WARP_K) * 4;
   
   // 模板化size_k是为了避免四级流水寄存器溢出
@@ -816,6 +1477,119 @@ void launch_grouped_marlin_w8a8_gemm_nt_masked_decode(const GroupGemmParams<T, O
   } else{
     DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPGEMM_MASKED<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, 2048,
     STAGES><<<gridDim, blockDim, lds_size, stream>>>(
+      (const int8_t*)params.ptr_A, 
+      (const int8_t*)params.ptr_B, 
+      params.ptr_C, 
+      params.ptr_A_scale, 
+      params.ptr_B_scale, 
+      params.masked_m,
+      params.experts_num,
+      params.size_m,
+      params.size_n,
+      params.size_k);
+  }
+      
+}
+
+
+// prefill 都过lds版本
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, typename T, typename OutputType>
+void launch_grouped_marlin_w8a8_gemm_nt_masked_prefill(const GroupGemmParams<T, OutputType>& params) {
+  constexpr int WARP_NUM = (BLOCK_SIZE_M / WARP_M) * (BLOCK_SIZE_N / WARP_N);
+  dim3 blockDim, gridDim;
+  blockDim.x = WARP_NUM * 64;
+  blockDim.y = 1;
+  blockDim.z = 1;
+
+  const uint32_t size_m = params.size_m;
+  const uint32_t size_n = params.size_n;
+  const uint32_t size_k = params.size_k;
+  const int STAGES = BLOCK_SIZE_K/WARP_K;
+  
+  uint32_t need_size_m = std::min(size_m, (uint32_t)(params.expected_m_per_group * 1.3));
+  gridDim.z = DIVIDE(need_size_m, BLOCK_SIZE_M);
+  gridDim.y = DIVIDE(size_n, BLOCK_SIZE_N);
+  gridDim.x = params.experts_num;
+
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+  const int lds_size = std::max(STAGES * (BLOCK_SIZE_M * WARP_K + BLOCK_SIZE_N * WARP_K), BLOCK_SIZE_M * BLOCK_SIZE_N * 2);
+  
+  // 模板化size_k是为了避免四级流水寄存器溢出
+  if(params.size_k == 7168){
+    DEEPGEMM_W8A8_I8_PREFILL_MARLIN_TN_GROUPGEMM_MASKED<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, 7168,
+    STAGES><<<gridDim, blockDim, lds_size, stream>>>(
+      (const int8_t*)params.ptr_A, 
+      (const int8_t*)params.ptr_B, 
+      params.ptr_C, 
+      params.ptr_A_scale, 
+      params.ptr_B_scale, 
+      params.masked_m,
+      params.experts_num,
+      params.size_m,
+      params.size_n,
+      params.size_k);
+  } else{
+    DEEPGEMM_W8A8_I8_PREFILL_MARLIN_TN_GROUPGEMM_MASKED<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, 2048,
+    STAGES><<<gridDim, blockDim, lds_size, stream>>>(
+      (const int8_t*)params.ptr_A, 
+      (const int8_t*)params.ptr_B, 
+      params.ptr_C, 
+      params.ptr_A_scale, 
+      params.ptr_B_scale, 
+      params.masked_m,
+      params.experts_num,
+      params.size_m,
+      params.size_n,
+      params.size_k);
+  }
+      
+}
+
+// bypass版本
+// prefill 都过lds版本
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, typename T, typename OutputType>
+void launch_grouped_marlin_w8a8_gemm_nt_masked_bypass(const GroupGemmParams<T, OutputType>& params) {
+  constexpr int WARP_NUM = (BLOCK_SIZE_M / WARP_M) * (BLOCK_SIZE_N / WARP_N);
+  dim3 blockDim, gridDim;
+  blockDim.x = WARP_NUM * 64;
+  blockDim.y = 1;
+  blockDim.z = 1;
+
+  const uint32_t size_m = params.size_m;
+  const uint32_t size_n = params.size_n;
+  const uint32_t size_k = params.size_k;
+  constexpr int STAGES = BLOCK_SIZE_K/WARP_K;
+  
+  uint32_t need_size_m = std::min(size_m, (uint32_t)(params.expected_m_per_group * 1.3));
+  gridDim.z = DIVIDE(need_size_m, BLOCK_SIZE_M);
+  gridDim.y = DIVIDE(size_n, BLOCK_SIZE_N);
+  gridDim.x = params.experts_num;
+
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+  const int bytes_per_element = 2;
+  int lds_size_m = BLOCK_SIZE_M / WARP_M * 16;
+  int loop = lds_size_m / 2;
+  int padding = (loop - 1) * 2 * loop; //累加求和公式推导
+  //const int lds_size = std::max(STAGES * (BLOCK_SIZE_M * WARP_K), (BLOCK_SIZE_M * BLOCK_SIZE_N * 4)  );
+  const int lds_size = std::max(STAGES * (BLOCK_SIZE_M * WARP_K), lds_size_m * BLOCK_SIZE_N * bytes_per_element +  padding * bytes_per_element   );
+
+  // 模板化size_k是为了避免四级流水寄存器溢出
+  if(params.size_k == 7168){
+    DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_BYPASS_MASKED<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, 7168>
+    <<<gridDim, blockDim, lds_size, stream>>>(
+      (const int8_t*)params.ptr_A, 
+      (const int8_t*)params.ptr_B, 
+      params.ptr_C, 
+      params.ptr_A_scale, 
+      params.ptr_B_scale, 
+      params.masked_m,
+      params.experts_num,
+      params.size_m,
+      params.size_n,
+      params.size_k);
+  } else{
+    DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_BYPASS_MASKED<int8_t, OutputType, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, 2048>
+    <<<gridDim, blockDim, lds_size, stream>>>(
       (const int8_t*)params.ptr_A, 
       (const int8_t*)params.ptr_B, 
       params.ptr_C, 
@@ -909,6 +1683,25 @@ torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
   const int size_n = b_qweight.size(1) * 16;  // 因为重排的原因 * 16
   const int size_k = input.size(2);
 
+  // debug调试
+  // GroupGemmParams<int8_t, bhalf_t> params(
+  //   input.data_ptr<int8_t>(),
+  //   b_qweight.data_ptr<int8_t>(),
+  //   (bhalf_t*)output.data_ptr(),
+  //   a_scale.data_ptr<float>(),
+  //   b_scale.data_ptr<float>(),
+  //   masked_m.data_ptr<int32_t>(),
+  //   experts_num,
+  //   size_m,
+  //   size_n,
+  //   size_k,
+  //   expected_m_per_group
+  // );
+
+  // // // launch_grouped_marlin_w8a8_gemm_nt_masked_prefill<16, 32, 128, 16, 16, 64, int8_t, bhalf_t>(params);
+  // launch_grouped_marlin_w8a8_gemm_nt_masked_decode<32, 32, 128, 16, 16, 64, 2, int8_t, bhalf_t>(params);
+  // launch_grouped_marlin_w8a8_gemm_nt_masked_bypass<32, 32, 64, 16, 16, 64, int8_t, bhalf_t>(params);
+#if 1
   // mode >= 1000: 使用 ASM 版本
   // mode < 1000: 使用 CUDA 版本，通过 kernel map 查找
   if (mode >= 1000) {
@@ -1017,7 +1810,7 @@ torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
       TORCH_CHECK(false, "m_grouped_marlin_w8a8_gemm_nt_masked only supports BFloat16 output");
     }
   }
-
+#endif
   return output;
 }
 
