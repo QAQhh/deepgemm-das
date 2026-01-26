@@ -1,6 +1,6 @@
 import pytest
 import torch
-from deepgemm import fp8_gemm_nt
+from deepgemm import fp8_gemm
 
 
 def torch_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias):
@@ -29,7 +29,8 @@ def _test_accuracy_once(M, N, K, out_dtype, device):
 
     o = torch_scaled_mm(a_fp8, b_fp8_t, scale_a, scale_b, out_dtype, None)
     o1 = torch.empty(M, N, dtype=out_dtype, device=device)
-    fp8_gemm_nt((a_fp8, scale_a), (b_fp8_t, scale_b), o1)
+    #调用hipblasLt库
+    fp8_gemm((a_fp8, scale_a), (b_fp8_t, scale_b), o1)
     rtol = 0.02
     atol = 1
     torch.testing.assert_close(o, o1, rtol=rtol, atol=atol)
@@ -39,7 +40,7 @@ def _test_accuracy_once(M, N, K, out_dtype, device):
 @pytest.mark.parametrize("M", [1, 128, 512, 1024, 4096])
 @pytest.mark.parametrize("N", [16, 128, 512, 1024, 4096])
 @pytest.mark.parametrize("K", [512, 1024, 4096, 8192, 16384])
-@pytest.mark.parametrize("out_dtype", [torch.float8_e4m3fn])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16])
 def test_accuracy(M, N, K, out_dtype):
     _test_accuracy_once(M, N, K, out_dtype, "cuda")
 

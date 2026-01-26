@@ -2,7 +2,7 @@
 
 #include <torch/extension.h>
 namespace deepgemm {
-void fp8_gemm_nt(
+void fp8_gemm(
                     torch::Tensor mat_a,
                     torch::Tensor mat_b,
                     torch::Tensor scale_a,

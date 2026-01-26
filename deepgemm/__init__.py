@@ -26,4 +26,4 @@ from .m_group_gemm_nt_contiguous import m_grouped_i8_gemm_nt_contiguous, m_group
 from .m_group_gemm_nt_masked import m_grouped_w4a8_gemm_nt_masked, m_grouped_fp8_gemm_nt_masked, \
       m_grouped_w8a8_gemm_nt_masked, m_grouped_bf16_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_impl
 from .mqa_logits import mqa_logits, get_paged_mqa_logits_metadata, paged_mqa_logits
-from .gemm_nt import fp8_gemm_nt
+from .gemm import fp8_gemm

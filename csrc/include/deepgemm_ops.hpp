@@ -95,7 +95,7 @@
         py::arg("clean_logits"));
 
 #define GEMM_NT  \
-    m.def("fp8_gemm_nt", &deepgemm::fp8_gemm_nt, "fp8_gemm_nt", \
+    m.def("fp8_gemm", &deepgemm::fp8_gemm, "fp8_gemm", \
         py::arg("mat_a"), \
         py::arg("mat_b"), \
         py::arg("scale_a"), \
