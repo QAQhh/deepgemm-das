@@ -27,8 +27,11 @@ def deepgemm_masked_config(m, size_k=32):
     # # cuda选择 目前只支持7168和2048和gfx938
     if size_k == 7168 and m <= 18:
         return 248
-    elif size_k == 2048 and  m <= 18:
-        return 121
+    elif size_k == 2048:
+        if m <= 12:
+            return 33
+        if m <= 18:
+            return 121
 
     if m < 16:
         adapt_m = 16  # 向上取整到下一个16的倍数
