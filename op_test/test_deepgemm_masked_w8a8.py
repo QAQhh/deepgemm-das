@@ -186,7 +186,7 @@ def main():
     # m_list=[8192]
     E=16 
     #expected_m_per_group_list=[32,64,128,256,512,1024]
-    expected_m_per_group_list=[16]
+    expected_m_per_group_list=[4, 8, 16, 32]
     #expected_m_per_group_list = [256]
     out_dtype=torch.bfloat16
     

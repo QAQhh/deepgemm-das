@@ -81,16 +81,16 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
             # diff_indices = diff_indices.view(-1, inter_out_gemm1.shape[1])
             # print("不同元素的索引:", diff_indices)
             # torch.set_printoptions(profile="full")  
-            diff_mask = inter_out_gemm1 != gemm1_out_cuda
-            diff_indices = torch.nonzero(diff_mask, as_tuple=False)
-            print("存在差异的坐标与值如下：")
-            count = 0
-            for idx in diff_indices:
-                count += 1
-                if count > 33:
-                    break
-                _, i, j = idx.tolist()
-                print(f"坐标 ({_}, {i}, {j}): rocblas={inter_out_gemm1[_, i, j]}, asm={gemm1_out_cuda[_, i, j]}")
+            # diff_mask = inter_out_gemm1 != gemm1_out_cuda
+            # diff_indices = torch.nonzero(diff_mask, as_tuple=False)
+            # print("存在差异的坐标与值如下：")
+            # count = 0
+            # for idx in diff_indices:
+            #     count += 1
+            #     if count > 33:
+            #         break
+            #     _, i, j = idx.tolist()
+            #     print(f"坐标 ({_}, {i}, {j}): rocblas={inter_out_gemm1[_, i, j]}, asm={gemm1_out_cuda[_, i, j]}")
         else:
             print("success deepgemm_groupgemm_fp8 gemm 精度检查合格")
 
@@ -147,8 +147,8 @@ def main():
     
     # m_list=[8192]
     E=16 
-    expected_m_per_group_list=[32,64,128,256,512,1024]
-    #expected_m_per_group_list = [256]
+    expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
+    #expected_m_per_group_list = [8]
     out_dtype=torch.bfloat16
     
     # n_list_1=n1_list #[256,12]

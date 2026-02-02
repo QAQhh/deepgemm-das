@@ -21,6 +21,15 @@ from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
 from generate_masked_m import generate_masked_m
 
 
+seed = 0
+torch.manual_seed(seed)
+
+# PyTorch GPU随机种子
+torch.cuda.manual_seed(seed)
+torch.cuda.manual_seed_all(seed)  # 多GPU情况
+
+
+
 def to_int8(tensor: torch.Tensor):
     return torch.round(tensor.clamp(min=-128, max=127)).to(dtype=torch.int8)
 
@@ -196,7 +205,8 @@ def tune_for_expected_m(E: int, m: int, n: int, k: int,
     cuda_modes3 = [i for i in range(500, 596)]  # 过lds版本 待完善
     asm_modes = [1000, 1001, 1002]
     
-    all_modes = cuda_modes + cuda_modes1 + cuda_modes2 + asm_modes
+    #all_modes = cuda_modes + cuda_modes1 + cuda_modes2 + asm_modes
+    all_modes = cuda_modes + asm_modes
 
 
     best_mode = 0
@@ -252,7 +262,7 @@ def main():
     parser.add_argument("--k", type=int, nargs='+', default=[7168, 2048], 
                         help="K dimension(s)")
     parser.add_argument("--expected-m", type=int, nargs='+', 
-                        default=[16],
+                        default=[8],
                         help="Expected M per group values to tune")
     parser.add_argument("--no-verify", action="store_true", 
                         help="Skip precision verification")

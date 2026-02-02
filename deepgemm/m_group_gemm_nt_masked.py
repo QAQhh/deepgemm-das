@@ -91,7 +91,8 @@ def m_grouped_fp8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                   expected_m_per_group: int,
                                   config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
 
-    mode = deepgemm_masked_config(expected_m_per_group)
+    size_k = a[0].shape[2]
+    mode = deepgemm_masked_config(expected_m_per_group, size_k)
     input, a_scale = a
     b_qweight, b_scale = b
     output = d
