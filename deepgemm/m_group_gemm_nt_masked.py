@@ -25,10 +25,20 @@ def round_up_to_next_power_of_2(x):
 def deepgemm_masked_config(m, size_k=32):
 
     # # cuda选择 目前只支持7168和2048和gfx938
+    # if size_k == 7168 and m <= 18:
+    #     return 248
+    # elif size_k == 2048:
+    #     if m <= 12:
+    #         return 33
+    #     if m <= 18:
+    #         return 121
+
+
     if size_k == 7168 and m <= 18:
-        return 248
-    elif size_k == 2048 and  m <= 18:
-        return 121
+        return 41
+    elif size_k == 2048 and m <= 12:
+        return 33
+
 
     if m < 16:
         adapt_m = 16  # 向上取整到下一个16的倍数
@@ -88,7 +98,8 @@ def m_grouped_fp8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                   expected_m_per_group: int,
                                   config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
 
-    mode = deepgemm_masked_config(expected_m_per_group)
+    size_k = a[0].shape[2]
+    mode = deepgemm_masked_config(expected_m_per_group, size_k)
     input, a_scale = a
     b_qweight, b_scale = b
     output = d
