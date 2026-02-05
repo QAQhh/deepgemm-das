@@ -112,10 +112,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, test_iters=100, acc_check=Tr
             a_int8, a_scale = a
             b_int8, b_scale = b
             bm_int8 = []
-            for i in range(b_int8.shape[0]):
-                w_marlin = weight8bit_nt_kpack2_marlin(b_int8[i])
-                bm_int8.append(w_marlin)
-            w = torch.stack(bm_int8, dim=0)
+            w = weight8bit_nt_kpack2_marlin(b_int8)
             b = [w, b_scale]
             for _ in range(1):
                 m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices)

@@ -15,6 +15,28 @@ def align(x, y):
 def to_fp8(tensor: torch.Tensor):
     return torch.round(tensor.clamp(min=-128, max=127)).to(dtype=torch.float8_e4m3fn)
 
+
+def check_fp8_precision(ref_d: torch.Tensor, d: torch.Tensor, m_indices: torch.Tensor,
+                        rtol: float = 1e-2, atol: float = 5e-2) -> bool:
+    """FP8 精度检查：仅对有效行（m_indices >= 0）比较，并输出误差统计。"""
+    valid_mask = (m_indices >= 0).unsqueeze(1).expand_as(ref_d)
+    ref_valid = ref_d.masked_select(valid_mask)
+    d_valid = d.masked_select(valid_mask)
+    if ref_valid.numel() == 0:
+        print("FP8 精度检查: 无有效行，跳过")
+        return True
+    abs_err = (ref_valid.float() - d_valid.float()).abs()
+    max_abs_err = abs_err.max().item()
+    mean_abs_err = abs_err.mean().item()
+    ref_abs = ref_valid.float().abs().clamp(min=1e-7)
+    rel_err = (abs_err / ref_abs)
+    max_rel_err = rel_err.max().item()
+    mean_rel_err = rel_err.mean().item()
+    print(f"  FP8 精度统计: max_abs_err={max_abs_err:.6f}, mean_abs_err={mean_abs_err:.6f}, "
+          f"max_rel_err={max_rel_err:.6f}, mean_rel_err={mean_rel_err:.6f}")
+    ok = torch.allclose(ref_valid, d_valid, rtol=rtol, atol=atol)
+    return ok
+
 def generate_m_grouped_contiguous(num_groups: int, expected_m_per_group: int, n: int, k: int):
     #每个group实际的M
     actual_ms = [int(expected_m_per_group * random.uniform(0.7, 1.3)) for _ in range(num_groups)]
@@ -45,8 +67,9 @@ def generate_m_grouped_contiguous(num_groups: int, expected_m_per_group: int, n:
     # ref_d = torch.where((m_indices == -1).unsqueeze(1), torch.zeros_like(ref_d), ref_d)
     a_f8 = to_fp8(a)
     b_f8 = to_fp8(b)
-    a_scale = torch.randn(m, device='cuda', dtype=torch.float)
-    b_scale = torch.randn((num_groups, n), device='cuda', dtype=torch.float)
+    # FP8 使用正 scale，常用 (0.5, 2) 范围
+    a_scale = torch.rand(m, device='cuda', dtype=torch.float) * 1.5 + 0.5
+    b_scale = torch.rand((num_groups, n), device='cuda', dtype=torch.float) * 1.5 + 0.5
 
     group_a = [a_f8, a_scale]
     group_b = [b_f8, b_scale]
@@ -97,37 +120,38 @@ def torch_gemm(
     return D
 
 def test_m_grouped_gemm_contiguous(warmup_iters=10, test_iters=100, acc_check=True) -> None:
-    num_groups = 16
-    expected_m_per_group_list = [64]
-    n_list = [512]
-    k_list = [512]
+    num_groups = 4
+    # 多组 (M, N, K) 做 FP8 精度与性能测试
+    expected_m_per_group_list = [64, 128]
+    n_list = [128, 1024]
+    k_list = [128, 1024]
     out_dtype = torch.bfloat16
-    for i in range(0,len(k_list),1):
-        for me in expected_m_per_group_list:
-            expected_m_per_group, n, k = me, n_list[0], k_list[0]
-            m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(num_groups, expected_m_per_group, n, k)
-            print("m:{} n:{} k:{}".format(m, n, k))
-            a_f8, a_scale = a
-            b_f8, b_scale = b
-            bm_f8 = []
-            for i in range(b_f8.shape[0]):
-                w_marlin = weight8bit_nt_kpack2_marlin(b_f8[i])
-                bm_f8.append(w_marlin)
-            w = torch.stack(bm_f8, dim=0)
-            b = [w, b_scale]
-            for _ in range(1):
-                m_grouped_fp8_gemm_nt_contiguous(a, b, d, m_indices)
-            torch.cuda.synchronize()
+    for k_val in k_list:
+        for n_val in n_list:
+            for me in expected_m_per_group_list:
+                expected_m_per_group, n, k = me, n_val, k_val
+                m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(num_groups, expected_m_per_group, n, k)
+                print("m:{} n:{} k:{} (fp8)".format(m, n, k))
+                a_f8, a_scale = a
+                b_f8, b_scale = b
+                w = weight8bit_nt_kpack2_marlin(b_f8)
+                b = [w, b_scale]
+                for _ in range(1):
+                    m_grouped_fp8_gemm_nt_contiguous(a, b, d, m_indices)
+                torch.cuda.synchronize()
 
-            if (acc_check):
-                ref_d = torch_gemm(a_f8, b_f8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices)
-                if not torch.allclose(ref_d, d, rtol=1e-2, atol=5e-2):
-                    print("精度检查不合格！！！") 
-                else:
-                    print("精度检查合格！！！")
-            
-            elapsed_time = 0
-            elapsed_time = triton.testing.do_bench(lambda:m_grouped_fp8_gemm_nt_contiguous(a, b, d, m_indices),quantiles=None, return_mode="mean")*1000
-            print(f"deepGemm continue算子速度测试结果 ({out_dtype}) - M{m}xN{n}xK{k}, 平均耗时: {elapsed_time:.2f} us")
+                if (acc_check):
+                    ref_d = torch_gemm(a_f8, b_f8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices)
+                    ok = check_fp8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
+                    if not ok:
+                        print("FP8 精度检查不合格！！！")
+                    else:
+                        print("FP8 精度检查合格！！！")
+
+                elapsed_time = triton.testing.do_bench(
+                    lambda: m_grouped_fp8_gemm_nt_contiguous(a, b, d, m_indices),
+                    quantiles=None, return_mode="mean"
+                ) * 1000
+                print(f"deepGemm contiguous FP8 算子 - M{m}xN{n}xK{k}, 平均耗时: {elapsed_time:.2f} us\n")
 
 test_m_grouped_gemm_contiguous(acc_check=True)
