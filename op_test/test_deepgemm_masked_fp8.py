@@ -162,14 +162,9 @@ def main():
     # k_list=[8320, 2176]
     
     E=16 
-<<<<<<< HEAD
-    expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
-    expected_m_per_group_list = [16]
-=======
     #expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
     # expected_m_per_group_list = [4, 8, 16, 32]
     expected_m_per_group_list = [8]
->>>>>>> 568d85a (动态化blockm+固定block)
     out_dtype=torch.bfloat16
     
     # n_list_1=n1_list #[256,12]
