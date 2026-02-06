@@ -35,7 +35,14 @@ def native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale,
 
 def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_scale, masked_m, expected_m_per_group, out_dtype,verify_precision=True):
     
+    # weight = torch.ones_like(weight)
+    # input = torch.ones_like(input)
     weight_marlin = weight8bit_nt_kpack2_marlin(weight)
+
+
+    # input_scale = torch.ones_like(input_scale)
+    # weight_scale = torch.ones_like(weight_scale)
+
     inter_out_gemm1 = native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale, output_dtype=out_dtype)
 
     if len(inter_out_gemm1) > 0:
@@ -122,7 +129,8 @@ def _deepgemm_masked_generate(m: int,
     # tokens_per_expert = torch.diff(torch.cat([torch.tensor([0]), cuts, torch.tensor([m])]))
     masked_m = torch.empty((E, ), device='cuda', dtype=torch.int)
     for j in range(E):
-        masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
+        masked_m[j] = torch.randint(int(expected_m_per_group*0.7), int(expected_m_per_group*1.3), (1,)).item() #改生成方式能固定maskm的值
+        #masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
         # masked_m[j] = int(256)
     return input,input_scale,weight,weight_scale,masked_m
 
@@ -154,8 +162,14 @@ def main():
     # k_list=[8320, 2176]
     
     E=16 
+<<<<<<< HEAD
     expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
     expected_m_per_group_list = [16]
+=======
+    #expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
+    # expected_m_per_group_list = [4, 8, 16, 32]
+    expected_m_per_group_list = [8]
+>>>>>>> 568d85a (动态化blockm+固定block)
     out_dtype=torch.bfloat16
     
     # n_list_1=n1_list #[256,12]

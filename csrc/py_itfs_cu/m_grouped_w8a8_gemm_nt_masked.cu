@@ -1567,7 +1567,7 @@ void launch_grouped_marlin_w8a8_gemm_nt_masked_bypass(const GroupGemmParams<T, O
 
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
   const int bytes_per_element = 2;
-  int lds_size_m = BLOCK_SIZE_M / WARP_M * 16;
+  int lds_size_m = BLOCK_SIZE_M / WARP_M * 16; // m方向的warp数 * 16
   int loop = lds_size_m / 2;
   int padding = (loop - 1) * 2 * loop; //累加求和公式推导
   //const int lds_size = std::max(STAGES * (BLOCK_SIZE_M * WARP_K), (BLOCK_SIZE_M * BLOCK_SIZE_N * 4)  );

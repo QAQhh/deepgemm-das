@@ -26,9 +26,29 @@ def deepgemm_masked_config(m, size_k=32):
 
     # # cuda选择 目前只支持7168和2048和gfx938
     if size_k == 7168 and m <= 12:
-        return 41 #248
+        return 41
     elif size_k == 2048 and m <= 12:
         return 33
+
+    if m < 16:
+        adapt_m = 16  # 向上取整到下一个16的倍数
+    else:
+        adapt_m = round_up_to_next_power_of_2(m)
+    key = f"EXPECTED_M{adapt_m}"
+    if key in gemm_deepgemm_masked_config.get_deepgemm_dict():
+        MODE = gemm_deepgemm_masked_config.get_deepgemm_dict()[key]
+    else:
+        MODE = 1000
+    return MODE
+
+@functools.lru_cache(maxsize=128)
+def deepgemm_masked_config_fp8(m, size_k=32):
+
+    # # cuda选择 目前只支持7168和2048和gfx938
+    if size_k == 7168 and m <= 12:
+        return 184 #248 41 
+    elif size_k == 2048 and m <= 17:
+        return 170
 
     if m < 16:
         adapt_m = 16  # 向上取整到下一个16的倍数
@@ -89,7 +109,21 @@ def m_grouped_fp8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                   config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
 
     size_k = a[0].shape[2]
-    mode = deepgemm_masked_config(expected_m_per_group, size_k)
+    mode = deepgemm_masked_config_fp8(expected_m_per_group, size_k)
+    input, a_scale = a
+    b_qweight, b_scale = b
+    output = d
+    op.m_grouped_marlin_fp8_gemm_nt_masked(input, b_qweight, output, a_scale, b_scale,
+                                        masked_m, expected_m_per_group, mode)
+    return output
+
+def m_grouped_fp8_gemm_nt_masked_impl(a: tuple[torch.Tensor, torch.Tensor],
+                                  b: tuple[torch.Tensor, torch.Tensor],
+                                  d: torch.Tensor,
+                                  masked_m: torch.Tensor,
+                                  expected_m_per_group: int,
+                                  mode) -> torch.Tensor:
+
     input, a_scale = a
     b_qweight, b_scale = b
     output = d
