@@ -140,15 +140,22 @@ def main():
     # 创建解析器对象
 
 
-    
+    # deepseekm parameters
     m=4096
     n_list=[4096, 7168]
     k_list=[7168, 2048]
+    # k_list=[7296, 2176]
+
+
+    # # bailing parameters
+    # m=2048
+    # n_list=[4096, 8192]
+    # k_list=[8192, 2048]
+    # k_list=[8320, 2176]
     
-    # m_list=[8192]
     E=16 
     expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
-    #expected_m_per_group_list = [8]
+    expected_m_per_group_list = [16]
     out_dtype=torch.bfloat16
     
     # n_list_1=n1_list #[256,12]
