@@ -14,7 +14,7 @@ def fp8_gemm(a: Tuple[torch.Tensor, torch.Tensor],
                      disable_ue8m0_cast: bool = False):
     batch = b[0].shape[0] if b[0].dim() == 3 else 1
     m = a[0].shape[1] if a[0].dim() == 3 else a[0].shape[0]
-    n = b[0].shape[0] if b[0].dim() == 3 else b[0].shape[1]
+    n = b[0].shape[1] if b[0].dim() == 3 else b[0].shape[0]
     k = b[0].shape[2] if b[0].dim() == 3 else b[0].shape[1]
     gemm_layout = 'TN'
     if a[0].dtype == torch.int8:
