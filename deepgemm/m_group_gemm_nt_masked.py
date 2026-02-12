@@ -45,10 +45,11 @@ def deepgemm_masked_config(m, size_k=32):
 def deepgemm_masked_config_fp8(m, size_k=32):
 
     # # cuda选择 目前只支持7168和2048和gfx938
-    if size_k == 7168 and m <= 12:
-        return 184 #248 41 
-    elif size_k == 2048 and m <= 17:
-        return 170
+    # marlin layout 改变了
+    # if size_k == 7168 and m <= 12:
+    #     return 184 #248 41 
+    # elif size_k == 2048 and m <= 17:
+    #     return 170
 
     if m < 16:
         adapt_m = 16  # 向上取整到下一个16的倍数
@@ -58,7 +59,7 @@ def deepgemm_masked_config_fp8(m, size_k=32):
     if key in gemm_deepgemm_masked_config.get_deepgemm_dict():
         MODE = gemm_deepgemm_masked_config.get_deepgemm_dict()[key]
     else:
-        MODE = 1000
+        MODE = 1002
     return MODE
 
 # 读取json文件的方式 待完善

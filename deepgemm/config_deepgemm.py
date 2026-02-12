@@ -7,25 +7,25 @@ class gemm_deepgemm_masked_config:
         gemm_dict_80 = {
             "EXPECTED_M16": 1002,
             "EXPECTED_M32": 1002,
-            "EXPECTED_M64": 1001,
+            "EXPECTED_M64": 1002,
         }
 
         gemm_dict_72 = {
             "EXPECTED_M16": 1002,
             "EXPECTED_M32": 1002,
-            "EXPECTED_M64": 1001,
+            "EXPECTED_M64": 1002,
         }
 
         gemm_dict_64 = {
             "EXPECTED_M16": 1002,
             "EXPECTED_M32": 1002,
-            "EXPECTED_M64": 1001,
+            "EXPECTED_M64": 1002,
         }
 
         gemm_dict_48 = {
             "EXPECTED_M16": 1002,
             "EXPECTED_M32": 1002,
-            "EXPECTED_M64": 1001,
+            "EXPECTED_M64": 1002,
         }
         gpu_cus = int(os.environ.get("DEEPGEMM_GPU_CUS", "80"))
 

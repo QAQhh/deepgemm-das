@@ -63,7 +63,7 @@ void _m_grouped_marlin_fp8_gemm_nt_masked_asm_impl(
   uint32_t experts_num) {
 
   const int size_m = input.size(1); 
-  const int size_n = b_qweight.size(1) * 16;
+  const int size_n = b_scale.size(1);
   const int size_k = input.size(2);
   const int workgroupmapping = 8;	//
 

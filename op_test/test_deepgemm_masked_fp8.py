@@ -6,7 +6,7 @@ import torch
 import triton
 from typing import Type
 from deepgemm import m_grouped_fp8_gemm_nt_masked
-from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin   # pyright: ignore[reportMissingImports]
+from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin1   # pyright: ignore[reportMissingImports]
 
 from vllm.platforms import current_platform
 device_name = current_platform.get_device_name().replace(" ", "_")
@@ -35,14 +35,9 @@ def native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale,
 
 def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_scale, masked_m, expected_m_per_group, out_dtype,verify_precision=True):
     
-    # weight = torch.ones_like(weight)
-    # input = torch.ones_like(input)
-    weight_marlin = weight8bit_nt_kpack2_marlin(weight)
-
-
-    # input_scale = torch.ones_like(input_scale)
-    # weight_scale = torch.ones_like(weight_scale)
-
+    weight_marlin = weight8bit_nt_kpack2_marlin1(weight)
+    # print("weight shape:", weight.shape)
+    # print("weight_marlin shape:", weight_marlin.shape)
     inter_out_gemm1 = native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale, output_dtype=out_dtype)
 
     if len(inter_out_gemm1) > 0:
@@ -122,6 +117,10 @@ def _deepgemm_masked_generate(m: int,
 
     weight_scale = (torch.randn((E,n,1), device=device, dtype=torch.float32))
     
+    # input = torch.ones_like(input)
+    # input_scale = torch.ones_like(input_scale)
+    # weight = torch.ones_like(weight)
+    # weight_scale = torch.ones_like(weight_scale)
     # cuts = torch.randint(1, m + 1, (E - 1,))
     # print("cuts:", cuts)
     # cuts, _ = torch.sort(cuts)
@@ -130,8 +129,8 @@ def _deepgemm_masked_generate(m: int,
     masked_m = torch.empty((E, ), device='cuda', dtype=torch.int)
     for j in range(E):
         masked_m[j] = torch.randint(int(expected_m_per_group*0.7), int(expected_m_per_group*1.3), (1,)).item() #改生成方式能固定maskm的值
-        #masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
-        # masked_m[j] = int(256)
+        # masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
+        # masked_m[j] = int(expected_m_per_group)
     return input,input_scale,weight,weight_scale,masked_m
 
 
@@ -148,30 +147,26 @@ def main():
     # 创建解析器对象
 
 
-    # deepseekm parameters
-    m=4096
-    n_list=[4096, 7168]
-    k_list=[7168, 2048]
-    # k_list=[7296, 2176]
+    # # # deepseekm parameters
+    # m=4096
+    # n_list=[4096, 7168]
+    # k_list=[7168, 2048]
+    # # k_list=[7296, 2176]
 
 
-    # # bailing parameters
-    # m=2048
-    # n_list=[4096, 8192]
-    # k_list=[8192, 2048]
+    # # # bailing parameters
+    m=2048
+    n_list=[4096, 8192]
+    k_list=[8192, 2048]
     # k_list=[8320, 2176]
     
     E=16 
-    #expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
-    # expected_m_per_group_list = [4, 8, 16, 32]
-    expected_m_per_group_list = [8]
+    expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
+    expected_m_per_group_list = [16]
     out_dtype=torch.bfloat16
     
-    # n_list_1=n1_list #[256,12]
-    # k_list_1=n2_list #[7168,7168]
-    
-    # n_list_2=n2_list #[7168,7168]
-    # k_list_2=k_list # [128,256]
+    # n_list=[256]
+    # k_list=[128]
     # block_size=None
 
     df_E = []
