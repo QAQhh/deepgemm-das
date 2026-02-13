@@ -36,8 +36,8 @@ def native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale,
 def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_scale, masked_m, expected_m_per_group, out_dtype,verify_precision=True):
     
     weight_marlin = weight8bit_nt_kpack2_marlin1(weight)
-    # print("weight shape:", weight.shape)
-    # print("weight_marlin shape:", weight_marlin.shape)
+    print("weight shape:", weight.shape)
+    print("weight_marlin shape:", weight_marlin.shape)
     inter_out_gemm1 = native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale, output_dtype=out_dtype)
 
     if len(inter_out_gemm1) > 0:
@@ -74,23 +74,24 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
             ), quantiles=None, return_mode="mean")*1000
     
     if(verify_precision):
-        if not (torch.allclose(inter_out_gemm1[:,0:math.floor(expected_m_per_group * 0.5),:], gemm1_out_cuda[:,0:math.floor(expected_m_per_group * 0.5),:], rtol=1e-2, atol=1e-2)):
+        if not (torch.allclose(inter_out_gemm1[:,0:math.floor(expected_m_per_group * 1),:], gemm1_out_cuda[:,0:math.floor(expected_m_per_group * 1),:], rtol=1e-2, atol=1e-2)):
             print("error deepgemm_groupgemm_fp8 gemm 精度检查不合格！！！")
             # torch.set_printoptions(profile="full") 
             print("rocblas:", inter_out_gemm1)
             print("asm:",gemm1_out_cuda)
-            # diff_indices = torch.where(inter_out_gemm1 != gemm1_out_cuda)[0]
-            # diff_indices = diff_indices.view(-1, inter_out_gemm1.shape[1])
-            # print("不同元素的索引:", diff_indices)
-            # torch.set_printoptions(profile="full")  
+            # # print("inter_out_gemm1 shape:", inter_out_gemm1.shape)
+            # # print("gemm1_out_cuda shape:", gemm1_out_cuda.shape)
+
+            # inter_out_gemm1[:, math.floor(expected_m_per_group * 1)-inter_out_gemm1.size(1), :]=0
+            # gemm1_out_cuda[:, math.floor(expected_m_per_group * 1)-gemm1_out_cuda.size(1), :]=0
             # diff_mask = inter_out_gemm1 != gemm1_out_cuda
             # diff_indices = torch.nonzero(diff_mask, as_tuple=False)
             # print("存在差异的坐标与值如下：")
             # count = 0
             # for idx in diff_indices:
-            #     count += 1
-            #     if count > 33:
+            #     if count > 256:
             #         break
+            #     count += 1
             #     _, i, j = idx.tolist()
             #     print(f"坐标 ({_}, {i}, {j}): rocblas={inter_out_gemm1[_, i, j]}, asm={gemm1_out_cuda[_, i, j]}")
         else:
@@ -121,16 +122,14 @@ def _deepgemm_masked_generate(m: int,
     # input_scale = torch.ones_like(input_scale)
     # weight = torch.ones_like(weight)
     # weight_scale = torch.ones_like(weight_scale)
-    # cuts = torch.randint(1, m + 1, (E - 1,))
-    # print("cuts:", cuts)
-    # cuts, _ = torch.sort(cuts)
-    # print("sorted cuts:", cuts)
-    # tokens_per_expert = torch.diff(torch.cat([torch.tensor([0]), cuts, torch.tensor([m])]))
+
+    # weight = torch.arange(256).unsqueeze(1).expand(-1, 128).reshape(1, 256, 128).to(torch.float8_e4m3fn).to(device)
+
     masked_m = torch.empty((E, ), device='cuda', dtype=torch.int)
     for j in range(E):
-        masked_m[j] = torch.randint(int(expected_m_per_group*0.7), int(expected_m_per_group*1.3), (1,)).item() #改生成方式能固定maskm的值
+        # masked_m[j] = torch.randint(int(expected_m_per_group*0.7), int(expected_m_per_group*1.3), (1,)).item() #改生成方式能固定maskm的值
         # masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
-        # masked_m[j] = int(expected_m_per_group)
+        masked_m[j] = int(expected_m_per_group)
     return input,input_scale,weight,weight_scale,masked_m
 
 
@@ -154,15 +153,15 @@ def main():
     # # k_list=[7296, 2176]
 
 
-    # # # bailing parameters
+    # # # # bailing parameters
     m=2048
     n_list=[4096, 8192]
     k_list=[8192, 2048]
-    # k_list=[8320, 2176]
+    # # k_list=[8320, 2176]
     
-    E=16 
+    E=16
     expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
-    expected_m_per_group_list = [16]
+    # expected_m_per_group_list = [128]
     out_dtype=torch.bfloat16
     
     # n_list=[256]
@@ -184,6 +183,7 @@ def main():
             print("expected_m_per_group:{} n:{} k:{} ".format(expected_m_per_group, n_list[i],k_list[i]))
             input,input_scale,weight,weight_scale,masked_m=_deepgemm_masked_generate(m=m, n=n_list[i],
                     k=k_list[i],E=E,out_dtype=out_dtype,expected_m_per_group=expected_m_per_group)
+            print("masked_m:", masked_m)
             asm_cost_gemm = deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_scale, masked_m, expected_m_per_group, out_dtype)
             deepgemm_asm_costs.append(asm_cost_gemm)
             df_E.append(E)
