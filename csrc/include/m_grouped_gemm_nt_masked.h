@@ -30,6 +30,8 @@ torch::Tensor m_grouped_marlin_fp8_gemm_nt_masked(
     torch::Tensor b_scale, 
     torch::Tensor masked_m, 
     int expected_m_per_group, 
+    bool enable_overlap,
+    std::optional<torch::Tensor> signal,
     int mode);
 torch::Tensor m_grouped_bf16_gemm_nt_masked(
     torch::Tensor input, 

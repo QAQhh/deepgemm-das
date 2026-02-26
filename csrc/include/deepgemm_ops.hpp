@@ -59,6 +59,8 @@
         py::arg("b_scale"), \
         py::arg("masked_m"), \
         py::arg("expected_m_per_group"), \
+        py::arg("enable_overlap"), \
+        py::arg("signal"), \
         py::arg("mode")); \
     m.def("m_grouped_bf16_gemm_nt_masked", &deepgemm::m_grouped_bf16_gemm_nt_masked, "m_grouped_bf16_gemm_nt_masked", \
         py::arg("input"), \

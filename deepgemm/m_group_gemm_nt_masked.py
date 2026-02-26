@@ -107,6 +107,8 @@ def m_grouped_fp8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                   d: torch.Tensor,
                                   masked_m: torch.Tensor,
                                   expected_m_per_group: int,
+                                  enable_overlap: bool = False,
+                                  signal: Optional[torch.Tensor] = None,
                                   config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
 
     size_k = a[0].shape[2]
@@ -115,7 +117,7 @@ def m_grouped_fp8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
     b_qweight, b_scale = b
     output = d
     op.m_grouped_marlin_fp8_gemm_nt_masked(input, b_qweight, output, a_scale, b_scale,
-                                        masked_m, expected_m_per_group, mode)
+                                        masked_m, expected_m_per_group, enable_overlap, signal, mode)
     return output
 
 def m_grouped_fp8_gemm_nt_masked_impl(a: tuple[torch.Tensor, torch.Tensor],
