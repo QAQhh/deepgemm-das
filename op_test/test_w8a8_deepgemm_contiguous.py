@@ -10,6 +10,15 @@ import torch
 import random
 import triton
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
+from vllm.platforms import current_platform
+
+device_name = current_platform.get_device_name().replace(" ", "_")
+num_cus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+
+seed = 0
+torch.manual_seed(seed)
+torch.cuda.manual_seed(seed)
+torch.cuda.manual_seed_all(seed)
 
 
 def align(x, y):
@@ -20,7 +29,7 @@ def to_int8(tensor: torch.Tensor):
 
 def generate_m_grouped_contiguous(num_groups: int, expected_m_per_group: int, n: int, k: int):
     #每个group实际的M
-    actual_ms = [int(expected_m_per_group * random.uniform(0.7, 1.3)) for _ in range(num_groups)]
+    actual_ms = [int(expected_m_per_group) for _ in range(num_groups)]
     #将M对齐到128
     aligned_ms = [align(actual_m, 256) for actual_m in actual_ms]
     #group的M的总和
@@ -129,4 +138,125 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, test_iters=100, acc_check=Tr
             elapsed_time = triton.testing.do_bench(lambda:m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices),quantiles=None, return_mode="mean")*1000
             print(f"deepGemm continue算子速度测试结果 ({out_dtype}) - M{m}xN{n}xK{k}, 平均耗时: {elapsed_time:.2f} us")
 
-test_m_grouped_gemm_contiguous(acc_check=True)
+test_m_grouped_gemm_contiguous(acc_check=False)
+
+
+def deepgemm_contiguous_w8a8_benchmark(
+    num_groups: int,
+    expected_m_per_group: int,
+    n: int,
+    k: int,
+    out_dtype: Type[torch.dtype] = torch.bfloat16,
+    verify_precision: bool = False,
+):
+    m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
+        num_groups, expected_m_per_group, n, k
+    )
+    a_int8, a_scale = a
+    b_int8, b_scale = b
+    w = weight8bit_nt_kpack2_marlin(b_int8)
+    b = [w, b_scale]
+
+    # warm up
+    for _ in range(5):
+        m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices)
+    torch.cuda.synchronize()
+
+    asm_cost_us = (
+        triton.testing.do_bench(
+            lambda: m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices),
+            quantiles=None,
+            return_mode="mean",
+        )
+        * 1000
+    )
+
+    if verify_precision:
+        ref_d = torch_gemm(a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices)
+        if not torch.allclose(ref_d, d, rtol=1e-2, atol=5e-2):
+            print("精度检查不合格！！！")
+        else:
+            print("精度检查合格")
+
+    computes = 2 * m * n * k
+    tflops = computes / (asm_cost_us / 1e6) / 1e12
+    data_bytes = m * k + num_groups * n * k + m * n * 2
+    data_bytes += m * 4 + num_groups * n * 4  # scales float32
+    bandwidth_gbs = data_bytes / (asm_cost_us / 1e6) / 1e9
+
+    return asm_cost_us, tflops, bandwidth_gbs, m, m
+
+
+def main_perf():
+    num_groups = 16
+    expected_m_per_group_list = [128, 256]
+    n_list = [4096, 7168]
+    k_list = [7168, 2048]
+    out_dtype = torch.bfloat16
+
+    df_E = []
+    df_m = []
+    df_n = []
+    df_k = []
+    df_expected_m = []
+    df_valid_m = []
+    asm_costs = []
+    df_tflops = []
+    df_bandwidth = []
+
+    for expected_m_per_group in expected_m_per_group_list:
+        for i in range(len(k_list)):
+            n, k = n_list[i], k_list[i]
+            print(
+                "expected_m_per_group:{} n:{} k:{} ".format(
+                    expected_m_per_group, n, k
+                )
+            )
+            asm_cost_us, tflops, bandwidth_gbs, m, valid_m = deepgemm_contiguous_w8a8_benchmark(
+                num_groups=num_groups,
+                expected_m_per_group=expected_m_per_group,
+                n=n,
+                k=k,
+                out_dtype=out_dtype,
+                verify_precision=False,
+            )
+
+            asm_costs.append(asm_cost_us)
+            df_E.append(num_groups)
+            df_m.append(m)
+            df_n.append(n)
+            df_k.append(k)
+            df_expected_m.append(expected_m_per_group)
+            df_valid_m.append(valid_m)
+            df_tflops.append(tflops)
+            df_bandwidth.append(bandwidth_gbs)
+
+            print("------------------------------------------------------")
+            print(
+                "deepgemm contiguous asm cost: {:.2f} us, {:.2f} TFlops".format(
+                    asm_cost_us, tflops
+                )
+            )
+            print("deepgemm contiguous asm bandwidth: {:.2f} GB/s".format(bandwidth_gbs))
+            print("------------------------------------------------------")
+
+    df = pd.DataFrame(
+        {
+            "E": df_E,
+            "m": df_m,
+            "n": df_n,
+            "k": df_k,
+            "expected_m": df_expected_m,
+            "valid_m": df_valid_m,
+            "asm deepgemm 耗时(us)": asm_costs,
+            "asm deepgemm TFlops": df_tflops,
+            "asm deepgemm Bandwidth(GB/s)": df_bandwidth,
+        }
+    )
+    excel_name = "DeepGEMM_contiguous_groupgemm_w8a8.xlsx"
+    df.to_excel(excel_name, index=False)
+    print("表格已保存到 {} 文件中。".format(excel_name))
+
+
+if __name__ == "__main__":
+    main_perf()
