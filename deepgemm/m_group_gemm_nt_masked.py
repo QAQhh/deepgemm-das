@@ -21,6 +21,10 @@ def round_up_to_next_power_of_2(x):
     return x + 1
 
 
+def ceil_div(a, b):
+    return (a + b - 1) // b
+
+
 @functools.lru_cache(maxsize=128)
 def deepgemm_masked_config(m, size_k=32):
 
@@ -112,13 +116,16 @@ def m_grouped_fp8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                   config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
 
     size_k = a[0].shape[2]
+    size_n = b[1].shape[1]
     mode = deepgemm_masked_config_fp8(expected_m_per_group, size_k)
+    threshold = ceil_div(size_n, gemm_deepgemm_masked_config.get_deepgemm_block_n(mode))
+    block_m = gemm_deepgemm_masked_config.get_deepgemm_block_m(mode)
     input, a_scale = a
     b_qweight, b_scale = b
     output = d
     op.m_grouped_marlin_fp8_gemm_nt_masked(input, b_qweight, output, a_scale, b_scale,
                                         masked_m, expected_m_per_group, enable_overlap, signal, mode)
-    return output
+    return block_m, threshold
 
 def m_grouped_fp8_gemm_nt_masked_impl(a: tuple[torch.Tensor, torch.Tensor],
                                   b: tuple[torch.Tensor, torch.Tensor],

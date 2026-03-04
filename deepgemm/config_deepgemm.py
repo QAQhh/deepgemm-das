@@ -41,3 +41,20 @@ class gemm_deepgemm_masked_config:
             raise ValueError(f"Unsupported GPU CUs: {gpu_cus}")
         return gemm_dict
 
+    
+    @staticmethod
+    def get_deepgemm_block_m(mode: int):
+        if mode == 1000:
+            return 256
+        elif mode == 1001:
+            return 128
+        elif mode == 1002:
+            return 64
+        raise ValueError(f"Unsupported asm mode: {mode}")
+
+    @staticmethod
+    def get_deepgemm_block_n(mode: int):
+        if mode >= 1000 and mode <= 1002:
+            return 256
+        raise ValueError(f"Unsupported asm mode: {mode}")
+
