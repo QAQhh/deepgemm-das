@@ -20,7 +20,7 @@ using uintx4  = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
 using intx4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
 using intx2 = __attribute__((__vector_size__(2 * sizeof(int)))) int;
 using int8x16 = __attribute__((__vector_size__(16 * sizeof(int8_t)))) char;
-
+using floatx2 = __attribute__((__vector_size__(2 * sizeof(float)))) float;
 //fp8_e4m3 definitions
 struct alignas(1) Float8_e4m3_t{
     /// Data container
@@ -73,6 +73,7 @@ union union_vec{
   vec<int, 4>::type int4_array[len * sizeof(Element) / 16];
   vec<uint32_t, 4>::type uint4_array[len * sizeof(Element) / 16];
   vec<float, 4>::type float4_array[len * sizeof(Element) / 16];
+  vec<bhalf_t, 8>::type b8t_array[len * sizeof(Element) / 16];
 };
 
 template<const int kHeadDim, typename T>
@@ -139,10 +140,119 @@ asm volatile(\
   :);\
 __builtin_amdgcn_sched_barrier(0);
 
+#define MATRIX_LOAD_B8_LDS_TRANS(LDSADDR, SRSRC, R, T, INSTM, INSTNM) \
+    int soffset = (LDSADDR) + 0x80000000; \
+    asm volatile("s_nop 0\n\t" \
+                "matrix_load_"#INSTM"x"#INSTNM"_b8 %0, %1 moffset:%2 "#R #T" lds\n" \
+                :: "s"(SRSRC), "s"(soffset), "n"(0) \
+                :);
+
+#define MATRIX_LOAD_B8_LDS(LDSADDR, SRSRC, R, T, INSTM, INSTNM) \
+    int soffset = (LDSADDR) + 0x00000000; \
+    asm volatile("s_nop 0\n\t" \
+                "matrix_load_"#INSTM"x"#INSTNM"_b8 %0, %1 moffset:%2 "#R #T" lds\n" \
+                :: "s"(SRSRC), "s"(soffset), "n"(0) \
+                :);
+
+#define MATRIX_LOAD_B16_LDS_TRANS(LDSADDR, SRSRC, R, T, INSTM, INSTNM) \
+    int soffset = (LDSADDR) + 0x80000000; \
+    asm volatile("s_nop 0\n\t" \
+                "matrix_load_"#INSTM"x"#INSTNM"_b16 %0, %1 moffset:%2 "#R #T" lds\n" \
+                :: "s"(SRSRC), "s"(soffset), "n"(0) \
+                :);
+
+#define MATRIX_LOAD_B16_LDS(LDSADDR, SRSRC, R, T, INSTM, INSTNM) \
+    int soffset = (LDSADDR) + 0x00000000; \
+    asm volatile("s_nop 0\n\t" \
+                "matrix_load_"#INSTM"x"#INSTNM"_b16 %0, %1 moffset:%2 "#R #T" lds\n" \
+                :: "s"(SRSRC), "s"(soffset), "n"(0) \
+                :);
+
+#define DS_READ_MATRIX_32X16_B16(OFFSET, REG, TRANS) \
+    if constexpr (TRANS) { \
+    asm volatile( \
+        "s_mov_b32 m0, %1\n\t" \
+        "s_nop 0\n\t" \
+        "ds_read_matrix_trans_format %0, m0 offset:0 element:0x2 row:0x2 col:0x1 alt:0x0\n\t" \
+        : "=v"(REG) \
+        : "s"(OFFSET) \
+        :); \
+    } else { \
+    asm volatile( \
+        "s_mov_b32 m0, %1\n\t" \
+        "s_nop 0\n\t" \
+        "ds_read_matrix_format %0, m0 offset:0 element:0x2 row:0x2 col:0x1 alt:0x0\n\t" \
+        : "=v"(REG) \
+        : "s"(OFFSET) \
+        :); \
+    }
+
+#define DS_READ_MATRIX_16X32_B16_ALT2(OFFSET, REG, TRANS) \
+    if constexpr (TRANS) { \
+    asm volatile( \
+        "s_mov_b32 m0, %1\n\t" \
+        "s_nop 0\n\t" \
+        "ds_read_matrix_trans_format %0, m0 offset:0 element:0x2 row:0x1 col:0x2 alt:0x1\n\t" \
+        : "=v"(REG) \
+        : "s"(OFFSET) \
+        :); \
+    } else { \
+    asm volatile( \
+        "s_mov_b32 m0, %1\n\t" \
+        "s_nop 0\n\t" \
+        "ds_read_matrix_format %0, m0 offset:0 element:0x2 row:0x2 col:0x1 alt:0x1\n\t" \
+        : "=v"(REG) \
+        : "s"(OFFSET) \
+        :); \
+    }
+
+#define DS_READ_MATRIX_16X16_B32(OFFSET, REG, TRANS) \
+    if constexpr (TRANS) { \
+    asm volatile( \
+        "s_mov_b32 m0, %1\n\t" \
+        "s_nop 0\n\t" \
+        "ds_read_matrix_trans_format %0, m0 offset:0 element:0x3 row:0x1 col:0x1 alt:0x0\n\t" \
+        : "=v"(REG) \
+        : "s"(OFFSET) \
+        :); \
+    } else { \
+    asm volatile( \
+        "s_mov_b32 m0, %1\n\t" \
+        "s_nop 0\n\t" \
+        "ds_read_matrix_format %0, m0 offset:0 element:0x3 row:0x1 col:0x1 alt:0x0\n\t" \
+        : "=v"(REG) \
+        : "s"(OFFSET) \
+        :); \
+    }
+
+#define DS_READ_MATRIX_64X16_B8(OFFSET, REG, TRANS) \
+    if constexpr (TRANS) { \
+    asm volatile( \
+        "s_mov_b32 m0, %1\n\t" \
+        "s_nop 0\n\t" \
+        "ds_read_matrix_trans_format %0, m0 offset:0 element:0x1 row:0x3 col:0x1 alt:0x0\n\t" \
+        : "=v"(REG) \
+        : "s"(OFFSET) \
+        :); \
+    } else { \
+    asm volatile( \
+        "s_mov_b32 m0, %1\n\t" \
+        "s_nop 0\n\t" \
+        "ds_read_matrix_format %0, m0 offset:0 element:0x1 row:0x3 col:0x1 alt:0x0\n\t" \
+        : "=v"(REG) \
+        : "s"(OFFSET) \
+        :); \
+    }
+
+
+  
+
 // 共享内存地址转换（32位偏移量）
 __device__ __forceinline__ int cvta_to_shared(const void* ptr) {
     return (reinterpret_cast<size_t>(ptr) & 0xFFFFFFFF);
 }
+
+
 // 拷贝4字节（1xfloat）从全局内存到共享内存
 __device__ __forceinline__ void cp_async4(float* smem_ptr, uintx4 global_addr, const int gvOffset_s, const int &gvOffset_v) {
     int smem_offset = cvta_to_shared(smem_ptr); //reinterpret_cast<size_t>(smem_ptr);
@@ -227,6 +337,143 @@ __forceinline__ __device__ void buffer_load_reg_dwordx4(const T* ptr, typename v
 
   return ;
 }
+
+template<typename T>	
+__forceinline__ __device__ void buffer_load_reg_dwordx4(const T* ptr, 
+    typename vec<float,4>::type & rsrc , const int vindex, int offset, int num_records){ // const int offset
+ 
+  intx4 global_ptr;
+  *(uint64_t*)&global_ptr = reinterpret_cast<uint64_t>(ptr); //res[0]放首地址信息
+  global_ptr[1] += 0x40800000;
+  global_ptr[2] = num_records;
+  global_ptr[3] = 0x00020000;
+
+  asm volatile("buffer_load_dwordx4 %0,%1,%2,0, offen offset:0\n"
+    : "=v"(rsrc), "+v"(offset), "+s"(global_ptr));
+
+  return ;
+}
+
+template<typename T>	
+__forceinline__ __device__ void buffer_store_reg_dwordx4(const T* ptr, 
+    floatx4 & rsrc , const int vindex, int offset, int num_records){ // const int offset
+ 
+  intx4 global_ptr;
+  *(uint64_t*)&global_ptr = reinterpret_cast<uint64_t>(ptr); //res[0]放首地址信息
+  global_ptr[1] += 0x40800000;
+  global_ptr[2] = num_records;
+  global_ptr[3] = 0x00020000;
+
+  asm volatile("buffer_store_dwordx4 %0,%1,%2,0, offen offset:0\n"
+    :
+    : "v"(rsrc), "v"(offset), "s"(global_ptr));
+
+  return ;
+}
+
+// #define BUILTIN_MATRIX_LOAD_B8_LDS(INSTM, INSTNM) \
+//     __builtin_hcu_matrix_load_##INSTM##x##INSTNM##_b8
+
+// #define BUILTIN_MATRIX_LOAD_B16_LDS(INSTM, INSTNM) \
+//     __builtin_hcu_matrix_load_##INSTM##x##INSTNM##_b16
+
+template<int INSTM, int INSTNM, int T, int R>
+__forceinline__ __device__ void matrix_load_b8_lds_trans_builtin(size_t lds_addr_warp, uintx4 rsrc, int moffset) {
+  #if defined(__gfx938__)
+    int soffset = lds_addr_warp + 0x80000000;
+    if constexpr (INSTM == 64 && INSTNM == 16) 
+        __builtin_hcu_matrix_load_64x16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+    else if constexpr (INSTM == 128 && INSTNM == 16)
+        __builtin_hcu_matrix_load_128x16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+    else if constexpr (INSTM == 64 && INSTNM == 32)
+        __builtin_hcu_matrix_load_64x32_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+  #endif
+}
+
+template<int INSTM, int INSTNM, int T, int R>
+__forceinline__ __device__ void matrix_load_b8_lds_builtin(size_t lds_addr_warp, uintx4 rsrc, int moffset) {
+  #if defined(__gfx938__)
+    int soffset = lds_addr_warp + 0x00000000;
+    if constexpr (INSTM == 64 && INSTNM == 16) 
+        __builtin_hcu_matrix_load_64x16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+    else if constexpr (INSTM == 128 && INSTNM == 16)
+        __builtin_hcu_matrix_load_128x16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+    else if constexpr (INSTM == 64 && INSTNM == 32)
+        __builtin_hcu_matrix_load_64x32_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+  #endif
+}
+
+template<int INSTM, int INSTNM, int T, int R>
+__forceinline__ __device__ void matrix_load_b16_lds_builtin(size_t lds_addr_warp, uintx4 rsrc, int moffset) {
+  #if defined(__gfx938__)
+    int soffset = lds_addr_warp + 0x00000000;
+    if constexpr (INSTM == 32 && INSTNM == 16)
+        __builtin_hcu_matrix_load_32x16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+    else if constexpr (INSTM == 32 && INSTNM == 32)
+        __builtin_hcu_matrix_load_32x32_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+    else if constexpr (INSTM == 64 && INSTNM == 16)
+        __builtin_hcu_matrix_load_64x16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+  #endif
+}
+
+template<int INSTM, int INSTNM, int T, int R>
+__forceinline__ __device__ void matrix_load_b16_lds_trans_builtin(size_t lds_addr_warp, uintx4 rsrc, int moffset) {
+  #if defined(__gfx938__)
+    int soffset = lds_addr_warp + 0x80000000;
+    if constexpr (INSTM == 32 && INSTNM == 16)
+        __builtin_hcu_matrix_load_32x16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+    else if constexpr (INSTM == 32 && INSTNM == 32)
+        __builtin_hcu_matrix_load_32x32_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+    else if constexpr (INSTM == 64 && INSTNM == 16)
+        __builtin_hcu_matrix_load_64x16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+  #endif
+}
+
+template<int INSTM, int INSTNM, int T, int R, class DataType>
+__forceinline__ __device__ void matrix_load_b8_lds_trans(DataType* lds_ptr, uintx4 rsrc, int& lds_offset, const int moffset) {
+    #if defined(__gfx938__)
+        size_t lds_addr_warp = reinterpret_cast<size_t>(lds_ptr) + lds_offset;
+        if constexpr (T && R)
+            matrix_load_b8_lds_trans_builtin<INSTM, INSTNM, T, R>(lds_addr_warp, rsrc, moffset);
+        else if constexpr (T && !R)
+            matrix_load_b8_lds_trans_builtin<INSTM, INSTNM, T, 0>(lds_addr_warp, rsrc, moffset);
+        else if constexpr (!T && R)
+            matrix_load_b8_lds_trans_builtin<INSTM, INSTNM, 0, R>(lds_addr_warp, rsrc, moffset);
+        else
+            matrix_load_b8_lds_trans_builtin<INSTM, INSTNM, 0, 0>(lds_addr_warp, rsrc, moffset);
+    #endif
+}
+
+template<int INSTM, int INSTNM, int T, int R, class DataType>
+__forceinline__ __device__ void matrix_load_b8_lds(DataType* lds_ptr, uintx4 rsrc, int& lds_offset, const int moffset) {
+    #if defined(__gfx938__)
+        size_t lds_addr_warp = reinterpret_cast<size_t>(lds_ptr) + lds_offset;
+        if constexpr (T && R)
+            matrix_load_b8_lds_builtin<INSTM, INSTNM, T, R>(lds_addr_warp, rsrc, moffset);
+        else if constexpr (T && !R)
+            matrix_load_b8_lds_builtin<INSTM, INSTNM, T, 0>(lds_addr_warp, rsrc, moffset);
+        else if constexpr (!T && R)
+            matrix_load_b8_lds_builtin<INSTM, INSTNM, 0, R>(lds_addr_warp, rsrc, moffset);
+        else
+            matrix_load_b8_lds_builtin<INSTM, INSTNM, 0, 0>(lds_addr_warp, rsrc, moffset);
+    #endif
+}
+
+template<int INSTM, int INSTNM, int T, int R, class DataType>
+__forceinline__ __device__ void matrix_load_b16_lds_trans(DataType* lds_ptr, uintx4 rsrc, int& lds_offset, const int moffset) {
+    #if defined(__gfx938__)
+        size_t lds_addr_warp = reinterpret_cast<size_t>(lds_ptr) + lds_offset;
+        if constexpr (T && R)
+            matrix_load_b16_lds_trans_builtin<INSTM, INSTNM, T, R>(lds_addr_warp, rsrc, moffset);
+        else if constexpr (T && !R)
+            matrix_load_b16_lds_trans_builtin<INSTM, INSTNM, T, 0>(lds_addr_warp, rsrc, moffset);
+        else if constexpr (!T && R)
+            matrix_load_b16_lds_trans_builtin<INSTM, INSTNM, 0, R>(lds_addr_warp, rsrc, moffset);
+        else
+            matrix_load_b16_lds_trans_builtin<INSTM, INSTNM, 0, 0>(lds_addr_warp, rsrc, moffset);
+    #endif
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装mmac
 inline __device__ constexpr int ceil_div(int const& a, int const& b) {

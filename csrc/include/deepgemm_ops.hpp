@@ -111,3 +111,10 @@
         py::arg("alpha"), \
         py::arg("beta"),  \
         py::arg("bias"));
+#define TF32_HC_PERNORM_GEMM_PYBIND \
+    m.def("tf32_hc_pernorm_gemm", &deepgemm::tf32_hc_pernorm_gemm, "tf32_hc_pernorm_gemm", \
+        py::arg("A"), \
+        py::arg("B"), \
+        py::arg("D"), \
+        py::arg("sqr_sum"), \
+        py::arg("num_splits"));

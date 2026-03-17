@@ -6,6 +6,7 @@
 #include "mqa_logits.h"
 #include "paged_mqa_logits.h"
 #include "gemm.h"
+#include "tf32_hc_pernorm_gemm.h"
 #include <torch/extension.h>
 
 #include "deepgemm_ops.hpp"
@@ -17,4 +18,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     MQA_LOGITS_PYBIND;
     PAGED_MQA_LOGITS_PYBIND;
     GEMM_NT;
+    TF32_HC_PERNORM_GEMM_PYBIND;
 }

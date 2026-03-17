@@ -216,6 +216,12 @@ class BuildReleaseExtension(BuildExtension):
     def __init__(self, *args, **kwargs) -> None:
         super(BuildReleaseExtension, self).__init__(*args, **kwargs)
 
+    def _add_gnu_cpp_abi_flag(self, extension) -> None:
+        """添加与当前 PyTorch 一致的 _GLIBCXX_USE_CXX11_ABI。PyTorch 2.9+ 可能已从 BuildExtension 移除此方法，故在子类中实现。"""
+        abi = getattr(torch._C, "_GLIBCXX_USE_CXX11_ABI", None)
+        if abi is not None:
+            self._add_compile_flag(extension, "-D_GLIBCXX_USE_CXX11_ABI=" + str(int(abi)))
+
     def build_extensions(self) -> None:
         self._check_abi()
         cuda_ext = False
@@ -234,9 +240,11 @@ class BuildReleaseExtension(BuildExtension):
                     if ext not in extension.extra_compile_args:
                         extension.extra_compile_args[ext] = []
             self._add_compile_flag(extension, '-DTORCH_API_INCLUDE_EXTENSION_H')
+            # PyTorch 2.9+ (pybind11 v3) 不再暴露 _PYBIND11_*，用 getattr 默认值兼容
             for name in ["COMPILER_TYPE", "STDLIB", "BUILD_ABI"]:
-                val = getattr(torch._C, f"_PYBIND11_{name}")
-                self._add_compile_flag(extension, f'-DPYBIND11_{name}="{val}"')
+                val = getattr(torch._C, f"_PYBIND11_{name}", None)
+                if val is not None:
+                    self._add_compile_flag(extension, f'-DPYBIND11_{name}="{val}"')
             self._define_torch_extension_name(extension)
             self._add_gnu_cpp_abi_flag(extension)
         self.compiler.src_extensions += ['.cu', '.cuh', '.hip']

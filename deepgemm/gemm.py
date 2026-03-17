@@ -15,16 +15,22 @@ def fp8_gemm(a: Tuple[torch.Tensor, torch.Tensor],
     batch = b[0].shape[0] if b[0].dim() == 3 else 1
     m = a[0].shape[1] if a[0].dim() == 3 else a[0].shape[0]
     k = a[0].shape[2] if a[0].dim() == 3 else a[0].shape[1]
-    if compiled_dims == 'nk':
-        n = b[0].shape[1] if b[0].dim() == 3 else b[0].shape[0]
-    elif compiled_dims == 'kn':
-        n = b[0].shape[2] if b[0].dim() == 3 else b[0].shape[1]
-    else:
-        raise ValueError(f"不支持的 compiled_dims: {compiled_dims}")
-    if (compiled_dims == 'nk' and b[0].stride(-1) == 1) or (compiled_dims == 'kn' and b[0].stride(-1) != 1):
-        gemm_layout = 'TN'
-    else:
-        gemm_layout = 'NN'
+
+    b1 = b[0].shape[1] if b[0].dim() == 3 else b[0].shape[0]
+    b2 = b[0].shape[2] if b[0].dim() == 3 else b[0].shape[1]
+    n = b1 if b2 == k else b2
+
+
+    # if compiled_dims == 'nk':
+    #     n = b[0].shape[1] if b[0].dim() == 3 else b[0].shape[0]
+    # elif compiled_dims == 'kn':
+    #     n = b[0].shape[2] if b[0].dim() == 3 else b[0].shape[1]
+    # else:
+    #     raise ValueError(f"不支持的 compiled_dims: {compiled_dims}")
+    # if (compiled_dims == 'nk' and b[0].stride(-1) == 1) or (compiled_dims == 'kn' and b[0].stride(-1) != 1):
+    gemm_layout = 'TN'
+    # else:
+    #     gemm_layout = 'NN'
     if a[0].dtype == torch.int8:
         alpha = torch.tensor(1, dtype=torch.int32, device='cpu')
         beta = torch.tensor(0, dtype=torch.int32, device='cpu')
