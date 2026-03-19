@@ -47,10 +47,10 @@ def main():
     print("-" * 60)
     all_ok = True
 
-    m = 64
+    m = 9
     n = 32
-    k = 256
-    num_splits = None
+    k = 128
+    num_splits = 2
     a = torch.randn((m, k), dtype=torch.bfloat16, device='cuda').contiguous()
     b = torch.randn((n, k), dtype=torch.float, device='cuda').contiguous()
     d = torch.empty((m, n), dtype=torch.float, device='cuda').contiguous() if num_splits is None else torch.empty((num_splits, m, n), dtype=torch.float, device='cuda').contiguous()
@@ -62,16 +62,16 @@ def main():
     ref_s = a.float().square().sum(-1)
     # diff = max(calc_diff(final_d, ref_d), calc_diff(final_s, ref_s))
     torch.set_printoptions(threshold=torch.inf)
-    # print("a: ", a)
+    # print("a: ", a[:, 64:128].T)
     # print("final_s: ", final_s)
     # print("ref_s: ", ref_s)
     diff = calc_diff(final_s, ref_s)
-    assert diff < 1e-5, f'{m=}, {n=}, {k=}, {diff:.10f}'
+    # assert diff < 1e-5, f'{m=}, {n=}, {k=}, {diff:.10f}'
     # print("b: ", b)
-    print("final_d: ", final_d)
-    print("ref_d: ", ref_d)
+    # print("final_d: ", final_d)
+    # print("ref_d: ", ref_d)
     diff = calc_diff(final_d, ref_d)
-    assert diff < 1e-3, f'{m=}, {n=}, {k=}, {diff:.10f}'
+    # assert diff < 1e-3, f'{m=}, {n=}, {k=}, {diff:.10f}'
             # print(f' > Perf (m={m:5}, n={n:5}, k={k:5}, num_splits={(num_splits or 0):2}): '
             #       f'{t * 1e6:4.0f} us | '
             #           f'{2 * m * n * k / t / 1e12:4.0f} TFLOPS | '

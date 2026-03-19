@@ -59,18 +59,17 @@ __global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
     const uint32_t k_start_offset = (k_split_idx * (kNumKBlocksPerSplit + min<uint32_t>(k_split_idx, kRemainKBlocks))) * BLOCK_K;
     const uint32_t k_end_offset = min<uint32_t>(k_start_offset + k_num_block_split * BLOCK_K, shape_k);
     const uint32_t k_actual_length = k_end_offset - k_start_offset;
-    
-    
+        
     //确定warp_idx_k,warp_idx_m,warp_idx_n
     const uint32_t warp_idx_k = warp_idx % WARP_K_NUM;                  // 0
     const uint32_t warp_idx_n = (warp_idx / WARP_K_NUM) % WARP_N_NUM;   // 0
     const uint32_t warp_idx_m = (warp_idx / WARP_K_NUM) / WARP_N_NUM;   // 0 - 3
     //确定a_offset, b_offset, d_offset, sqr_sum_offset
-    const uint32_t m_offset = shape_m * k_split_idx;
-    auto a_ptr = a + (m_offset + m_block_idx * BLOCK_M) * shape_k + k_start_offset;
+    const uint32_t split_m_offset = shape_m * k_split_idx;
+    auto a_ptr = a + (m_block_idx * BLOCK_M) * shape_k + k_start_offset;
     auto b_ptr = b + block_idy * BLOCK_N * shape_k + k_start_offset;
-    auto d_ptr = d + (m_offset + m_block_idx * BLOCK_M) * shape_n + block_idy * BLOCK_N;
-    auto sqr_sum_ptr = sqr_sum + m_offset + m_block_idx * BLOCK_M;
+    auto d_ptr = d + (split_m_offset + m_block_idx * BLOCK_M) * shape_n + block_idy * BLOCK_N;
+    auto sqr_sum_ptr = sqr_sum + split_m_offset + m_block_idx * BLOCK_M;
 
     //确定 a_lds, b_lds
     extern __shared__ uint8_t ab_smem[];
@@ -183,19 +182,19 @@ __global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
             // floatx2 A_reg_float2 = *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[0]);
             // floatx2 B_reg_float2 = *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[0]);
             // printf("warp_idx: %d, lane_id: %d, n_tile: %d, A_reg_float2: %f, %f, B_reg_float2: %f, %f\n", warp_idx, lane_id, n_tile, A_reg_float2[0], A_reg_float2[1], B_reg_float2[0], B_reg_float2[1]);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[0]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[0]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[1]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[1]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[2]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[2]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[3]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[3]), 
                 C_reg[0][n_tile], true, false);
@@ -215,19 +214,19 @@ __global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
         #pragma unroll
         for (int n_tile = 0; n_tile < WARP_N / mmac_n; ++n_tile) {
             #if defined(__gfx938__)
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[4]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[4]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[5]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[5]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[6]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[6]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[7]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[7]), 
                 C_reg[0][n_tile], true, false);
@@ -265,19 +264,19 @@ __global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
         #pragma unroll
         for (int n_tile = 0; n_tile < WARP_N / mmac_n; ++n_tile) {
             #if defined(__gfx938__)
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[0]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[0]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[1]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[1]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[2]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[2]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[3]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[3]), 
                 C_reg[0][n_tile], true, false);
@@ -294,19 +293,19 @@ __global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
         #pragma unroll
         for (int n_tile = 0; n_tile < WARP_N / mmac_n; ++n_tile) {
             #if defined(__gfx938__)
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[4]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[4]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[5]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[5]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[6]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[6]), 
                 C_reg[0][n_tile], true, false);
-            C_reg[0][n_tile] = __builtin_hcu_mmac_16x16x8_f32_lit_lts(
+            C_reg[0][n_tile] = __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(
                 *(floatx2*)(&A_reg[0][(i+1) % kNumStages].scalar2_array[7]), 
                 *(floatx2*)(&B_reg[n_tile][(i+1) % kNumStages].scalar2_array[7]), 
                 C_reg[0][n_tile], true, false);
