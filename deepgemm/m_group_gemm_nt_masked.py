@@ -46,7 +46,7 @@ def deepgemm_masked_config(m, size_k=32):
     return MODE
 
 @functools.lru_cache(maxsize=128)
-def deepgemm_masked_config_fp8(m, size_k=32):
+def deepgemm_masked_config_i8fp8(m, size_k=32):
 
     # # cuda选择 目前只支持7168和2048和gfx938
     # marlin layout 改变了
@@ -117,7 +117,7 @@ def m_grouped_fp8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
 
     size_k = a[0].shape[2]
     size_n = b[1].shape[1]
-    mode = deepgemm_masked_config_fp8(expected_m_per_group, size_k)
+    mode = deepgemm_masked_config_i8fp8(expected_m_per_group, size_k)
     threshold = ceil_div(size_n, gemm_deepgemm_masked_config.get_deepgemm_block_n(mode))
     block_m = gemm_deepgemm_masked_config.get_deepgemm_block_m(mode)
     input, a_scale = a
@@ -147,9 +147,9 @@ def m_grouped_w8a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                   d: torch.Tensor,
                                   masked_m: torch.Tensor,
                                   expected_m_per_group: int,
-                                  config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
+                                  config: Optional[Dict[str, Any]] = {"MODE": 1002,}) -> torch.Tensor:
     size_k = a[0].shape[2]
-    mode = deepgemm_masked_config(expected_m_per_group, size_k)  # topk*(bs*ep16) / 256  -> bs / 2
+    mode = deepgemm_masked_config_i8fp8(expected_m_per_group, size_k)  # topk*(bs*ep16) / 256  -> bs / 2
     input, a_scale = a
     b_qweight, b_scale = b
     output = d

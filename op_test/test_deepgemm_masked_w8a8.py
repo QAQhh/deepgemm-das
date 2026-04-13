@@ -1,13 +1,12 @@
 import torch
 import pandas as pd
 import random
-import math
 import torch
 import triton
 from typing import Type
 from deepgemm import m_grouped_w8a8_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_impl
 from lmslim.layers.gemm.int8_utils import per_token_quant_int8
-from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin  # pyright: ignore[reportMissingImports]
+from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin1  # pyright: ignore[reportMissingImports]
 
 from vllm.platforms import current_platform
 from generate_masked_m import generate_masked_m
@@ -58,11 +57,8 @@ def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, m
     
     # weight13 = torch.ones_like(weight13)
     # -------- 处理 gemm1 权重矩阵 ------------------
-    w1_marlin_list = []
-    for i in range(weight13.shape[0]):
-        w1_marlin_in = weight8bit_nt_kpack2_marlin(weight13[i])
-        w1_marlin_list.append(w1_marlin_in)
-    weight13_marlin = torch.stack(w1_marlin_list, dim=0)
+    weight13_marlin = weight8bit_nt_kpack2_marlin1(weight13)
+
     w13 = weight13.to(torch.int32)
     inter_out_gemm1 = []
     q_a1_all, qa1_scale_all = per_token_quant_int8(hidden_states)
@@ -179,14 +175,28 @@ def _deepgemm_masked_generate(m: int,
 
 def main():
 
-    m_list=4096
-    n_list=[4096, 7168]
-    k_list=[7168, 2048]
+    # # # deepseekm parameters
+    # m_list=4096
+    # n_list=[4096, 7168]
+    # k_list=[7168, 2048]
+    # # k_list=[7296, 2176]
+
+
+    # # # # # # # # bailing parameters
+    # m_list=2048
+    # n_list=[4096, 8192]
+    # k_list=[8192, 2048]
+    # # # k_list=[8320, 2176]
+
+
+    m_list=2048
+    n_list=[4096, 6144]
+    k_list=[6144, 2048]
     
     # m_list=[8192]
     E=16 
-    #expected_m_per_group_list=[32,64,128,256,512,1024]
-    expected_m_per_group_list=[4, 8, 16, 32]
+    expected_m_per_group_list=[8,16,32,64,128,256,512,1024]
+    # expected_m_per_group_list=[16]
     #expected_m_per_group_list = [256]
     out_dtype=torch.bfloat16
     
@@ -245,9 +255,8 @@ def main():
         # 将 DataFrame 写入 Excel 文件
     excel_name="DeepGEMM_masked_groupgemm_w8a8.xlsx"
         
-    df.to_excel(excel_name, index=False)
-
-    print("表格已保存到 {}文件中。".format(excel_name)) 
+    # df.to_excel(excel_name, index=False)
+    print(df)
 
 if __name__ == "__main__":
     main()

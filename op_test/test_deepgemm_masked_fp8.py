@@ -83,27 +83,55 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
         correct = True
         for i in range(len(masked_m)):
             valid_rows = masked_m[i]
-            if not (torch.allclose(inter_out_gemm1[i :0:valid_rows, :], gemm1_out_cuda[i : 0:valid_rows, :], rtol=1e-2, atol=1e-2)):
+            if not torch.allclose(inter_out_gemm1[i, 0:valid_rows, :],
+                                gemm1_out_cuda[i, 0:valid_rows, :],
+                                rtol=1e-2, atol=1e-2):
+
                 correct = False
                 print(f"error deepgemm_groupgemm_fp8 gemm  masked[{i}] 精度检查不合格！！！")
-                # torch.set_printoptions(profile="full") 
-                print("rocblas:", inter_out_gemm1[i :0:valid_rows, :])
-                print("asm:",gemm1_out_cuda[i : 0:valid_rows, :])
-                # # print("inter_out_gemm1 shape:", inter_out_gemm1.shape)
-                # # print("gemm1_out_cuda shape:", gemm1_out_cuda.shape)
 
-                # inter_out_gemm1[:, math.floor(expected_m_per_group * 0.7)-inter_out_gemm1.size(1), :]=0
-                # gemm1_out_cuda[:, math.floor(expected_m_per_group * 0.7)-gemm1_out_cuda.size(1), :]=0
-                # diff_mask = inter_out_gemm1 != gemm1_out_cuda
-                # diff_indices = torch.nonzero(diff_mask, as_tuple=False)
-                # print("存在差异的坐标与值如下：")
-                # count = 0
-                # for idx in diff_indices:
-                #     if count > 256:
-                #         break
-                #     count += 1
-                #     _, i, j = idx.tolist()
-                #     print(f"坐标 ({_}, {i}, {j}): rocblas={inter_out_gemm1[_, i, j]}, asm={gemm1_out_cuda[_, i, j]}")
+                print(f"第{i}组 valid_rows: {valid_rows}")
+
+                ref = inter_out_gemm1[i, 0:valid_rows, :]
+                asm = gemm1_out_cuda[i, 0:valid_rows, :]
+
+                # 计算差异
+                diff = torch.abs(ref - asm)
+
+                # 构造与 allclose 一致的 mask
+                mask = diff > (1e-2 + 1e-2 * torch.abs(asm))
+
+                # 找到不一致坐标
+                mismatch_indices = torch.nonzero(mask)
+
+                print(f"不一致元素个数: {mismatch_indices.shape[0]}")
+
+                # 打印前 N 个不一致点
+                max_print = 20
+                for idx in mismatch_indices[:max_print]:
+                    r, c = idx.tolist()
+                    print(f"[{r}, {c}] rocblas={ref[r, c].item():.6f}, "
+                        f"asm={asm[r, c].item():.6f}, "
+                        f"diff={diff[r, c].item():.6f}")
+
+                if mismatch_indices.shape[0] > max_print:
+                    print(f"... 还有 {mismatch_indices.shape[0] - max_print} 个未显示")
+
+                # 额外统计信息（强烈建议保留）
+                print("max diff:", diff.max().item())
+                print("mean diff:", diff.mean().item())
+
+                # 最大误差位置
+                max_idx = torch.argmax(diff)
+                r = (max_idx // diff.shape[1]).item()
+                c = (max_idx % diff.shape[1]).item()
+                print(f"最大误差位置: [{r}, {c}] -> "
+                    f"rocblas={ref[r, c].item():.6f}, "
+                    f"asm={asm[r, c].item():.6f}")
+                break
+                # # 原始输出（可选，数据大会很长）
+                # print("rocblas:", ref)
+                # print("asm:", asm)
         if correct:
             print("success deepgemm_groupgemm_fp8 gemm 精度检查合格")
 
@@ -172,15 +200,21 @@ def main():
     # # k_list=[7296, 2176]
 
 
-    # # # # bailing parameters
+    # # # # # # # bailing parameters
+    # m=2048
+    # n_list=[4096, 8192]
+    # k_list=[8192, 2048]
+    # # # k_list=[8320, 2176]
+
+    # # # # # # # # glm5 parameters
     m=2048
-    n_list=[4096, 8192]
-    k_list=[8192, 2048]
-    # k_list=[8320, 2176]
+    n_list=[4096, 6144]
+    k_list=[6144, 2048]
+    # k_list=[6272, 2176]
     
     E=16
     expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
-    expected_m_per_group_list = [16]
+    # expected_m_per_group_list = [16]
     out_dtype=torch.bfloat16
     
     # n_list=[8192]
@@ -188,7 +222,7 @@ def main():
     # k_list=[2048]
     # k_list=[2176]
     # block_size=None
-    enable_overlap=True
+    enable_overlap=False
 
     df_E = []
     df_m = []
@@ -205,9 +239,10 @@ def main():
             print("expected_m_per_group:{} n:{} k:{} ".format(expected_m_per_group, n_list[i],k_list[i]))
             input,input_scale,weight,weight_scale,masked_m,signal=_deepgemm_masked_generate(m=m, n=n_list[i],
                     k=k_list[i],E=E,out_dtype=out_dtype,expected_m_per_group=expected_m_per_group, enable_overlap=enable_overlap)
-            print("masked_m:", masked_m)
+            
             # print("signal:", signal)
-            masked_m = torch.tensor([140, 18, 19, 20, 16, 18, 19, 20, 16, 18, 19, 20, 16, 18, 19, 20, ], device='cuda', dtype=torch.int)
+            # masked_m = torch.tensor([165, 18, 19, 20, 16, 18, 19, 20, 16, 18, 19, 20, 16, 18, 0, 0, ], device='cuda', dtype=torch.int)
+            print("masked_m:", masked_m)
             asm_cost_gemm = deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_scale, masked_m, expected_m_per_group, out_dtype, enable_overlap, signal)
             deepgemm_asm_costs.append(asm_cost_gemm)
             df_E.append(E)
@@ -238,10 +273,10 @@ def main():
     df = pd.DataFrame({'E':df_E, 'm':df_m,'n':df_n,'k':df_k,'expected_m':df_expected_m,'asm deepgemm 耗时(us)': deepgemm_asm_costs,'asm deepgemm TFlops':df_tflops,'asm deepgemm Bandwidth(GB/s)':df_bandwidth})
         # 将 DataFrame 写入 Excel 文件
     excel_name="DeepGEMM_masked_groupgemm_fp8.xlsx"
-        
-    df.to_excel(excel_name, index=False)
+    print(df)
+    # df.to_excel(excel_name, index=False)
 
-    print("表格已保存到 {}文件中。".format(excel_name)) 
+    # print("表格已保存到 {}文件中。".format(excel_name)) 
 
 if __name__ == "__main__":
     main()

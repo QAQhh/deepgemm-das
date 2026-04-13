@@ -30,8 +30,6 @@ struct HipFunctionArgs {
   const char* ptr_B;               // weight
   float* ptr_A_scale;                // input scale
   float* ptr_B_scale;                // weight scale
-  // const float* topk_weights;         // topk weights
-  // const int32_t* expert_offsets;     // null
   const int32_t* masked_m;       // tokens per expert
   uint32_t experts_num;              // num of experts
   uint32_t size_m;                   // input size m
@@ -74,11 +72,11 @@ void _m_grouped_marlin_fp8_gemm_nt_masked_asm_impl(
   size_t localWorkSize[3] = {BLOCKDIM, 1, 1};
   size_t globalWorkSize[3] = {1, 1, 1};
   auto need_size_m = std::min(size_m, expected_m_per_group*1.3);
-  globalWorkSize[0] = DIVIDE(need_size_m, BLOCKN);
-  globalWorkSize[1] = DIVIDE(size_n, BLOCKM);
-  globalWorkSize[2] = experts_num;
+  // globalWorkSize[0] = DIVIDE(need_size_m, BLOCKN);
+  // globalWorkSize[1] = DIVIDE(size_n, BLOCKM);
+  // globalWorkSize[2] = experts_num;
 
-  // globalWorkSize[0] = 128;
+  globalWorkSize[0] = 128;
 
   unsigned int problemNumGroupTiles0 = globalWorkSize[0];
   unsigned int problemNumGroupTiles1 = globalWorkSize[1];
@@ -97,8 +95,6 @@ void _m_grouped_marlin_fp8_gemm_nt_masked_asm_impl(
   hipFunctionArgs.ptr_B = (const char*)input.data_ptr();
   hipFunctionArgs.ptr_A_scale = b_scale.data_ptr<float>();
   hipFunctionArgs.ptr_B_scale = a_scale.data_ptr<float>();
-  // hipFunctionArgs.topk_weights = nullptr;
-  // hipFunctionArgs.expert_offsets = nullptr;
   hipFunctionArgs.masked_m = masked_m.data_ptr<int32_t>();
   hipFunctionArgs.experts_num = experts_num;
   hipFunctionArgs.size_m = size_m;
@@ -137,10 +133,10 @@ void _m_grouped_marlin_fp8_gemm_nt_masked_asm_impl(
   memset(fp8_groupgemm_co_file, 0x0, sizeof(fp8_groupgemm_co_file));
   
   if (output.scalar_type() == at::ScalarType::BFloat16) {
-    sprintf(funcName, "DEEPGEMM_FP8_I8_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
+    sprintf(funcName, "DEEPGEMM_FP8_FP8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
     sprintf(fp8_groupgemm_co_file, "deepgemm_groupgemm_masked_fp8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
   } else {
-    TORCH_CHECK(false, "moe_groupgemm_fp8 only supports outputType in [BFloat16]");
+    TORCH_CHECK(false, "deepgemm_masked_fp8 only supports outputType in [BFloat16]");
   }
 
   static AiterAsmKernel moe_groupgemm_marlin_fp8(funcName, fp8_groupgemm_co_file);
@@ -253,7 +249,7 @@ void _m_grouped_marlin_fp8_gemm_nt_masked_asm_impl_enableOverlap(
   // globalWorkSize[1] = DIVIDE(size_n, BLOCKM);
   // globalWorkSize[2] = experts_num;
 
-  globalWorkSize[0] = 125;
+  globalWorkSize[0] = 128;
 
   unsigned int problemNumGroupTiles0 = globalWorkSize[0];
   unsigned int problemNumGroupTiles1 = globalWorkSize[1];
@@ -311,10 +307,10 @@ void _m_grouped_marlin_fp8_gemm_nt_masked_asm_impl_enableOverlap(
   memset(fp8_groupgemm_co_file, 0x0, sizeof(fp8_groupgemm_co_file));
   
   if (output.scalar_type() == at::ScalarType::BFloat16) {
-    sprintf(funcName, "DEEPGEMM_FP8_I8_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED_OVERLAP", BLOCKM, BLOCKN, BLOCKK);
+    sprintf(funcName, "DEEPGEMM_FP8_FP8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED_OVERLAP", BLOCKM, BLOCKN, BLOCKK);
     sprintf(fp8_groupgemm_co_file, "deepgemm_groupgemm_masked_fp8_marlin_%dx%dx%d_TN_BF16_WGM8_OVERLAP.co", BLOCKM, BLOCKN, BLOCKK);
   } else {
-    TORCH_CHECK(false, "moe_groupgemm_fp8 only supports outputType in [BFloat16]");
+    TORCH_CHECK(false, "deepgemm_masked_fp8 only supports outputType in [BFloat16]");
   }
 
   static AiterAsmKernel moe_groupgemm_marlin_fp8(funcName, fp8_groupgemm_co_file);
@@ -1183,7 +1179,8 @@ torch::Tensor m_grouped_marlin_fp8_gemm_nt_masked(
         }
       );
     }else if(mode == 1002) {
-      if(enable_overlap && (size_n ==7168 || size_n == 8192)){    // enable sbo down gemm
+      if(enable_overlap ){    // enable sbo down gemm
+      // if(enable_overlap && (size_n ==7168 || size_n == 8192)){    // enable sbo down gemm
         if (signal) {
           AT_DISPATCH_FLOATING_TYPES_AND2(
             at::ScalarType::Half,

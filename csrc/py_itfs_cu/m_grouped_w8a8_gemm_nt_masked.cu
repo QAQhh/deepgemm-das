@@ -25,8 +25,8 @@ using bhalf_t = __hip_bfloat16;
 /* module function args */
 template <typename T>
 struct HipFunctionArgs {
-  uint32_t numWorkGroups0;
-  uint32_t numWorkGroups1;
+  uint32_t num_MBlocks;
+  uint32_t num_NBlocks;
   T* ptr_C;                          // output
   const int8_t* ptr_A;              // input
   const int8_t* ptr_B;               // weight
@@ -65,7 +65,7 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   uint32_t experts_num) {
 
   const int size_m = input.size(1); 
-  const int size_n = b_qweight.size(1) * 16;
+  const int size_n = b_scale.size(1);
   const int size_k = input.size(2);
   const int workgroupmapping = 8;	//
 
@@ -75,9 +75,11 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   size_t localWorkSize[3] = {BLOCKDIM, 1, 1};
   size_t globalWorkSize[3] = {1, 1, 1};
   auto need_size_m = std::min(size_m, expected_m_per_group*1.3);
-  globalWorkSize[0] = DIVIDE(need_size_m, BLOCKN);
-  globalWorkSize[1] = DIVIDE(size_n, BLOCKM);
-  globalWorkSize[2] = experts_num;
+  // globalWorkSize[0] = DIVIDE(need_size_m, BLOCKN);
+  // globalWorkSize[1] = DIVIDE(size_n, BLOCKM);
+  // globalWorkSize[2] = experts_num;
+
+  globalWorkSize[0] = 128;
 
   unsigned int problemNumGroupTiles0 = globalWorkSize[0];
   unsigned int problemNumGroupTiles1 = globalWorkSize[1];
@@ -88,8 +90,8 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   unsigned magicNumberWgmRemainder1 = ((1L<<smallNumMagicShift) / wgmRemainder1 + 1);
 
   HipFunctionArgs<OutputType> hipFunctionArgs;
-  hipFunctionArgs.numWorkGroups0 = globalWorkSize[0];
-  hipFunctionArgs.numWorkGroups1 = globalWorkSize[1];
+  hipFunctionArgs.num_MBlocks = DIVIDE(size_m, BLOCKN);
+  hipFunctionArgs.num_NBlocks = DIVIDE(size_n, BLOCKM);
   
   hipFunctionArgs.ptr_C = static_cast<OutputType*>(output.data_ptr());
   hipFunctionArgs.ptr_A = b_qweight.data_ptr<int8_t>();
@@ -137,7 +139,7 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   memset(w8a8_groupgemm_co_file, 0x0, sizeof(w8a8_groupgemm_co_file));
   
   if (output.scalar_type() == at::ScalarType::BFloat16) {
-    sprintf(funcName, "DEEPGEMM_W8A8_I8_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
+    sprintf(funcName, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
     sprintf(w8a8_groupgemm_co_file, "deepgemm_groupgemm_masked_w8a8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
   } else {
     TORCH_CHECK(false, "moe_groupgemm_w8a8 only supports outputType in [BFloat16]");
