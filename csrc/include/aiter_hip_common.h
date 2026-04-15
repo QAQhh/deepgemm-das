@@ -55,10 +55,10 @@ public:
     AiterAsmKernel(const char *name, const char *hsaco)
     {
         const char *DEEPGEMM_ASM_DIR = std::getenv("DEEPGEMM_ASM_DIR");
-        std::cout << "[deepgemm] hipModuleLoad: " << (std::string(DEEPGEMM_ASM_DIR) + hsaco).c_str() << " GetFunction: " << name;
+        //std::cout << "[deepgemm] hipModuleLoad: " << (std::string(DEEPGEMM_ASM_DIR) + hsaco).c_str() << " GetFunction: " << name;
         HIP_CALL(hipModuleLoad(&module, (std::string(DEEPGEMM_ASM_DIR) + hsaco).c_str()));
         HIP_CALL(hipModuleGetFunction(&kernel_func, module, name));
-        std::cout << " Success" << std::endl;
+        //std::cout << " Success" << std::endl;
     };
 
     ~AiterAsmKernel()
@@ -102,7 +102,7 @@ public:
     {
         HIP_CALL(hipModuleLoadData(&module, hsaco));
         HIP_CALL(hipModuleGetFunction(&kernel_func, module, name));
-        std::cout << " Success" << std::endl;
+        //std::cout << " Success" << std::endl;
     };
 
     ~AiterAsmKernelFast()
