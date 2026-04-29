@@ -2,6 +2,7 @@
 
 #include "hip/hip_runtime.h"
 #include "hip/hip_fp16.h"
+#include "hip/hip_bf16.h"
 
 #include "device_runtime.h"
 #include "exception.h"
@@ -13,6 +14,14 @@ typedef __fp16 fp16VecType;
 typedef fp16VecType fp16x2 __attribute__((ext_vector_type(2)));
 typedef fp16VecType fp16x4 __attribute__((ext_vector_type(4)));
 typedef fp16VecType fp16x8 __attribute__((ext_vector_type(8)));
+
+using intx2 = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+
+typedef uint8_t fp8_t;
+typedef fp8_t fp8x2 __attribute__((ext_vector_type(2)));
+typedef fp8_t fp8x4 __attribute__((ext_vector_type(4)));
+typedef fp8_t fp8x8 __attribute__((ext_vector_type(8)));
+typedef fp8_t fp8x16 __attribute__((ext_vector_type(16)));
 
 typedef short v4bh __attribute__((ext_vector_type(4)));
 
@@ -32,7 +41,18 @@ typedef union
     };
 } f16x8_t;
 
+typedef union
+{
+    fp8x16 data;
+    struct
+    {
+        fp8x8 front;
+        fp8x8 rear;
+    };
+} f8x16_t;
+
 #define DIRECT_LDS_WORDx4 16
+#define DIRECT_LDS_WORD 4
 
 #define WAIT_VMCNT_LDS(X)               \
     __builtin_amdgcn_sched_barrier(0);  \
@@ -48,13 +68,48 @@ typedef union
         acc[i] = {0.0f};                \
     }
 
+#define CLEAR_ACC_2D(acc_2d, x, y)      \
+    for (int j = 0; j < x; ++j) {       \
+        CLEAR_ACC(acc_2d[j], y);        \
+    }
+
+inline __device__ void buffer_load_lds_x4(v4i* desc, uint8_t* smem_ptr, int offset) {
+    #if defined(__gfx936__) || defined(__gfx938__)
+    __builtin_amdgcn_raw_buffer_load_lds(*desc,
+                                         // Cast address type to which compiler can recognize as lds type.
+                                         *(__attribute__((address_space(3))) int**) (&smem_ptr),
+                                         DIRECT_LDS_WORDx4,
+                                         offset,
+                                         0,
+                                         0,
+                                         0);
+    #endif
+}
+
 template<bool is_half = true>
 inline __device__ void builtin_b16_mmac(const fp16x4& reg_a, const fp16x4& reg_b, fp32x4& reg_c) {
-    #if defined(__gfx936__) || defined(__gfx928__)
+    #if defined(__gfx938__)
+    if constexpr (is_half) {
+        reg_c = __builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(reg_a, reg_b, reg_c, false, false);
+    } else {
+        reg_c = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(*(v4bh*)&reg_a, *(v4bh*)&reg_b, reg_c, false, false);
+    }
+    #elif defined(__gfx936__) || (__gfx928__)
     if constexpr (is_half) {
         reg_c = __builtin_amdgcn_mmac_f32_16x16x16f16(reg_a, reg_b, reg_c);
     } else {
         reg_c = __builtin_amdgcn_mmac_f32_16x16x16bf16(*(v4bh*) &reg_a, *(v4bh*) &reg_b, reg_c);
+    }
+    #endif
+}
+
+template<bool is_e4m3 = true>
+inline __device__ void builtin_fp8_mmac(const fp8x8& reg_a, const fp8x8& reg_b, fp32x4& reg_c) {
+    #if defined(__gfx938__)
+    if constexpr (is_e4m3) {
+        reg_c = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(*(intx2*) &reg_a,*(intx2*) &reg_b, reg_c, false, false);
+    } else {
+        reg_c = __builtin_hcu_mmac_f32_16x16x32_bf8_bf8_lit_lts(*(intx2*) &reg_a,*(intx2*) &reg_b, reg_c, false, false);
     }
     #endif
 }
@@ -90,7 +145,7 @@ __global__ void paged_mqa_logits_metadata(const int batch_size,
 
     const uint32_t& q = sum / kNumSMs, r = sum % kNumSMs;
     for (uint32_t sm_idx = lane_idx; sm_idx <= kNumSMs; sm_idx += 64) {
-        uint32_t seg_starts = sm_idx * q + min<uint32_t>(sm_idx, r);
+        uint32_t seg_starts = sm_idx * q + min(sm_idx, r);
         int q_idx = 0;
         while (q_idx < batch_size and prefix_sum[q_idx] <= seg_starts)
             ++ q_idx;
@@ -182,6 +237,310 @@ __global__ void paged_mqa_logits(const Element* q,
 
     static constexpr int K_TILE = 32;
     static constexpr int Q_TILE = 16;
+    static constexpr int KV_TILE = 16;
+    static constexpr int Q_ITER = kNumHeads / Q_TILE;
+    static constexpr int KV_ITER = BLOCK_KV / KV_TILE;
+    static constexpr int Stages = kHeadDim / K_TILE;
+
+    extern __shared__ __align__(kSwizzleAlignment) uint8_t smem_buffer[];
+
+    constexpr bool is_half = std::is_same<Element, at::Half>::value;
+
+    auto* smem_kv_block = reinterpret_cast<Element*>(smem_buffer);
+
+    const auto next_n = kNextN != 1 ? blockIdx.x % kNextN : 0;
+
+    int q_idx = blockIdx.y;
+    int start_kv_idx = blockIdx.x / kNextN * kNumWarps;
+    int kv_idx = start_kv_idx + warp_idx;
+    int context_len = context_lens[q_idx];
+    int num_kv = ceil_div(context_len, BLOCK_KV);
+
+    // Calculate logits KV block offset in advance
+    auto base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
+    auto base_seq_kv_offset = kv_idx * BLOCK_KV;
+
+    // fetch Q && Q weights
+    auto gQ = q + q_idx * kNextN * kNumHeads * kHeadDim + next_n * kNumHeads * kHeadDim;
+    constexpr int kAlignmentQ = 16 / sizeof(Element);
+    constexpr int fetch_q_cnt = kNumHeads * kHeadDim / kNumWarps / WARP_SIZE_GPU / kAlignmentQ;
+    constexpr int fetch_q_stride = kAlignmentQ * kNumWarps * WARP_SIZE_GPU;
+
+    #pragma unroll
+    for (int i = 0; i < fetch_q_cnt; ++i) {
+        auto pos = t_id * kAlignmentQ + i * fetch_q_stride;
+        *reinterpret_cast<f16x8_t *>(&smem_kv_block[pos]) = *reinterpret_cast<const f16x8_t *>(&gQ[pos]);
+    }
+
+    // fetch kv block idx
+    int kv_block_idx;
+
+    uint64_t block_table_offset = q_idx * block_table_stride + kv_idx;
+    kv_block_idx = kv_idx < num_kv ? *(block_table + block_table_offset) : -1;
+
+    constexpr int heads_cnt = kNumHeads / Q_TILE;
+    constexpr int K_BLOCK_MAX = kHeadDim / K_TILE;
+    f16x8_t reg_q_operand[heads_cnt][K_BLOCK_MAX];
+
+    auto base_fetch_lds_Q = lane_idx % 16 * kHeadDim + lane_idx / 16 * 8;
+
+    auto gW = weights + q_idx * kNextN * kNumHeads + next_n * kNumHeads;
+    auto smem_weight = reinterpret_cast<float *>(smem_kv_block + kNumHeads * kHeadDim);
+    float reg_weights[heads_cnt * 4];
+
+    if constexpr (kNumHeads >= KV_TILE * kNumWarps) {
+        smem_weight = reinterpret_cast<float *>(smem_kv_block);
+        __syncthreads();
+
+        // pre-fetch Q from smem
+        #pragma unroll
+        for (int i = 0; i < heads_cnt; ++i) {
+            #pragma unroll
+            for (int j = 0; j < K_BLOCK_MAX; ++j) {
+                auto offset = base_fetch_lds_Q + i * Q_TILE * kHeadDim + j * K_TILE;
+                reg_q_operand[i][j] = *reinterpret_cast<f16x8_t *>(&smem_kv_block[offset]);
+            }
+        }
+
+        __syncthreads();
+        if (warp_idx == 0 && lane_idx < kNumHeads) {
+            smem_weight[lane_idx] = gW[lane_idx];
+        }
+        __syncthreads();
+        // pre-fetch weights
+        #pragma unroll
+        for (int j = 0; j < kNumHeads / Q_TILE; ++j) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                reg_weights[j * 4 + k] = smem_weight[j * 16 + k * 4 + lane_idx / 16];
+            }
+        }
+    } else {
+        if (warp_idx == 0 && lane_idx < kNumHeads) {
+            smem_weight[lane_idx] = gW[lane_idx];
+        }
+
+        __syncthreads();
+
+        // pre-fetch Q from smem
+        #pragma unroll
+        for (int i = 0; i < heads_cnt; ++i) {
+            #pragma unroll
+            for (int j = 0; j < K_BLOCK_MAX; ++j) {
+                auto offset = base_fetch_lds_Q + i * Q_TILE * kHeadDim + j * K_TILE;
+                reg_q_operand[i][j] = *reinterpret_cast<f16x8_t *>(&smem_kv_block[offset]);
+            }
+        }
+
+        // pre-fetch weights
+        #pragma unroll
+        for (int j = 0; j < kNumHeads / Q_TILE; ++j) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                reg_weights[j * 4 + k] = smem_weight[j * 16 + k * 4 + lane_idx / 16];
+            }
+        }
+    }
+
+    __syncthreads();
+
+    // shared data loading complete, invalid warps return in advance
+    if (kv_idx >= num_kv) {
+        uint32_t fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
+        if (base_seq_kv_offset + lane_idx < logits_stride) {
+            logits[fill_offset] = -INFINITY;
+        }
+        return;
+    }
+
+    // fetch kv block
+    auto gKv = kv_block_idx != -1 ? kv_block + (int64_t)kv_block_idx * BLOCK_KV * kHeadDim : kv_block;
+    constexpr int kAlignmentKV = 16 / sizeof(Element);
+
+    long glob_kv_desc[2];
+
+    glob_kv_desc[0] = *reinterpret_cast<const long *>(&gKv);
+    // Use offset enable mode, it's unnecessary to set stride args.
+    long stride = 0x0;
+    glob_kv_desc[0] = glob_kv_desc[0] | stride << 48;
+    glob_kv_desc[1] = (long) 0x20000 << 32 | 0xFFFFFFFE;
+    auto *src = reinterpret_cast<v4i *>(glob_kv_desc);
+
+    constexpr int prefetch_kv_stage = 1;
+    constexpr int smem_kv_block_per_warp = prefetch_kv_stage * KV_TILE * kHeadDim;
+
+    auto smem_warp_kv_start = smem_kv_block + warp_idx * smem_kv_block_per_warp;
+
+    #pragma unroll
+    for (int i = 0; i < prefetch_kv_stage; ++i) {
+        auto glob_stage_offset = i * KV_TILE * kHeadDim;
+        auto smem_per_stage = smem_warp_kv_start + glob_stage_offset;
+        #pragma unroll
+        for (int j = 0; j < Stages; ++j) {
+            auto smem_ptr = smem_per_stage + j * KV_TILE * K_TILE;
+            int inner_warp_offset = kv_block_idx != -1 ? (glob_stage_offset +
+                lane_idx % 4 * kAlignmentKV + lane_idx / 4 * kHeadDim + j * K_TILE) * sizeof(__fp16) : -1;
+            buffer_load_lds_x4(src, reinterpret_cast<uint8_t *>(smem_ptr), inner_warp_offset);
+        }
+    }
+
+    // pre-fetch KV from smem
+    f16x8_t reg_kv_operand;
+
+    auto base_fetch_lds_KV = lane_idx % 16 * K_TILE + lane_idx / 16 * 8;
+
+    fp32x4 acc[Q_ITER][KV_ITER];
+    CLEAR_ACC_2D(acc, Q_ITER, KV_ITER);
+    float sum_result[KV_ITER] = {0.f};
+    constexpr int num_issue_kv_prefetch = Stages * prefetch_kv_stage;
+
+    #pragma unroll
+    for (uint32_t kv_iter = 0; kv_iter < KV_ITER - prefetch_kv_stage; ++kv_iter) {
+        auto glob_stage_offset = (kv_iter + prefetch_kv_stage) * KV_TILE * kHeadDim;
+        auto smem_per_stage = smem_warp_kv_start + kv_iter % prefetch_kv_stage * KV_TILE * kHeadDim;
+        #pragma unroll
+        for (uint32_t k_block = 0; k_block < K_BLOCK_MAX; ++k_block) {
+            auto fetch_lds_kv =
+                base_fetch_lds_KV + k_block * K_TILE * KV_TILE;
+            WAIT_VMCNT_LDS(num_issue_kv_prefetch - 1);
+
+            int lds_addr = reinterpret_cast<size_t>(smem_per_stage + fetch_lds_kv);
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile(
+                "\n ds_read_b128 %0 ,%1\n\t"
+                "s_waitcnt lgkmcnt(0) \n\t"
+                "s_barrier \n\t"
+                : "=v"(reg_kv_operand)
+                : "v"(lds_addr)
+                :);
+            __builtin_amdgcn_sched_barrier(0);
+
+            auto smem_ptr = smem_per_stage + k_block * KV_TILE * K_TILE;
+            int inner_warp_offset = kv_block_idx != -1 ? (glob_stage_offset +
+                lane_idx % 4 * kAlignmentKV + lane_idx / 4 * kHeadDim + k_block * K_TILE) * sizeof(__fp16) : -1;
+            buffer_load_lds_x4(src, reinterpret_cast<uint8_t *>(smem_ptr), inner_warp_offset);
+
+            #pragma unroll
+            for (int i = 0; i < kHeadDim / Q_TILE; ++i) {
+                builtin_b16_mmac<is_half>(reg_kv_operand.front, reg_q_operand[i][k_block].front, acc[i][kv_iter]);
+                builtin_b16_mmac<is_half>(reg_kv_operand.rear, reg_q_operand[i][k_block].rear, acc[i][kv_iter]);
+            }
+
+            if (k_block == K_BLOCK_MAX - 1) {
+                const auto& transform = [&](const uint32_t& j, const uint32_t& k, const float& f) {
+                    return fmaxf(f, 0) * reg_weights[j * 4 + k];
+                };
+
+                auto& sum = sum_result[kv_iter];
+                // Intra-thread reduction
+                for (int j = 0; j < kNumHeads / Q_TILE; ++j) {
+                    for (int k = 0; k < 4; ++k) {
+                        sum += transform(j, k, acc[j][kv_iter][k]);
+                    }
+                }
+
+                // Inter-thread reduction
+                #pragma unroll
+                for (uint32_t shfl_idx = 16, j = 0; j < 2; ++j, shfl_idx = shfl_idx << 1) {
+                    sum += __shfl_down_sync(0xffffffffffffffff, sum, shfl_idx);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t kv_iter = KV_ITER - prefetch_kv_stage; kv_iter < KV_ITER; ++kv_iter) {
+        auto smem_per_stage = smem_warp_kv_start + kv_iter % prefetch_kv_stage * KV_TILE * kHeadDim;
+        #pragma unroll
+        for (uint32_t k_block = 0; k_block < Stages; ++k_block) {
+            auto fetch_lds_kv =
+               base_fetch_lds_KV + k_block * K_TILE * KV_TILE;
+            WAIT_VMCNT_LDS(num_issue_kv_prefetch - (kv_iter - (KV_ITER - prefetch_kv_stage)) * Stages - k_block - 1);
+
+            int lds_addr = reinterpret_cast<size_t>(smem_per_stage + fetch_lds_kv);
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile(
+                "\n ds_read_b128 %0 ,%1\n\t"
+                "s_waitcnt lgkmcnt(0) \n\t"
+                // "s_barrier \n\t"
+                : "=v"(reg_kv_operand)
+                : "v"(lds_addr)
+                :);
+            __builtin_amdgcn_sched_barrier(0);
+
+            #pragma unroll
+            for (int i = 0; i < kHeadDim / Q_TILE; ++i) {
+                builtin_b16_mmac<is_half>(reg_kv_operand.front, reg_q_operand[i][k_block].front, acc[i][kv_iter]);
+                builtin_b16_mmac<is_half>(reg_kv_operand.rear, reg_q_operand[i][k_block].rear, acc[i][kv_iter]);
+            }
+
+            if (k_block == K_BLOCK_MAX - 1) {
+                const auto& transform = [&](const uint32_t& j, const uint32_t& k, const float& f) {
+                    return fmaxf(f, 0) * reg_weights[j * 4 + k];
+                };
+
+                auto& sum = sum_result[kv_iter];
+                // Intra-thread reduction
+                for (int j = 0; j < kNumHeads / Q_TILE; ++j) {
+                    for (int k = 0; k < 4; ++k) {
+                        sum += transform(j, k, acc[j][kv_iter][k]);
+                    }
+                }
+
+                // Inter-thread reduction
+                #pragma unroll
+                for (uint32_t shfl_idx = 16, j = 0; j < 2; ++j, shfl_idx = shfl_idx << 1) {
+                    sum += __shfl_down_sync(0xffffffffffffffff, sum, shfl_idx);
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    auto* smem_write_back = reinterpret_cast<float*>(smem_kv_block);
+    if (lane_idx < 16) {
+        #pragma unroll
+        for (int i = 0; i < KV_ITER; ++i) {
+            smem_write_back[warp_idx * BLOCK_KV + i * KV_TILE + lane_idx % 16] = sum_result[i];
+        }
+    }
+    __syncthreads();
+
+    float permuted_result = smem_write_back[t_id];
+
+    // Store into the global memory
+    auto seq_kv_offset = base_seq_kv_offset + lane_idx;
+    if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+        logits[base_logits_offset + seq_kv_offset] = permuted_result;
+    } else {
+        logits[base_logits_offset + seq_kv_offset] = -INFINITY;
+    }
+}
+
+template <typename Element, int kNextN = 1, int kNumHeads = 64,
+          int kHeadDim = 128, int BLOCK_KV = 64,
+          int kBatchSplit, int kNumWarps = 4>
+__attribute__((amdgpu_flat_work_group_size(1, 512)))
+__global__ void paged_mqa_logits_persistent_schedule(const Element* q,
+                                                     const Element* kv_block,
+                                                     const float* weights,
+                                                     const int batch_size,
+                                                     const int num_kv_blocks,
+                                                     const uint64_t kv_cache_stride_bytes,
+                                                     const uint64_t logits_stride,
+                                                     const uint64_t block_table_stride,
+                                                     const int* context_lens,
+                                                     float* logits,
+                                                     const int* block_table,
+                                                     const int* schedule_meta) {
+    const int& warp_idx = threadIdx.x / 64;
+    const int& lane_idx = threadIdx.x % 64;
+    const int& t_id = threadIdx.x;
+
+    static constexpr uint32_t kSwizzleAlignment = kHeadDim * 8;
+
+    static constexpr int K_TILE = 32;
+    static constexpr int Q_TILE = 16;
     static constexpr int Stages = kHeadDim / K_TILE;
 
     extern __shared__ __align__(kSwizzleAlignment) uint8_t smem_buffer[];
@@ -207,7 +566,7 @@ __global__ void paged_mqa_logits(const Element* q,
         return;
     }
 
-    // fetch Q && Q weights...
+    // fetch Q && Q weights
     auto gQ = q + next_q_idx * kNextN * kNumHeads * kHeadDim + next_n * kNumHeads * kHeadDim;
     constexpr int kAlignmentQ = 16 / sizeof(Element);
     constexpr int fetch_q_cnt = kNumHeads * kHeadDim / kNumWarps / WARP_SIZE_GPU / kAlignmentQ;
@@ -238,7 +597,7 @@ __global__ void paged_mqa_logits(const Element* q,
 
     auto gW = weights + next_q_idx * kNextN * kNumHeads + next_n * kNumHeads;
     auto smem_weight = reinterpret_cast<float *>(smem_kv_block);
-    if (warp_idx == 0) {
+    if (warp_idx == 0 && lane_idx < kNumHeads) {
         smem_weight[lane_idx] = gW[lane_idx];
     }
 
@@ -287,7 +646,7 @@ __global__ void paged_mqa_logits(const Element* q,
         for (int j = 0; j < fetch_kv_block_cnt; ++j) {
             auto inner_warp_offset =
                 (t_id % 4 * kAlignmentKV + t_id / 4 * kHeadDim + i * K_TILE) * sizeof(__fp16);
-            #if defined(__gfx936__)
+            #if defined(__gfx936__) || defined(__gfx938__)
             __builtin_amdgcn_raw_buffer_load_lds(*src,
                                                  // Cast address type to which compiler can recognize as lds type.
                                                  *(__attribute__((address_space(3))) int**) (&smem_kv_stage),
@@ -354,7 +713,7 @@ __global__ void paged_mqa_logits(const Element* q,
             for (int j = 0; j < fetch_kv_block_cnt; ++j) {
                 auto inner_warp_offset =
                         (t_id % 4 * kAlignmentKV + t_id / 4 * kHeadDim + k_block * K_TILE) * sizeof(__fp16);
-                #if defined(__gfx936__)
+                #if defined(__gfx936__) || defined(__gfx938__)
                 __builtin_amdgcn_raw_buffer_load_lds(*src,
                                                      // Cast address type to which compiler can recognize as lds type.
                                                      *(__attribute__((address_space(3))) int**) (&smem_kv_stage),
@@ -391,6 +750,8 @@ __global__ void paged_mqa_logits(const Element* q,
         }
 
         // Store into the global memory
+        // NOTES: we have redundant writes here, consider more carefully
+
         auto seq_kv_offset = base_seq_kv_offset + logits_t_offset;
         if (lane_idx < 16 && seq_kv_offset < context_len - (kNextN - next_n) + 1) {
             logits[base_logits_offset + next_n * logits_stride + seq_kv_offset] = sum;
@@ -472,43 +833,298 @@ __global__ void paged_mqa_logits(const Element* q,
     }
 }
 
-template<int kNextN, int kNumWarps>
-__global__ __launch_bounds__(kNumWarps * 64, 1)
-void internal_clean_logits(const int seq_len, const int seq_len_kv, const uint64_t stride_kv,
-                           const int* cu_seq_len_k_start, const int* cu_seq_len_k_end, float* logits) {
-    const float neg_inf = -std::numeric_limits<float>::infinity();
-    const fp32x4 neg_infx4 = {neg_inf, neg_inf, neg_inf, neg_inf};
-    const fp32x2 neg_infx2 = {neg_inf, neg_inf};
+template <typename Element, int kNextN = 1, int kNumHeads = 64,
+          int kHeadDim = 128, int BLOCK_KV = 64,
+          int kBatchSplit, int kNumWarps = 4>
+__attribute__((amdgpu_flat_work_group_size(1, 512)))
+__global__ void paged_mqa_logits_fp8(const Element* q,
+                                     const Element* kv_block,
+                                     const float* kv_block_scales,
+                                     const float* weights,
+                                     const int batch_size,
+                                     const int num_kv_blocks,
+                                     const uint64_t kv_cache_stride_bytes,
+                                     const uint64_t logits_stride,
+                                     const uint64_t block_table_stride,
+                                     const int* context_lens,
+                                     float* logits,
+                                     const int* block_table,
+                                     const int* schedule_meta) {
+    const int& warp_idx = threadIdx.x / 64;
+    const int& lane_idx = threadIdx.x % 64;
+    const int& t_id = threadIdx.x;
 
-    const int num_threads_per_block = kNumWarps * 64;
-    const int tid = threadIdx.x;
+    static constexpr uint32_t kSwizzleAlignment = kHeadDim * 8;
 
-    for (int i = blockIdx.x; i < seq_len; i += gridDim.x) {
-        const int row_group = i / kNextN;
-        const int ks = (cu_seq_len_k_start == nullptr) ? 0 : cu_seq_len_k_start[row_group];
-        const int ke = cu_seq_len_k_end[row_group] - kNextN + (i % kNextN) + 1;
-        const uint64_t row_base_addr = i * stride_kv;
-        for (int j = tid; j < ks; j += num_threads_per_block) {
-            logits[row_base_addr + j] = neg_inf;
+    static constexpr int K_TILE = 64;
+    static constexpr int Q_TILE = 16;
+    static constexpr int KV_TILE = 16;
+    static constexpr int Q_ITER = kNumHeads / Q_TILE;
+    static constexpr int KV_ITER = BLOCK_KV / KV_TILE;
+    static constexpr int Stages = kHeadDim / K_TILE;
+
+    extern __shared__ __align__(kSwizzleAlignment) uint8_t smem_buffer[];
+
+    constexpr bool is_e4m3 = std::is_same<Element, at::Float8_e4m3fn>::value;
+
+    auto* smem_kv_block = reinterpret_cast<uint8_t*>(smem_buffer);
+
+    const auto next_n = kNextN != 1 ? blockIdx.x % kNextN : 0;
+
+    int q_idx = blockIdx.y;
+    int start_kv_idx = blockIdx.x / kNextN * kNumWarps;
+    int kv_idx = start_kv_idx + warp_idx;
+    int context_len = context_lens[q_idx];
+    int num_kv = ceil_div(context_len, BLOCK_KV);
+
+    // Calculate logits KV block offset in advance
+    auto base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
+    auto base_seq_kv_offset = kv_idx * BLOCK_KV;
+
+    // fetch Q && Q weights
+    auto gQ = q + q_idx * kNextN * kNumHeads * kHeadDim + next_n * kNumHeads * kHeadDim;
+    constexpr int kAlignmentQ = 16 / sizeof(uint8_t);
+    constexpr int fetch_q_cnt = kNumHeads * kHeadDim / kNumWarps / WARP_SIZE_GPU / kAlignmentQ;
+    constexpr int fetch_q_stride = kAlignmentQ * kNumWarps * WARP_SIZE_GPU;
+
+    #pragma unroll
+    for (int i = 0; i < fetch_q_cnt; ++i) {
+        auto pos = t_id * kAlignmentQ + i * fetch_q_stride;
+        *reinterpret_cast<f8x16_t *>(&smem_kv_block[pos]) = *reinterpret_cast<const f8x16_t *>(&gQ[pos]);
+    }
+
+    auto gW = weights + q_idx * kNextN * kNumHeads + next_n * kNumHeads;
+    auto smem_weight = reinterpret_cast<float *>(smem_kv_block + kNumHeads * kHeadDim);
+    if (warp_idx == 0 && lane_idx < kNumHeads) {
+        smem_weight[lane_idx] = gW[lane_idx];
+    }
+
+    // fetch kv block idx
+    int kv_block_idx;
+
+    uint64_t block_table_offset = q_idx * block_table_stride + kv_idx;
+    kv_block_idx = kv_idx < num_kv ? *(block_table + block_table_offset) : -1;
+
+    // fetch kv block scales
+    const int kv_scale_stride = kv_cache_stride_bytes / sizeof(float);
+    auto gKv_scales = kv_block_scales + kv_block_idx * kv_scale_stride;
+
+    auto KV_BYTES = Stages * BLOCK_KV * K_TILE * sizeof(uint8_t);
+    auto* smem_kv_scales = reinterpret_cast<float*>(smem_kv_block + kNumHeads * kHeadDim + kNumHeads * sizeof(float));
+    if (kv_block_idx != -1) {
+        smem_kv_scales[t_id] = gKv_scales[lane_idx];
+    }
+
+    constexpr int heads_cnt = kNumHeads / Q_TILE;
+    constexpr int K_BLOCK_MAX = kHeadDim / K_TILE;
+    f8x16_t reg_q_operand[heads_cnt][K_BLOCK_MAX];
+
+    __syncthreads();
+    // pre-fetch Q from smem
+    auto base_fetch_lds_Q = lane_idx % 16 * kHeadDim + lane_idx / 16 * 16;
+    #pragma unroll
+    for (int i = 0; i < heads_cnt; ++i) {
+        #pragma unroll
+        for (int j = 0; j < K_BLOCK_MAX; ++j) {
+            auto offset = base_fetch_lds_Q + i * Q_TILE * kHeadDim + j * K_TILE;
+            reg_q_operand[i][j] = *reinterpret_cast<f8x16_t *>(&smem_kv_block[offset]);
         }
-        const int num_elements_to_clean = seq_len_kv - ke;
-        if (ke % 4 == 0 && num_elements_to_clean % 4 == 0) {
-            const int num_f4_chunks = num_elements_to_clean / 4;
-            fp32x4* start_ptr_f4 = reinterpret_cast<fp32x4*>(&logits[row_base_addr + ke]);
-            for (int j_f4 = tid; j_f4 < num_f4_chunks; j_f4 += num_threads_per_block) {
-                start_ptr_f4[j_f4] = neg_infx4;
+    }
+
+    // pre-fetch weights
+    float reg_weights[heads_cnt * 4];
+    #pragma unroll
+    for (int j = 0; j < kNumHeads / Q_TILE; ++j) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            reg_weights[j * 4 + k] = smem_weight[j * 16 + k * 4 + lane_idx / 16];
+        }
+    }
+
+    // pre-fetch kv_scale
+    float kv_scale[KV_ITER];
+    const int logits_t_offset = warp_idx * 64 + lane_idx % 16;
+    #pragma unroll
+    for (int i = 0; i < KV_ITER; ++i) {
+        kv_scale[i] = smem_kv_scales[logits_t_offset + i * 16];
+    }
+
+    __syncthreads();
+
+    // shared data loading complete, invalid warps return in advance
+    if (kv_idx >= num_kv) {
+        uint32_t fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
+        if (base_seq_kv_offset + lane_idx < logits_stride) {
+            logits[fill_offset] = -INFINITY;
+        }
+        return;
+    }
+
+    // fetch kv block
+    auto gKv = kv_block_idx != -1 ? kv_block + (int64_t)kv_block_idx * BLOCK_KV * (kHeadDim + 4) : kv_block;
+    constexpr int kAlignmentKV = 16 / sizeof(uint8_t);
+
+    long glob_kv_desc[2];
+
+    glob_kv_desc[0] = *reinterpret_cast<const long *>(&gKv);
+    // Use offset enable mode, it's unnecessary to set stride args.
+    long stride = 0x0;
+    glob_kv_desc[0] = glob_kv_desc[0] | stride << 48;
+    glob_kv_desc[1] = (long) 0x20000 << 32 | 0xFFFFFFFE;
+    auto *src = reinterpret_cast<v4i *>(glob_kv_desc);
+
+    constexpr int prefetch_kv_stage = 2;
+    constexpr int smem_kv_block_per_warp = prefetch_kv_stage * KV_TILE * kHeadDim;
+
+    auto smem_warp_kv_start = smem_kv_block + warp_idx * smem_kv_block_per_warp;
+
+    #pragma unroll
+    for (int i = 0; i < prefetch_kv_stage; ++i) {
+        auto glob_stage_offset = i * KV_TILE * kHeadDim;
+        auto smem_per_stage = smem_warp_kv_start + glob_stage_offset;
+        #pragma unroll
+        for (int j = 0; j < Stages; ++j) {
+            auto smem_ptr = smem_per_stage + j * KV_TILE * K_TILE;
+            auto inner_warp_offset = kv_block_idx != -1 ? glob_stage_offset +
+                lane_idx % 4 * kAlignmentKV + lane_idx / 4 * kHeadDim + j * K_TILE : -1;
+            buffer_load_lds_x4(src, smem_ptr, inner_warp_offset);
+        }
+    }
+
+    // pre-fetch KV from smem
+    f8x16_t reg_kv_operand;
+
+    auto base_fetch_lds_KV = lane_idx % 16 * K_TILE + lane_idx / 16 * 16;
+
+    fp32x4 acc[Q_ITER][KV_ITER];
+    CLEAR_ACC_2D(acc, Q_ITER, KV_ITER);
+    float sum_result[KV_ITER] = {0.f};
+    constexpr int num_issue_kv_prefetch = Stages * prefetch_kv_stage;
+
+    #pragma unroll
+    for (uint32_t kv_iter = 0; kv_iter < KV_ITER - prefetch_kv_stage; ++kv_iter) {
+        auto glob_stage_offset = (kv_iter + prefetch_kv_stage) * KV_TILE * kHeadDim;
+        auto smem_per_stage = smem_warp_kv_start + kv_iter % prefetch_kv_stage * KV_TILE * kHeadDim;
+        #pragma unroll
+        for (uint32_t k_block = 0; k_block < K_BLOCK_MAX; ++k_block) {
+            auto fetch_lds_kv =
+                base_fetch_lds_KV + k_block * K_TILE * KV_TILE;
+            WAIT_VMCNT_LDS(num_issue_kv_prefetch - 1);
+
+            int lds_addr = reinterpret_cast<size_t>(smem_per_stage + fetch_lds_kv);
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile(
+                "\n ds_read_b128 %0 ,%1\n\t"
+                "s_waitcnt lgkmcnt(0) \n\t"
+                "s_barrier \n\t"
+                : "=v"(reg_kv_operand)
+                : "v"(lds_addr)
+                :);
+            __builtin_amdgcn_sched_barrier(0);
+
+            auto smem_ptr = smem_per_stage + k_block * KV_TILE * K_TILE;
+            int inner_warp_offset = kv_block_idx != -1 ? glob_stage_offset +
+                lane_idx % 4 * kAlignmentKV + lane_idx / 4 * kHeadDim + k_block * K_TILE : -1;
+            buffer_load_lds_x4(src, smem_ptr, inner_warp_offset);
+
+            #pragma unroll
+            for (int i = 0; i < kHeadDim / Q_TILE; ++i) {
+                builtin_fp8_mmac<is_e4m3>(reg_kv_operand.front, reg_q_operand[i][k_block].front, acc[i][kv_iter]);
+                builtin_fp8_mmac<is_e4m3>(reg_kv_operand.rear, reg_q_operand[i][k_block].rear, acc[i][kv_iter]);
             }
-        } else if (ke % 2 == 0 && num_elements_to_clean % 2 == 0) {
-            const int num_f2_chunks = num_elements_to_clean / 2;
-            fp32x2* start_ptr_f2 = reinterpret_cast<fp32x2*>(&logits[row_base_addr + ke]);
-            for (int j_f2 = tid; j_f2 < num_f2_chunks; j_f2 += num_threads_per_block) {
-                start_ptr_f2[j_f2] = neg_infx2;
-            }
-        } else {
-            for (int j = ke + tid; j < seq_len_kv; j += num_threads_per_block) {
-                logits[row_base_addr + j] = neg_inf;
+
+            if (k_block == K_BLOCK_MAX - 1) {
+                const auto& transform = [&](const uint32_t& j, const uint32_t& k, const float& f) {
+                    return fmaxf(f, 0) * reg_weights[j * 4 + k];
+                };
+
+                auto& sum = sum_result[kv_iter];
+                // Intra-thread reduction
+                for (int j = 0; j < kNumHeads / Q_TILE; ++j) {
+                    for (int k = 0; k < 4; ++k) {
+                        sum += transform(j, k, acc[j][kv_iter][k]);
+                    }
+                }
+
+                sum *= kv_scale[kv_iter];
+
+                // Inter-thread reduction
+                #pragma unroll
+                for (uint32_t shfl_idx = 16, j = 0; j < 2; ++j, shfl_idx = shfl_idx << 1) {
+                    sum += __shfl_down_sync(0xffffffffffffffff, sum, shfl_idx);
+                }
             }
         }
+    }
+
+    #pragma unroll
+    for (uint32_t kv_iter = KV_ITER - prefetch_kv_stage; kv_iter < KV_ITER; ++kv_iter) {
+        auto smem_per_stage = smem_warp_kv_start + kv_iter % prefetch_kv_stage * KV_TILE * kHeadDim;
+        #pragma unroll
+        for (uint32_t k_block = 0; k_block < Stages; ++k_block) {
+            auto fetch_lds_kv =
+               base_fetch_lds_KV + k_block * K_TILE * KV_TILE;
+            WAIT_VMCNT_LDS(num_issue_kv_prefetch - (kv_iter - (KV_ITER - prefetch_kv_stage)) * Stages - k_block - 1);
+
+            int lds_addr = reinterpret_cast<size_t>(smem_per_stage + fetch_lds_kv);
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile(
+                "\n ds_read_b128 %0 ,%1\n\t"
+                "s_waitcnt lgkmcnt(0) \n\t"
+                // "s_barrier \n\t"
+                : "=v"(reg_kv_operand)
+                : "v"(lds_addr)
+                :);
+            __builtin_amdgcn_sched_barrier(0);
+
+            #pragma unroll
+            for (int i = 0; i < kHeadDim / Q_TILE; ++i) {
+                builtin_fp8_mmac<is_e4m3>(reg_kv_operand.front, reg_q_operand[i][k_block].front, acc[i][kv_iter]);
+                builtin_fp8_mmac<is_e4m3>(reg_kv_operand.rear, reg_q_operand[i][k_block].rear, acc[i][kv_iter]);
+            }
+
+            if (k_block == K_BLOCK_MAX - 1) {
+                const auto& transform = [&](const uint32_t& j, const uint32_t& k, const float& f) {
+                    return fmaxf(f, 0) * reg_weights[j * 4 + k];
+                };
+
+                auto& sum = sum_result[kv_iter];
+                // Intra-thread reduction
+                for (int j = 0; j < kNumHeads / Q_TILE; ++j) {
+                    for (int k = 0; k < 4; ++k) {
+                        sum += transform(j, k, acc[j][kv_iter][k]);
+                    }
+                }
+
+                sum *= kv_scale[kv_iter];
+
+                // Inter-thread reduction
+                #pragma unroll
+                for (uint32_t shfl_idx = 16, j = 0; j < 2; ++j, shfl_idx = shfl_idx << 1) {
+                    sum += __shfl_down_sync(0xffffffffffffffff, sum, shfl_idx);
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    auto* smem_write_back = reinterpret_cast<float*>(smem_kv_block);
+    if (lane_idx < 16) {
+        #pragma unroll
+        for (int i = 0; i < KV_ITER; ++i) {
+            smem_write_back[warp_idx * BLOCK_KV + i * KV_TILE + lane_idx % 16] = sum_result[i];
+        }
+    }
+    __syncthreads();
+
+    float permuted_result = smem_write_back[t_id];
+
+    // Store into the global memory
+    auto seq_kv_offset = base_seq_kv_offset + lane_idx;
+    if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+        logits[base_logits_offset + seq_kv_offset] = permuted_result;
+    } else {
+        logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }
 
