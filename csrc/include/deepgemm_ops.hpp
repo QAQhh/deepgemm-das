@@ -80,7 +80,9 @@
         py::arg("kv_seq_len"), \
         py::arg("num_heads"), \
         py::arg("head_dim"), \
-        py::arg("clean_logits"));
+        py::arg("KV_scale") = py::none(), \
+        py::arg("clean_logits") = true, \
+        py::arg("D_out") = py::none());
 #define PAGED_MQA_LOGITS_PYBIND \
     m.def("get_paged_mqa_logits_metadata", &deepgemm::get_paged_mqa_logits_metadata, "get_paged_mqa_logits_metadata", \
         py::arg("context_lens"), \
