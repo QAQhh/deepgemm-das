@@ -4,6 +4,8 @@
 #include "hip/hip_fp16.h"
 #include "hip/hip_bf16.h"
 
+#include <algorithm>
+
 #include "device_runtime.h"
 #include "exception.h"
 #include "utils.h"
@@ -145,7 +147,7 @@ __global__ void paged_mqa_logits_metadata(const int batch_size,
 
     const uint32_t& q = sum / kNumSMs, r = sum % kNumSMs;
     for (uint32_t sm_idx = lane_idx; sm_idx <= kNumSMs; sm_idx += 64) {
-        uint32_t seg_starts = sm_idx * q + min(sm_idx, r);
+        uint32_t seg_starts = sm_idx * q + std::min(sm_idx, r);
         int q_idx = 0;
         while (q_idx < batch_size and prefix_sum[q_idx] <= seg_starts)
             ++ q_idx;
