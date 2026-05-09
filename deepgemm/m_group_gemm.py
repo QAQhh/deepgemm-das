@@ -1,10 +1,10 @@
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 
-# Low-latency grouped GEMM via ``torch.ops.deep_gemm.low_latency_grouped_gemm``.
-# Distinct from ``m_group_gemm_nt_contiguous.m_grouped_i8_gemm_nt_contiguous`` (re-exported at package root).
+# Bindings for torch.ops.deep_gemm.low_latency_grouped_gemm plus contiguous int8 MoE layout helpers.
+
 
 def load_deep_gemm_library():
     lib_path = os.environ.get("DEEP_GEMM_LIB_PATH")
@@ -28,15 +28,12 @@ def load_deep_gemm_library():
 
 
 def _ensure_torch_ops_loaded() -> None:
-    """Prefer ``deepgemm.op`` (this repo); fall back to standalone libdeep_gemm.so."""
     try:
         import importlib
 
         importlib.import_module("deepgemm.op")
-        return
     except Exception:
-        pass
-    load_deep_gemm_library()
+        load_deep_gemm_library()
 
 
 try:
@@ -56,8 +53,8 @@ def m_grouped_gemm_fp8_fp8_bf16_nt_masked(
     block_wise: bool = True,
     cu: int = 128,
     enable_overlap: bool = False,
-    signal: torch.Tensor = None,
-) -> None:
+    signal: Optional[torch.Tensor] = None,
+) -> Tuple[int, int]:
     matrix_a, matrix_a_scale = lhs
     matrix_b, matrix_b_scale = rhs
     grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
@@ -74,9 +71,9 @@ def m_grouped_gemm_fp8_fp8_bf16_nt_masked(
         over_lap=enable_overlap,
         signal=signal,
     )
-    BN = 256
     block_m = 16
-    return block_m, BN
+    bn = 256
+    return block_m, bn
 
 
 def m_grouped_w8a8_gemm_nt_masked_ll(
@@ -85,24 +82,16 @@ def m_grouped_w8a8_gemm_nt_masked_ll(
     d: torch.Tensor,
     masked_m: torch.Tensor,
     expected_m_per_group: int,
-    config: Optional[Dict[str, Any]] = {"MODE": 1002},
+    config: Optional[Dict[str, Any]] = None,
     *,
     block_wise: bool = True,
     cu: int = 128,
 ) -> torch.Tensor:
-    """Same Python signature as ``m_grouped_w8a8_gemm_nt_masked`` in ``m_group_gemm_nt_masked.py``,
-    but runs the low-latency kernel via :func:`m_grouped_gemm_fp8_fp8_bf16_nt_masked`.
+    """W8A8 entry point for low-latency masked GEMM.
 
-    ``config`` is accepted for drop-in compatibility; the FP8 low-latency path does not use Marlin
-    ``MODE`` (it is ignored). ``experts`` is taken as ``a[0].shape[0]`` and must match
-    ``masked_m.numel()`` and ``b[0].shape[0]``.
-
-    For int8 activations/weights with per-token and per-output-channel scales (same convention as
-    ``test_deepgemm_masked_w8a8``), use ``block_wise=False`` and 2-D scales ``[E, M]`` / ``[E, N]``.
-
-    Note: ``matrix_b`` must already be 6-D (use :func:`pack_int8_weight_enk_to_w6_low_latency`).
+    b[0] must be 6-D packed weights from pack_int8_weight_enk_to_w6_low_latency.
+    Use block_wise=False with 2-D per-token / per-channel scales. config is reserved.
     """
-    _ = config
     experts = int(a[0].shape[0])
     if int(masked_m.numel()) != experts:
         raise ValueError(
@@ -137,13 +126,22 @@ def grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
     cu: int = 128,
     block_wise: bool = True,
     over_lap: bool = False,
-    signal: torch.Tensor = None
-
+    signal: Optional[torch.Tensor] = None,
 ):
     assert matrix_a_scale.is_contiguous()
     return torch.ops.deep_gemm.low_latency_grouped_gemm(
-        matrix_a, matrix_b, matrix_a_scale, matrix_b_scale,
-        actual_tokens, matrix_c, max_tokens, experts, cu, block_wise,over_lap,signal
+        matrix_a,
+        matrix_b,
+        matrix_a_scale,
+        matrix_b_scale,
+        actual_tokens,
+        matrix_c,
+        max_tokens,
+        experts,
+        cu,
+        block_wise,
+        over_lap,
+        signal,
     )
 
 
@@ -155,7 +153,7 @@ def m_grouped_gemm_int8_int8_bf16_nt_masked(
     expected_m: int,
     experts: int,
     enable_overlap: bool = False,
-    signal: torch.Tensor = None,
+    signal: Optional[torch.Tensor] = None,
 ) -> None:
     matrix_a, matrix_a_scale = lhs
     matrix_b, matrix_b_scale = rhs
@@ -185,7 +183,7 @@ def grouped_gemm_int8_int8_bf16_nt_masked_entry(
     cu: int = 128,
     block_wise: bool = False,
     over_lap: bool = False,
-    signal: torch.Tensor = None,
+    signal: Optional[torch.Tensor] = None,
 ):
     if matrix_a.dtype is not torch.int8 or matrix_b.dtype is not torch.int8:
         raise TypeError(
@@ -273,17 +271,14 @@ def _logical_int8_weight_2d_to_w6(
 
 
 def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Tensor:
-    """Pack logical expert weights ``[E, N, K]`` into the 6-D layout expected by
-    ``torch.ops.deep_gemm.low_latency_grouped_gemm`` (same permute as grouped INT8 contiguous).
-
-    ``dtype`` may be ``torch.int8`` or other 1-byte types (e.g. FP8) as long as the tensor
-    is reshape-compatible; scales must match the kernel (see ``block_wise``).
-    """
+    """Reshape [E, N, K] int8 weights into the 6-D layout expected by low_latency_grouped_gemm."""
     if weight_enk.dim() != 3:
         raise ValueError(
             f"weight_enk must be [E,N,K], got dim {weight_enk.dim()} shape {tuple(weight_enk.shape)}"
         )
-    num_experts, n, k = (int(weight_enk.size(0)), int(weight_enk.size(1)), int(weight_enk.size(2)))
+    num_experts = int(weight_enk.size(0))
+    n = int(weight_enk.size(1))
+    k = int(weight_enk.size(2))
     if n % _CUSTOMER_N_TILE != 0 or k % _CUSTOMER_K_PACK != 0:
         raise ValueError(
             f"N={n}, K={k} must satisfy N%{_CUSTOMER_N_TILE}==0 and K%{_CUSTOMER_K_PACK}==0"
@@ -301,13 +296,11 @@ def _pack_sorted_indices_to_masked(
     matrix_a: torch.Tensor,
     a_scale_2d: torch.Tensor,
 ) -> None:
-    # 1) 清空目标缓冲区（未写入的 padding 行保持为 0）
     matrix_a.zero_()
     a_scale_2d.zero_()
     m_rows = x.shape[0]
     if m_rows == 0:
         return
-    # 2) 按连续相同专家分段，将激活与 scale 拷入 [E, m_max, ...] 布局
     start = 0
     while start < m_rows:
         e_ex = int(m_indices_sorted[start].item())
@@ -330,7 +323,6 @@ def m_grouped_i8_gemm_nt_contiguous(
 ) -> None:
     x, x_scale = lhs
     weight_bank, w_scale = rhs
-    # 1) 校验 lhs / rhs / out / m_indices 的维度、dtype、device
     if x.dim() != 2 or x_scale.dim() != 2:
         raise ValueError("lhs: expect x [m,K] and x_scale [m,1]")
     if x.dtype != torch.int8:
@@ -377,12 +369,10 @@ def m_grouped_i8_gemm_nt_contiguous(
     if m_rows == 0:
         return
 
-    # 2) 按专家 id 稳定排序：perm 为排序下标，inv 用于最后还原原始行序
     perm = torch.argsort(m_indices.long(), dim=0, stable=True)
     inv = torch.empty_like(perm)
     inv[perm] = torch.arange(m_rows, device=device, dtype=perm.dtype)
 
-    # 3) 重排 x / scale / m_indices，使同一专家的行 contiguous 且专家 id 非降
     x_s = x.index_select(0, perm).contiguous()
     xs_s = x_scale.index_select(0, perm).contiguous()
     mid_s = m_indices.long().index_select(0, perm).contiguous()
@@ -392,7 +382,6 @@ def m_grouped_i8_gemm_nt_contiguous(
             "internal: indices not non-decreasing after stable sort by expert"
         )
 
-    # 4) 每个专家实际 token 数 masked_m，统一 pad 高度 m_max（至少 16）供内核一次性算 E 组
     masked_m = torch.bincount(mid_s, minlength=num_experts).to(torch.int32)
     if masked_m.device != device:
         masked_m = masked_m.to(device)
@@ -400,7 +389,6 @@ def m_grouped_i8_gemm_nt_contiguous(
     block_m = 16
     m_max = max(peak, block_m)
 
-    # 5) 打包激活到 [E, m_max, K] 与 per-row scale [E, m_max]
     matrix_a = torch.zeros(
         num_experts, m_max, k_in, dtype=torch.int8, device=device
     )
@@ -411,13 +399,11 @@ def m_grouped_i8_gemm_nt_contiguous(
         x_s, xs_s, mid_s, m_max, matrix_a, a_scale_2d
     )
 
-    # 6) 权重库转为内核布局；为输出预分配 [E, m_max, N]
     w6 = _customer_bank_3d_to_w6(weight_bank, num_experts, n_out, k_in)
     matrix_c = torch.zeros(
         num_experts, m_max, n_out, dtype=torch.bfloat16, device=device
     )
 
-    # 7) CUDA：分组 INT8 GEMM（NT）→ bf16，有效行由 masked_m 限定
     with torch.inference_mode():
         grouped_gemm_int8_int8_bf16_nt_masked_entry(
             matrix_a,
@@ -431,7 +417,6 @@ def m_grouped_i8_gemm_nt_contiguous(
             cu=cu,
         )
 
-    # 8) 按排序后行序从 matrix_c 抄出有效块到 out_sorted
     out_sorted = torch.empty(m_rows, n_out, dtype=torch.bfloat16, device=device)
     start = 0
     while start < m_rows:
@@ -443,6 +428,5 @@ def m_grouped_i8_gemm_nt_contiguous(
         out_sorted[start:end] = matrix_c[e_ex, :cnt]
         start = end
 
-    # 9) 逆置换还原为原始 token 行序写入 out
     out.copy_(out_sorted.index_select(0, inv))
 

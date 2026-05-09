@@ -212,6 +212,21 @@ def _deepgemm_masked_generate(m: int,
 
 
 def main():
+    '''
+    # 与 deepgemm_masked_impl_w8a8_ep_benchmark 中的分支一致（打印实际会走的 API）
+    if USE_LOW_LATENCY_MASKED:
+        _gemm_fn = m_grouped_w8a8_gemm_nt_masked_ll
+        _weight_pack_fn = pack_int8_weight_enk_to_w6_low_latency
+    else:
+        _gemm_fn = m_grouped_w8a8_gemm_nt_masked
+        _weight_pack_fn = weight8bit_nt_kpack2_marlin1
+    print(
+        "[masked w8a8] GEMM:",
+        f"{_gemm_fn.__module__}.{_gemm_fn.__qualname__}",
+        "| weight reorder:",
+        f"{_weight_pack_fn.__module__}.{_weight_pack_fn.__qualname__}",
+    )
+    '''
 
     # # # deepseekm parameters
     # m_list=4096
