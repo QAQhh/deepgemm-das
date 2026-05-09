@@ -5,6 +5,10 @@ import torch
 import triton
 from typing import Type
 from deepgemm import m_grouped_w8a8_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_impl
+from deepgemm.m_group_gemm import (
+    m_grouped_w8a8_gemm_nt_masked_ll,
+    pack_int8_weight_enk_to_w6_low_latency,
+)
 from lmslim.layers.gemm.int8_utils import per_token_quant_int8
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin1  # pyright: ignore[reportMissingImports]
 
@@ -20,6 +24,10 @@ torch.manual_seed(seed)
 # PyTorch GPU随机种子
 torch.cuda.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)  # 多GPU情况
+
+# True: ``pack_int8_weight_enk_to_w6_low_latency`` + ``m_grouped_w8a8_gemm_nt_masked_ll``;
+# False: Marlin pack + ``m_grouped_w8a8_gemm_nt_masked`` (default).
+USE_LOW_LATENCY_MASKED = False
 
 def to_int8(tensor: torch.Tensor):
     return torch.round(tensor.clamp(min=-128, max=127)).to(dtype=torch.int8)
@@ -56,9 +64,6 @@ def native_w8a8_perChannel_batch_matmul(q_a1_all, weight13, qa1_scale_all, w13_s
 def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, masked_m, expected_m_per_group, verify_precision=True):
     
     # weight13 = torch.ones_like(weight13)
-    # -------- 处理 gemm1 权重矩阵 ------------------
-    weight13_marlin = weight8bit_nt_kpack2_marlin1(weight13)
-
     w13 = weight13.to(torch.int32)
     inter_out_gemm1 = []
     q_a1_all, qa1_scale_all = per_token_quant_int8(hidden_states)
@@ -82,26 +87,59 @@ def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, m
     K2 = N1 // 4
 
     dtype = hidden_states.dtype
-        
+
+    if USE_LOW_LATENCY_MASKED:
+        n_ll, k_ll, e_ll = weight13.size(1), hidden_states.size(2), len(masked_m)
+        if not (
+            n_ll in (3072, 4096, 6144, 7168)
+            and k_ll in (1536, 2048, 3072, 6144, 7168)
+            and e_ll in (1, 16, 32)
+        ):
+            raise ValueError(
+                "USE_LOW_LATENCY_MASKED: (N,K,E) must match MOE_LL_*_SWITCH in "
+                "csrc/include/low_latency_fp8_masked_utils.h; "
+                f"got N={n_ll}, K={k_ll}, E={e_ll}"
+            )
+        weight13_w6 = pack_int8_weight_enk_to_w6_low_latency(weight13)
+        qa_s = (
+            qa1_scale_all.squeeze(-1)
+            if qa1_scale_all.dim() == 3
+            else qa1_scale_all
+        ).contiguous()
+        w_s = w13_scale.squeeze(-1).contiguous()
+        masked_i32 = masked_m.to(torch.int32)
+
+        def _run_gemm():
+            m_grouped_w8a8_gemm_nt_masked_ll(
+                (q_a1_all, qa_s),
+                (weight13_w6, w_s),
+                gemm1_out_cuda,
+                masked_i32,
+                expected_m_per_group,
+                block_wise=False,
+                cu=128,
+            )
+    else:
+        weight13_marlin = weight8bit_nt_kpack2_marlin1(weight13)
+
+        def _run_gemm():
+            m_grouped_w8a8_gemm_nt_masked(
+                (q_a1_all, qa1_scale_all),
+                (weight13_marlin, w13_scale),
+                gemm1_out_cuda,
+                masked_m,
+                expected_m_per_group,
+            )
 
     # warm up
     for _ in range(5):
-        m_grouped_w8a8_gemm_nt_masked((q_a1_all, qa1_scale_all), 
-            (weight13_marlin, w13_scale),
-            gemm1_out_cuda,
-            masked_m, 
-            expected_m_per_group,
-            )
+        _run_gemm()
     torch.cuda.synchronize()
 
     # gemm1
     asm_gemm1_cost = triton.testing.do_bench(
-            lambda: m_grouped_w8a8_gemm_nt_masked((q_a1_all, qa1_scale_all), 
-            (weight13_marlin, w13_scale),
-            gemm1_out_cuda,
-            masked_m, 
-            expected_m_per_group
-            ), quantiles=None, return_mode="mean")*1000
+        lambda: _run_gemm(), quantiles=None, return_mode="mean"
+    ) * 1000
 
     if(verify_precision):
         valid = True

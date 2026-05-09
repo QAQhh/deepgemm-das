@@ -65,6 +65,9 @@ namespace DEEP_GEMM
   } else if (k == 3072) {                                   \
     constexpr static int K = 3072;                   \
     return __VA_ARGS__();                                   \
+  } else if (k == 6144) {                                   \
+    constexpr static int K = 6144;                   \
+    return __VA_ARGS__();                                   \
   } else if (k == 7168) {                                   \
     constexpr static int K = 7168;                   \
     return __VA_ARGS__();                                   \
@@ -79,6 +82,9 @@ namespace DEEP_GEMM
     return __VA_ARGS__();                                   \
   } else if (n == 4096) {                                   \
     constexpr static int N = 4096;                   \
+    return __VA_ARGS__();                                   \
+  } else if (n == 6144) {                                   \
+    constexpr static int N = 6144;                   \
     return __VA_ARGS__();                                   \
   } else if (n == 7168) {                                   \
     constexpr static int N = 7168;                   \
@@ -144,3 +150,4 @@ namespace DEEP_GEMM
   } // end namespace FP8_GROUP_GEMM
 
 } // end namespace DEEP_GEMM
+
