@@ -1,8 +1,10 @@
 import os
+from typing import Any, Dict, Optional, Tuple
+
 import torch
 
-# Low-latency grouped GEMM via ``torch.ops.deep_gemm.low_latency_grouped_gemm``.
-# Distinct from ``m_group_gemm_nt_contiguous.m_grouped_i8_gemm_nt_contiguous`` (re-exported at package root).
+# Bindings for torch.ops.deep_gemm.low_latency_grouped_gemm plus contiguous int8 MoE layout helpers.
+
 
 def load_deep_gemm_library():
     lib_path = os.environ.get("DEEP_GEMM_LIB_PATH")
@@ -26,15 +28,12 @@ def load_deep_gemm_library():
 
 
 def _ensure_torch_ops_loaded() -> None:
-    """Prefer ``deepgemm.op`` (this repo); fall back to standalone libdeep_gemm.so."""
     try:
         import importlib
 
         importlib.import_module("deepgemm.op")
-        return
     except Exception:
-        pass
-    load_deep_gemm_library()
+        load_deep_gemm_library()
 
 
 try:
@@ -43,17 +42,76 @@ except Exception as e:
     print(f"Warning: Failed to load DeepGEMM native library: {e}")
 
 
-def m_grouped_gemm_fp8_fp8_bf16_nt_masked(lhs: tuple[torch.Tensor, torch.Tensor],
-                                          rhs: tuple[torch.Tensor, torch.Tensor],
-                                          out: torch.Tensor, masked_m: torch.Tensor,
-                                          expected_m: int, experts: int,
-                                          enable_overlap: bool = False, signal: torch.Tensor = None) -> None:
+def m_grouped_gemm_fp8_fp8_bf16_nt_masked(
+    lhs: tuple[torch.Tensor, torch.Tensor],
+    rhs: tuple[torch.Tensor, torch.Tensor],
+    out: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m: int,
+    experts: int,
+    *,
+    block_wise: bool = True,
+    cu: int = 128,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+) -> Tuple[int, int]:
     matrix_a, matrix_a_scale = lhs
     matrix_b, matrix_b_scale = rhs
-    grouped_gemm_fp8_fp8_bf16_nt_masked_entry(matrix_a,matrix_b,matrix_a_scale,matrix_b_scale,masked_m,out,expected_m,experts,over_lap=enable_overlap,signal=signal)
-    BN = 256
+    grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
+        matrix_a,
+        matrix_b,
+        matrix_a_scale,
+        matrix_b_scale,
+        masked_m,
+        out,
+        expected_m,
+        experts,
+        cu=cu,
+        block_wise=block_wise,
+        over_lap=enable_overlap,
+        signal=signal,
+    )
     block_m = 16
-    return block_m,BN
+    bn = 256
+    return block_m, bn
+
+
+def m_grouped_w8a8_gemm_nt_masked_ll(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    block_wise: bool = True,
+    cu: int = 128,
+) -> torch.Tensor:
+    """W8A8 entry point for low-latency masked GEMM.
+
+    b[0] must be 6-D packed weights from pack_int8_weight_enk_to_w6_low_latency.
+    Use block_wise=False with 2-D per-token / per-channel scales. config is reserved.
+    """
+    experts = int(a[0].shape[0])
+    if int(masked_m.numel()) != experts:
+        raise ValueError(
+            f"masked_m length {masked_m.numel()} != expert count from a[0] ({experts})"
+        )
+    if int(b[0].shape[0]) != experts:
+        raise ValueError(
+            f"b[0].shape[0] ({b[0].shape[0]}) != expert count ({experts})"
+        )
+    m_grouped_gemm_fp8_fp8_bf16_nt_masked(
+        a,
+        b,
+        d,
+        masked_m,
+        expected_m_per_group,
+        experts,
+        block_wise=block_wise,
+        cu=cu,
+    )
+    return d
 
 
 def grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
@@ -68,13 +126,22 @@ def grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
     cu: int = 128,
     block_wise: bool = True,
     over_lap: bool = False,
-    signal: torch.Tensor = None
-
+    signal: Optional[torch.Tensor] = None,
 ):
     assert matrix_a_scale.is_contiguous()
     return torch.ops.deep_gemm.low_latency_grouped_gemm(
-        matrix_a, matrix_b, matrix_a_scale, matrix_b_scale,
-        actual_tokens, matrix_c, max_tokens, experts, cu, block_wise,over_lap,signal
+        matrix_a,
+        matrix_b,
+        matrix_a_scale,
+        matrix_b_scale,
+        actual_tokens,
+        matrix_c,
+        max_tokens,
+        experts,
+        cu,
+        block_wise,
+        over_lap,
+        signal,
     )
 
 
@@ -86,7 +153,7 @@ def m_grouped_gemm_int8_int8_bf16_nt_masked(
     expected_m: int,
     experts: int,
     enable_overlap: bool = False,
-    signal: torch.Tensor = None,
+    signal: Optional[torch.Tensor] = None,
 ) -> None:
     matrix_a, matrix_a_scale = lhs
     matrix_b, matrix_b_scale = rhs
@@ -116,7 +183,7 @@ def grouped_gemm_int8_int8_bf16_nt_masked_entry(
     cu: int = 128,
     block_wise: bool = False,
     over_lap: bool = False,
-    signal: torch.Tensor = None,
+    signal: Optional[torch.Tensor] = None,
 ):
     if matrix_a.dtype is not torch.int8 or matrix_b.dtype is not torch.int8:
         raise TypeError(
@@ -200,6 +267,24 @@ def _logical_int8_weight_2d_to_w6(
         w2d.reshape(num_experts, n_out_band, n_in, k_out_band, k_mid, k_in_tile)
         .permute(0, 3, 1, 4, 2, 5)
         .contiguous()
+    )
+
+
+def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Tensor:
+    """Reshape [E, N, K] int8 weights into the 6-D layout expected by low_latency_grouped_gemm."""
+    if weight_enk.dim() != 3:
+        raise ValueError(
+            f"weight_enk must be [E,N,K], got dim {weight_enk.dim()} shape {tuple(weight_enk.shape)}"
+        )
+    num_experts = int(weight_enk.size(0))
+    n = int(weight_enk.size(1))
+    k = int(weight_enk.size(2))
+    if n % _CUSTOMER_N_TILE != 0 or k % _CUSTOMER_K_PACK != 0:
+        raise ValueError(
+            f"N={n}, K={k} must satisfy N%{_CUSTOMER_N_TILE}==0 and K%{_CUSTOMER_K_PACK}==0"
+        )
+    return _logical_int8_weight_2d_to_w6(
+        weight_enk.contiguous(), num_experts, n, k
     )
 
 
@@ -344,3 +429,4 @@ def m_grouped_i8_gemm_nt_contiguous(
         start = end
 
     out.copy_(out_sorted.index_select(0, inv))
+
