@@ -27,7 +27,7 @@ torch.cuda.manual_seed_all(seed)  # 多GPU情况
 
 # True: ``pack_int8_weight_enk_to_w6_low_latency`` + ``m_grouped_w8a8_gemm_nt_masked_ll``;
 # False: Marlin pack + ``m_grouped_w8a8_gemm_nt_masked`` (default).
-USE_LOW_LATENCY_MASKED = False
+USE_LOW_LATENCY_MASKED = True
 
 def to_int8(tensor: torch.Tensor):
     return torch.round(tensor.clamp(min=-128, max=127)).to(dtype=torch.int8)
