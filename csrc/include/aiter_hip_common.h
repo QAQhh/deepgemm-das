@@ -3,6 +3,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <iostream>
+#include <string>
 
 
 #define HIP_CALL(call)                                                                                                           \
@@ -52,13 +53,27 @@ private:
     hipFunction_t kernel_func;
 
 public:
-    AiterAsmKernel(const char *name, const char *hsaco)
+    /// Loads \p hsaco from DEEPGEMM_ASM_DIR. If \p name_alt is non-null and non-empty,
+    /// tries \p name first, then \p name_alt (same .co may export either symbol across gfx/toolchains).
+    AiterAsmKernel(const char *name, const char *hsaco, const char *name_alt = nullptr)
     {
         const char *DEEPGEMM_ASM_DIR = std::getenv("DEEPGEMM_ASM_DIR");
-        //std::cout << "[deepgemm] hipModuleLoad: " << (std::string(DEEPGEMM_ASM_DIR) + hsaco).c_str() << " GetFunction: " << name;
-        HIP_CALL(hipModuleLoad(&module, (std::string(DEEPGEMM_ASM_DIR) + hsaco).c_str()));
-        HIP_CALL(hipModuleGetFunction(&kernel_func, module, name));
-        //std::cout << " Success" << std::endl;
+        std::string mod_path = std::string(DEEPGEMM_ASM_DIR ? DEEPGEMM_ASM_DIR : "") + hsaco;
+        HIP_CALL(hipModuleLoad(&module, mod_path.c_str()));
+        hipError_t err = hipModuleGetFunction(&kernel_func, module, name);
+        if (err != hipSuccess && name_alt != nullptr && name_alt[0] != '\0') {
+            err = hipModuleGetFunction(&kernel_func, module, name_alt);
+        }
+        if (err != hipSuccess) {
+            printf(
+                "\n[deepgemm] %s:%d hipModuleGetFunction failed primary \"%s\"",
+                __FILE__, __LINE__, name);
+            if (name_alt != nullptr && name_alt[0] != '\0') {
+                printf(" fallback \"%s\"", name_alt);
+            }
+            printf(" ---> [%s]\n", hipGetErrorString(err));
+            exit(0);
+        }
     };
 
     ~AiterAsmKernel()
@@ -122,3 +137,4 @@ public:
                                        0, kargs.stream, nullptr, (void **)&config));
     };
 };
+
