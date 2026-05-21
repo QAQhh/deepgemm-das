@@ -6,7 +6,9 @@ import torch
 import triton
 from typing import Type
 from deepgemm import m_grouped_fp8_gemm_nt_contiguous
-from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
+# Weight repack aligned with ``m_grouped_w8a8_gemm_nt_masked_ll`` (w6 6-D layout).
+# Required by the new ``moe_w8a8_marlin_decode_down_fp8`` kernel.
+from deepgemm.m_group_gemm import pack_int8_weight_enk_to_w6_low_latency
 
 
 def align(x, y):
@@ -134,7 +136,10 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, test_iters=100, acc_check=Tr
                 print("m:{} n:{} k:{} (fp8)".format(m, n, k))
                 a_f8, a_scale = a
                 b_f8, b_scale = b
-                w = weight8bit_nt_kpack2_marlin(b_f8)
+                # b_f8: [E, N, K] fp8_e4m3 → w6 layout [E, K//64, N//16, 4, 16, 16].
+                # pack_int8_weight_enk_to_w6_low_latency is dtype-agnostic (pure reshape+permute);
+                # it preserves fp8 bytes since elements are 1-byte regardless of dtype.
+                w = pack_int8_weight_enk_to_w6_low_latency(b_f8)
                 b = [w, b_scale]
                 for _ in range(1):
                     m_grouped_fp8_gemm_nt_contiguous(a, b, d, m_indices)

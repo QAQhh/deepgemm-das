@@ -1,4 +1,4 @@
-// Low-latency grouped FP8 masked GEMM (TORCH_LIBRARY deep_gemm), merged from deepgemm-low_latency.
+// Low-latency grouped FP8 masked GEMM — fragment of ``deep_gemm`` (see 000_deep_gemm_torch_library_root.cu).
 #include "low_latency_fp8_masked.h"
 
 torch::Tensor group_gemm_fp8_masked(
@@ -21,9 +21,7 @@ torch::Tensor group_gemm_fp8_masked(
   return matrix_c;
 }
 
-#define TORCH_LIBRARY_EXPAND(NAME, MODULE) TORCH_LIBRARY(NAME, MODULE)
-
-TORCH_LIBRARY_EXPAND(deep_gemm, m)
+TORCH_LIBRARY_FRAGMENT(deep_gemm, m)
 {
 
   m.def(
@@ -43,3 +41,4 @@ TORCH_LIBRARY_EXPAND(deep_gemm, m)
       ") -> (Tensor)");
   m.impl("low_latency_grouped_gemm", torch::kCUDA, &group_gemm_fp8_masked);
 }
+
