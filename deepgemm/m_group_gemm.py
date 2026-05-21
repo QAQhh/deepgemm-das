@@ -123,29 +123,7 @@ def m_grouped_fp8_gemm_nt_masked_ll(
     block_wise: bool = False,
     cu: int = 128,
 ) -> torch.Tensor:
-    """FP8 (e4m3) entry point for low-latency masked GEMM.
-
-    Shares the underlying ``torch.ops.deep_gemm.low_latency_grouped_gemm`` op with
-    ``m_grouped_w8a8_gemm_nt_masked_ll``; runtime dispatch on ``a[0].dtype`` (see
-    ``MOE_LL_TYPE_SWITCH`` in csrc/include/low_latency_fp8_masked_utils.h) selects the
-    FP8 e4m3 path.
-
-    Required tensor layouts:
-      * ``a[0]``: ``[E, M, K]`` ``torch.float8_e4m3fn``.
-      * ``a[1]``: per-token scale, 2-D ``[E, M]`` float32 (default ``block_wise=False``)
-        or 3-D ``[E, M, K/block]`` float32 when ``block_wise=True``.
-      * ``b[0]``: 6-D weights packed via ``pack_int8_weight_enk_to_w6_low_latency``.
-      * ``b[1]``: per-channel scale, 2-D ``[E, N]`` float32 (default) or 3-D when
-        ``block_wise=True``.
-      * ``d``: ``[E, M, N]`` ``torch.bfloat16`` output buffer.
-      * ``masked_m``: 1-D int32 of length ``E``.
-
-    Supported shapes (see ``MOE_LL_*_SWITCH``): ``N`` ∈ {3072, 4096, 6144, 7168},
-    ``K`` ∈ {1536, 2048, 3072, 6144, 7168}, ``E`` ∈ {1, 16, 32}, ``cu`` ∈ {64, 128, 256}.
-
-    ``config`` is accepted for API symmetry with ``m_grouped_fp8_gemm_nt_masked`` but is
-    currently ignored (kernel selection is fixed by the launcher).
-    """
+    
     del config
 
     experts = int(a[0].shape[0])

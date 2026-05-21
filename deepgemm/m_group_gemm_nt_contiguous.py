@@ -65,14 +65,7 @@ def m_grouped_fp8_gemm_nt_contiguous( a: tuple[torch.Tensor, torch.Tensor],
                                              b: tuple[torch.Tensor, torch.Tensor],
                                              output:torch.Tensor, m_indices:torch.Tensor,
                                              config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
-    """Grouped contiguous FP8 GEMM. Routed to the embedded Marlin decode-down FP8 kernel
-    (``torch.ops.deep_gemm.moe_w8a8_marlin_decode_down_fp8``).
-
-    Weight layout requirement: ``b[0]`` must be repacked via
-    ``deepgemm.m_group_gemm.pack_int8_weight_enk_to_w6_low_latency`` (same w6 layout
-    as ``m_grouped_w8a8_gemm_nt_masked_ll``). ``config`` is accepted for API parity but
-    only ``MODE`` is reserved for future tile selection (currently locked to mode 38).
-    """
+    
     input, a_scale = a
     b_qweight, b_scale = b
     (

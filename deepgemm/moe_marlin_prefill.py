@@ -1,15 +1,3 @@
-"""Python facade for ``torch.ops.deep_gemm.moe_w8a8_i8_marlin_prefill_down``.
-
-This kernel is **not** a drop-in replacement for ``m_grouped_i8_gemm_nt_contiguous``:
-it expects vLLM/SGLang-style MoE routing tensors (``sorted_token_ids``, ``expert_ids``,
-``num_tokens_post_pad``, ``topk_weights``) and **3-D** ``b_scale`` / **2-D** ``a_scale``
-layouts as produced by the upstream MoE stack.
-
-Use :func:`moe_prefill_routing_contiguous_expert_blocks` when tokens are already ordered
-as contiguous blocks per expert (``top_k == 1``) to build minimal valid metadata for
-testing / benchmarking alongside the contiguous grouped kernel.
-"""
-
 from __future__ import annotations
 
 import torch
@@ -76,16 +64,6 @@ def moe_prefill_routing_contiguous_expert_blocks(
     device: torch.device,
     dtype_ids: torch.dtype = torch.int32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build routing metadata for **sorted row-major** tokens with ``top_k == 1``.
-
-    Layout: rows ``[0 .. tokens_per_expert-1]`` belong to expert 0, then expert 1, …
-    Each kernel block along M uses ``BLOCK_SIZE_M == 32`` rows, so every block must
-    lie within a single expert: require ``tokens_per_expert % 32 == 0``.
-
-    - ``sorted_token_ids[i] = i`` (high byte top-k slot = 0).
-    - ``expert_ids[b]`` = expert index for block ``b`` (rows ``[32*b, 32*b+31)``).
-    - ``num_tokens_post_pad[0] = num_experts * tokens_per_expert``.
-    """
     if tokens_per_expert <= 0 or num_experts <= 0:
         raise ValueError("num_experts and tokens_per_expert must be positive")
     if tokens_per_expert % 32 != 0:
