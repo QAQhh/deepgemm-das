@@ -4,6 +4,9 @@
 #include "hip/hip_runtime.h"
 using bhalf_t = __hip_bfloat16;
 using half_t  = __half;
+#ifndef __FLT16_MANT_DIG__
+using _Float16 = half_t;
+#endif
 using BFloat16 = bhalf_t;
 using Float16 = half_t;
 using Int32 = int;

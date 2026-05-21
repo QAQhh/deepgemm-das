@@ -349,6 +349,9 @@ def get_extensions():
     extra_link_args = ['-ldl', '-lrocblas', '-lhipblaslt', '-lhipblas']
     
     op_files = glob.glob('./csrc/py_itfs_cu/*.cu') + glob.glob('./csrc/*.cpp')
+    # 临时禁用：恢复编译时从集合中移除对应文件名
+    _DISABLED_CU = {'low_latency_grouped_gemm.cu'}
+    op_files = [f for f in op_files if os.path.basename(f) not in _DISABLED_CU]
     extension = CUDAExtension
     rocm_home=_find_rocm_home()
     include_dirs.append(rocm_home+'/hiprand/include')

@@ -120,3 +120,5 @@
         py::arg("D"), \
         py::arg("sqr_sum"), \
         py::arg("num_splits"));
+
+#define EINSUM_PYBIND deepgemm::einsum::register_apis(m);

@@ -2,6 +2,10 @@
 
 #include "hip/hip_runtime.h"
 
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__AMDGCN__)
+#define DEEPGEMM_GPU_CODE 1
+#endif
+
 #include <torch/all.h>
 #include <torch/extension.h>
 #include "intrinsic.h"
@@ -23,6 +27,8 @@ do { \
 
 namespace deepgemm {
 
+#if defined(DEEPGEMM_GPU_CODE)
+
 __forceinline__ __device__ uintx4 make_rscr_matrix_load(const void* ptr, const int strides) {
     uintx4 rsrc;
     *(uint64_t*)&rsrc = reinterpret_cast<uint64_t>(ptr);
@@ -30,6 +36,8 @@ __forceinline__ __device__ uintx4 make_rscr_matrix_load(const void* ptr, const i
     rsrc[3] = 0;
     return rsrc;
 }
+
+#endif // DEEPGEMM_GPU_CODE
 
 template<typename T, class A, class B>
 constexpr T min(A const& a, B const& b) {
@@ -41,11 +49,14 @@ constexpr T max(A const& a, B const& b) {
     return static_cast<T>(b > a ? b : a);
 }
 
+#if defined(DEEPGEMM_GPU_CODE)
+
 template<int min_value, int max_value>
 __forceinline__ __device__ int inline_min_max(int source){
     return max<int>(min_value, min<int>(max_value, source));
 }
 
+#endif // DEEPGEMM_GPU_CODE
 
 template <typename T>
 __device__ __host__ T ceil_div(T a, T b) {
@@ -72,6 +83,8 @@ __device__ __host__ constexpr T constexpr_gcd(T a, T b) {
     return b == 0 ? a : constexpr_gcd(b, a % b);
 }
 
+#if defined(DEEPGEMM_GPU_CODE)
+
 template<typename T>
 __forceinline__ __device__ void swap(T& a, T& b) {
     T temp = a;
@@ -92,6 +105,8 @@ template<typename T>
 __device__  __forceinline__ void st_shared(const T* ptr, T val) {
     return *ptr = val;
 }
+
+#endif // DEEPGEMM_GPU_CODE
 
 // Tensor utils
 template <int N>

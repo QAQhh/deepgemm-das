@@ -7,6 +7,7 @@
 #include "paged_mqa_logits.h"
 #include "gemm.h"
 #include "tf32_hc_pernorm_gemm.h"
+#include "einsum.hpp"
 #include <torch/extension.h>
 
 #include "deepgemm_ops.hpp"
@@ -19,4 +20,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     PAGED_MQA_LOGITS_PYBIND;
     GEMM_NT;
     TF32_HC_PERNORM_GEMM_PYBIND;
+    EINSUM_PYBIND;
 }
