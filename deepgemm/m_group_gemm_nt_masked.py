@@ -95,7 +95,7 @@ def m_grouped_w4a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                   d: torch.Tensor,
                                   masked_m: torch.Tensor,
                                   expected_m_per_group: int,
-                                  config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
+                                  config: Optional[Dict[str, Any]] = {"MODE": 1002,}) -> torch.Tensor:
 
     mode = config['MODE']
     input, a_scale = a
@@ -180,3 +180,4 @@ def m_grouped_bf16_gemm_nt_masked(a: torch.Tensor,
     mode = config['MODE']
     op.m_grouped_bf16_gemm_nt_masked(a, b, d, masked_m, expected_m_per_group, mode)
     return d   
+

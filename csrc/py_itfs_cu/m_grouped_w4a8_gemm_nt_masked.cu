@@ -9,7 +9,8 @@
 
 #include "aiter_hip_common.h"
 #include "m_grouped_gemm_nt_masked.h"
-
+#include "intrinsic.h"
+#include "m_grouped_gemm_config.h"
 #define DEBUG 0
 
 using half_t = __half;
@@ -20,8 +21,8 @@ using bhalf_t = __hip_bfloat16;
 /* module function args */
 template <typename T>
 struct HipFunctionArgs {
-  uint32_t numWorkGroups0;
-  uint32_t numWorkGroups1;
+  uint32_t num_MBlocks;
+  uint32_t num_NBlocks;
   T* ptr_C;                          // output
   const int32_t* ptr_A;              // input
   const int8_t* ptr_B;               // weight
@@ -60,7 +61,7 @@ void _m_grouped_marlin_w4a8_gemm_nt_masked_asm_impl(
   uint32_t experts_num) {
 
   const int size_m = input.size(1); 
-  const int size_n = b_qweight.size(2) / 4;
+  const int size_n = b_scale.size(1);
   const int size_k = input.size(2);
   const int workgroupmapping = 8;	//
 
@@ -68,9 +69,11 @@ void _m_grouped_marlin_w4a8_gemm_nt_masked_asm_impl(
   size_t localWorkSize[3] = {BLOCKDIM, 1, 1};
   size_t globalWorkSize[3] = {1, 1, 1};
   auto need_size_m = std::min(size_m, expected_m_per_group*1.3);
-  globalWorkSize[0] = DIVIDE(need_size_m, BLOCKM);
-  globalWorkSize[1] = DIVIDE(size_n, BLOCKN);
-  globalWorkSize[2] = experts_num;
+  // globalWorkSize[0] = DIVIDE(need_size_m, BLOCKN);
+  // globalWorkSize[1] = DIVIDE(size_n, BLOCKM);
+  // globalWorkSize[2] = experts_num;
+
+  globalWorkSize[0] = 128;
 
   unsigned int problemNumGroupTiles0 = globalWorkSize[0];
   unsigned int problemNumGroupTiles1 = globalWorkSize[1];
@@ -81,8 +84,8 @@ void _m_grouped_marlin_w4a8_gemm_nt_masked_asm_impl(
   unsigned magicNumberWgmRemainder1 = ((1L<<smallNumMagicShift) / wgmRemainder1 + 1);
 
   HipFunctionArgs<OutputType> hipFunctionArgs;
-  hipFunctionArgs.numWorkGroups0 = globalWorkSize[0];
-  hipFunctionArgs.numWorkGroups1 = globalWorkSize[1];
+  hipFunctionArgs.num_MBlocks = DIVIDE(size_m, BLOCKN);
+  hipFunctionArgs.num_NBlocks = DIVIDE(size_n, BLOCKM);
   
   hipFunctionArgs.ptr_C = static_cast<OutputType*>(output.data_ptr());
   hipFunctionArgs.ptr_A = b_qweight.data_ptr<int32_t>();
@@ -121,7 +124,7 @@ void _m_grouped_marlin_w4a8_gemm_nt_masked_asm_impl(
   memset(w4a8_groupgemm_co_file, 0x0, sizeof(w4a8_groupgemm_co_file));
   
   if (output.scalar_type() == at::ScalarType::BFloat16) {
-    sprintf(funcName, "DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
+    sprintf(funcName, "DEEPGEMM_W4A8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
     sprintf(w4a8_groupgemm_co_file, "deepgemm_groupgemm_masked_w4a8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
   } else {
     TORCH_CHECK(false, "moe_groupgemm_w4a8 only supports outputType in [BFloat16]");
@@ -222,12 +225,12 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked(
 	const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
 
   uint32_t experts_num = b_qweight.sizes()[0];
-  if (mode == 1000) {
+  if (mode == 1002) {
     AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half,
       at::ScalarType::BFloat16,
       output.scalar_type(), "m_groupgemm_w4a8_TN_impl",[&] {
-        _m_grouped_marlin_w4a8_gemm_nt_masked_asm_impl<256, 256, 128, scalar_t>(
+        _m_grouped_marlin_w4a8_gemm_nt_masked_asm_impl<256, 64, 128, scalar_t, 512>(
           input, b_qweight, output, a_scale, b_scale,
           masked_m, expected_m_per_group, experts_num);
       }
@@ -239,3 +242,4 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked(
 }
 
 } // namespace deepgemm
+
