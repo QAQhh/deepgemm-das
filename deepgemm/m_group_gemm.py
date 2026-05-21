@@ -110,6 +110,84 @@ def m_grouped_w8a8_gemm_nt_masked_ll(
     return d
 
 
+def m_grouped_fp8_gemm_nt_masked_ll(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    block_wise: bool = False,
+    cu: int = 128,
+) -> torch.Tensor:
+    """FP8 (e4m3) entry point for low-latency masked GEMM.
+
+    Shares the underlying ``torch.ops.deep_gemm.low_latency_grouped_gemm`` op with
+    ``m_grouped_w8a8_gemm_nt_masked_ll``; runtime dispatch on ``a[0].dtype`` (see
+    ``MOE_LL_TYPE_SWITCH`` in csrc/include/low_latency_fp8_masked_utils.h) selects the
+    FP8 e4m3 path.
+
+    Required tensor layouts:
+      * ``a[0]``: ``[E, M, K]`` ``torch.float8_e4m3fn``.
+      * ``a[1]``: per-token scale, 2-D ``[E, M]`` float32 (default ``block_wise=False``)
+        or 3-D ``[E, M, K/block]`` float32 when ``block_wise=True``.
+      * ``b[0]``: 6-D weights packed via ``pack_int8_weight_enk_to_w6_low_latency``.
+      * ``b[1]``: per-channel scale, 2-D ``[E, N]`` float32 (default) or 3-D when
+        ``block_wise=True``.
+      * ``d``: ``[E, M, N]`` ``torch.bfloat16`` output buffer.
+      * ``masked_m``: 1-D int32 of length ``E``.
+
+    Supported shapes (see ``MOE_LL_*_SWITCH``): ``N`` ∈ {3072, 4096, 6144, 7168},
+    ``K`` ∈ {1536, 2048, 3072, 6144, 7168}, ``E`` ∈ {1, 16, 32}, ``cu`` ∈ {64, 128, 256}.
+
+    ``config`` is accepted for API symmetry with ``m_grouped_fp8_gemm_nt_masked`` but is
+    currently ignored (kernel selection is fixed by the launcher).
+    """
+    del config
+
+    experts = int(a[0].shape[0])
+    if int(masked_m.numel()) != experts:
+        raise ValueError(
+            f"masked_m length {masked_m.numel()} != expert count from a[0] ({experts})"
+        )
+    if int(b[0].shape[0]) != experts:
+        raise ValueError(
+            f"b[0].shape[0] ({b[0].shape[0]}) != expert count ({experts})"
+        )
+
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+
+    if not block_wise:
+        if a_scale.dim() == 3:
+            a_scale = a_scale.squeeze(-1)
+        if b_scale.dim() == 3:
+            b_scale = b_scale.squeeze(-1)
+    a_scale = a_scale.contiguous()
+    b_scale = b_scale.contiguous()
+
+    masked_m_i32 = masked_m if masked_m.dtype == torch.int32 else masked_m.to(torch.int32)
+
+    grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
+        matrix_a,
+        matrix_b,
+        a_scale,
+        b_scale,
+        masked_m_i32,
+        d,
+        int(expected_m_per_group),
+        experts,
+        cu=cu,
+        block_wise=block_wise,
+        over_lap=enable_overlap,
+        signal=signal,
+    )
+    return d
+
+
 def grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
     matrix_a: torch.Tensor,
     matrix_b: torch.Tensor,
@@ -177,4 +255,5 @@ def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Te
     return _logical_int8_weight_2d_to_w6(
         weight_enk.contiguous(), num_experts, n, k
     )
+
 

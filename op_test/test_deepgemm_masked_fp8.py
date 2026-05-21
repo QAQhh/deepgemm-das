@@ -5,8 +5,10 @@ import math
 import torch
 import triton
 from typing import Type, Optional
-from deepgemm import m_grouped_fp8_gemm_nt_masked
-from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin1   # pyright: ignore[reportMissingImports]
+from deepgemm.m_group_gemm import (
+    m_grouped_fp8_gemm_nt_masked_ll,
+    pack_int8_weight_enk_to_w6_low_latency,
+)
 
 from vllm.platforms import current_platform
 device_name = current_platform.get_device_name().replace(" ", "_")
@@ -35,9 +37,20 @@ def native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale,
 
 def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_scale, masked_m, expected_m_per_group, out_dtype, enable_overlap, signal, verify_precision=True):
     
-    weight_marlin = weight8bit_nt_kpack2_marlin1(weight)
+    n_ll, k_ll, e_ll = weight.size(1), weight.size(2), weight.size(0)
+    if not (
+        n_ll in (3072, 4096, 6144, 7168)
+        and k_ll in (1536, 2048, 3072, 6144, 7168)
+        and e_ll in (1, 16, 32)
+    ):
+        raise ValueError(
+            "m_grouped_fp8_gemm_nt_masked_ll: (N,K,E) must match MOE_LL_*_SWITCH in "
+            "csrc/include/low_latency_fp8_masked_utils.h; "
+            f"got N={n_ll}, K={k_ll}, E={e_ll}"
+        )
+    weight_ll = pack_int8_weight_enk_to_w6_low_latency(weight)
     print("weight shape:", weight.shape)
-    print("weight_marlin shape:", weight_marlin.shape)
+    print("weight_ll shape:", weight_ll.shape)
     inter_out_gemm1 = native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale, output_dtype=out_dtype)
 
     if len(inter_out_gemm1) > 0:
@@ -46,10 +59,10 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
     torch.cuda.synchronize()
 
     
-    m_grouped_fp8_gemm_nt_masked((input, input_scale), 
-                                  (weight_marlin, weight_scale),
+    m_grouped_fp8_gemm_nt_masked_ll((input, input_scale),
+                                  (weight_ll, weight_scale),
                                     gemm1_out_cuda,
-                                    masked_m, 
+                                    masked_m,
                                     expected_m_per_group,
                                     enable_overlap,
                                     signal=signal
@@ -58,10 +71,10 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
 
     # warm up
     for _ in range(10):
-        m_grouped_fp8_gemm_nt_masked((input, input_scale), 
-            (weight_marlin, weight_scale),
+        m_grouped_fp8_gemm_nt_masked_ll((input, input_scale),
+            (weight_ll, weight_scale),
             gemm1_out_cuda,
-            masked_m, 
+            masked_m,
             expected_m_per_group,
             enable_overlap,
             signal=signal
@@ -70,10 +83,10 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
 
     # gemm1
     asm_gemm1_cost = triton.testing.do_bench(
-            lambda: m_grouped_fp8_gemm_nt_masked((input, input_scale), 
-            (weight_marlin, weight_scale),
+            lambda: m_grouped_fp8_gemm_nt_masked_ll((input, input_scale),
+            (weight_ll, weight_scale),
             gemm1_out_cuda,
-            masked_m, 
+            masked_m,
             expected_m_per_group,
             enable_overlap,
             signal=signal
@@ -280,3 +293,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
