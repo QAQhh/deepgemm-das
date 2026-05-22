@@ -17,7 +17,7 @@
 
 #include "exception.h"
 #include "gemm.h"
-#include "utils.h"
+#include "tensor_utils.h"
 
 namespace deepgemm::einsum {
 
