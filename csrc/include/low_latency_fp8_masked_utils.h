@@ -65,6 +65,9 @@ namespace DEEP_GEMM
   } else if (k == 3072) {                                   \
     constexpr static int K = 3072;                   \
     return __VA_ARGS__();                                   \
+  } else if (k == 4096) {                                   \
+    constexpr static int K = 4096;                   \
+    return __VA_ARGS__();                                   \
   } else if (k == 6144) {                                   \
     constexpr static int K = 6144;                   \
     return __VA_ARGS__();                                   \
