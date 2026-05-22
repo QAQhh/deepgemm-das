@@ -93,7 +93,7 @@ def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, m
         if not (
             n_ll in (3072, 4096, 6144, 7168)
             and k_ll in (1536, 2048, 3072, 6144, 7168)
-            and e_ll in (1, 16, 32)
+            and e_ll in (1, 16, 32, 64)
         ):
             raise ValueError(
                 "USE_LOW_LATENCY_MASKED: (N,K,E) must match MOE_LL_*_SWITCH in "

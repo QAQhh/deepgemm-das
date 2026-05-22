@@ -41,7 +41,7 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
     if not (
         n_ll in (3072, 4096, 6144, 7168)
         and k_ll in (1536, 2048, 3072, 6144, 7168)
-        and e_ll in (1, 16, 32)
+        and e_ll in (1, 16, 32, 64)
     ):
         raise ValueError(
             "m_grouped_fp8_gemm_nt_masked_ll: (N,K,E) must match MOE_LL_*_SWITCH in "
@@ -225,7 +225,7 @@ def main():
     k_list=[6144, 2048]
     # k_list=[6272, 2176]
     
-    E=16
+    E=64
     expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
     # expected_m_per_group_list = [16]
     out_dtype=torch.bfloat16
