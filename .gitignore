@@ -12,6 +12,7 @@ csrc/hip_*.cpp
 csrc/hip_*.h
 csrc/*_hip.h
 csrc/groupnorm/*_hip.h
+csrc/include/moe_marlin/*_hip.h
 *.egg-info/*
 csrc/*/*_hip.h
 .vscode

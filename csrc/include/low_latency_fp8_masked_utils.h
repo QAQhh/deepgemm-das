@@ -65,6 +65,9 @@ namespace DEEP_GEMM
   } else if (k == 3072) {                                   \
     constexpr static int K = 3072;                   \
     return __VA_ARGS__();                                   \
+  } else if (k == 4096) {                                   \
+    constexpr static int K = 4096;                   \
+    return __VA_ARGS__();                                   \
   } else if (k == 6144) {                                   \
     constexpr static int K = 6144;                   \
     return __VA_ARGS__();                                   \
@@ -103,6 +106,9 @@ namespace DEEP_GEMM
     return __VA_ARGS__();                                   \
   } else if (num_expert == 32) {                                   \
     constexpr static int EXPERTS = 32;                   \
+    return __VA_ARGS__();                                   \
+  } else if (num_expert == 64) {                                   \
+    constexpr static int EXPERTS = 64;                   \
     return __VA_ARGS__();                                   \
   }else {                                                  \
     std::cout<<"unsupported low latency num_expert " << num_expert << std::endl;         \
@@ -150,4 +156,5 @@ namespace DEEP_GEMM
   } // end namespace FP8_GROUP_GEMM
 
 } // end namespace DEEP_GEMM
+
 
