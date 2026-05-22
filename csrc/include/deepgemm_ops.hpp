@@ -121,4 +121,12 @@
         py::arg("sqr_sum"), \
         py::arg("num_splits"));
 
-#define EINSUM_PYBIND deepgemm::einsum::register_apis(m);
+#define EINSUM_PYBIND \
+    m.def("einsum", &deepgemm::einsum::einsum, "einsum", \
+        py::arg("expr"), py::arg("a"), py::arg("b"), \
+        py::arg("d"), py::arg("c") = py::none(), \
+        py::arg("use_hipblaslt") = true); \
+    m.def("fp8_einsum", &deepgemm::einsum::fp8_einsum, "fp8_einsum", \
+        py::arg("expr"), py::arg("a"), py::arg("b"), \
+        py::arg("d"), py::arg("c") = py::none(), \
+        py::arg("recipe") = std::make_tuple(1, 128, 128));

@@ -7,7 +7,7 @@
 #include "paged_mqa_logits.h"
 #include "gemm.h"
 #include "tf32_hc_pernorm_gemm.h"
-#include "einsum.hpp"
+#include "einsum.h"
 #include <torch/extension.h>
 
 #include "deepgemm_ops.hpp"

@@ -1,26 +1,22 @@
-#pragma once
-
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt.h>
 
-#include <pybind11/pybind11.h>
-#include <torch/extension.h>
 #include <ATen/hip/HIPContext.h>
 #include <ATen/ops/einsum.h>
 
 #include <mutex>
 #include <sstream>
-#include <string>
-#include <tuple>
 #include <unordered_map>
 #include <vector>
 
+#include <torch/extension.h>
+
+#include "einsum.h"
 #include "exception.h"
 #include "gemm.h"
 #include "tensor_utils.h"
 
 namespace deepgemm::einsum {
-
 namespace detail {
 
 class HipBlasLtHandleManager {
@@ -93,7 +89,7 @@ public:
     }
 };
 
-inline void hipblaslt_bf16_matmul(
+void hipblaslt_bf16_matmul(
         const void* a_ptr, const void* b_ptr, void* d_ptr,
         int64_t m, int64_t n, int64_t k,
         int64_t batch,
@@ -171,18 +167,20 @@ inline void hipblaslt_bf16_matmul(
     hipblasLtMatmulPreferenceDestroy(pref);
 }
 
-inline bool early_return(int m, int n, int k) {
+bool early_return(int m, int n, int k) {
     return m == 0 || n == 0 || k == 0;
 }
 
 } // namespace detail
 
-inline bool early_return(int m, int n, int k) {
+namespace {
+
+bool early_return(int m, int n, int k) {
     return detail::early_return(m, n, k);
 }
 
-static void bmk_bnk_mn(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
-                       const std::optional<torch::Tensor>& c) {
+void bmk_bnk_mn(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+                const std::optional<torch::Tensor>& c) {
     LIGHTOP_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
     LIGHTOP_HOST_ASSERT(b.scalar_type() == torch::kBFloat16);
     LIGHTOP_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
@@ -193,15 +191,14 @@ static void bmk_bnk_mn(const torch::Tensor& a, const torch::Tensor& b, const tor
         LIGHTOP_HOST_ASSERT(not c.has_value());
     }
 
-    const auto [s, m, k] = get_shape<3>(a);
-    const auto [s_, n, k_] = get_shape<3>(b);
+    const auto [s, m, k] = deepgemm::get_shape<3>(a);
+    const auto [s_, n, k_] = deepgemm::get_shape<3>(b);
     LIGHTOP_HOST_ASSERT(s == s_ and k == k_);
 
     if (early_return(m, n, k)) {
         return;
     }
 
-    // hipBLASLt 默认列主序与 PyTorch 行主序 [m,k]/[n,k] 不兼容，batch matmul 用 at::bmm 与参考一致。
     const auto reduced = at::bmm(a, b.transpose(1, 2)).sum(0);
 
     if (d.scalar_type() == torch::kFloat) {
@@ -211,10 +208,10 @@ static void bmk_bnk_mn(const torch::Tensor& a, const torch::Tensor& b, const tor
     }
 }
 
-static void bhr_hdr_bhd(const torch::Tensor& A, const torch::Tensor& B, const torch::Tensor& D, const bool& /*use_hipblaslt*/) {
-    const auto [b, h, r] = get_shape<3>(A);
-    const auto [h_, d, r_] = get_shape<3>(B);
-    const auto [b_, h__, d_] = get_shape<3>(D);
+void bhr_hdr_bhd(const torch::Tensor& A, const torch::Tensor& B, const torch::Tensor& D) {
+    const auto [b, h, r] = deepgemm::get_shape<3>(A);
+    const auto [h_, d, r_] = deepgemm::get_shape<3>(B);
+    const auto [b_, h__, d_] = deepgemm::get_shape<3>(D);
     LIGHTOP_HOST_ASSERT(b == b_ and h == h_ and r == r_ and d == d_ and h == h__);
 
     LIGHTOP_HOST_ASSERT(A.scalar_type() == torch::kBFloat16 and A.stride(2) == 1);
@@ -228,10 +225,10 @@ static void bhr_hdr_bhd(const torch::Tensor& A, const torch::Tensor& B, const to
     D.copy_(at::einsum("bhr,hdr->bhd", {A, B}));
 }
 
-static void bhd_hdr_bhr(const torch::Tensor& A, const torch::Tensor& B, const torch::Tensor& D, const bool& /*use_hipblaslt*/) {
-    const auto [b, h, d] = get_shape<3>(A);
-    const auto [h_, d_, r] = get_shape<3>(B);
-    const auto [b_, h__, r_] = get_shape<3>(D);
+void bhd_hdr_bhr(const torch::Tensor& A, const torch::Tensor& B, const torch::Tensor& D) {
+    const auto [b, h, d] = deepgemm::get_shape<3>(A);
+    const auto [h_, d_, r] = deepgemm::get_shape<3>(B);
+    const auto [b_, h__, r_] = deepgemm::get_shape<3>(D);
     LIGHTOP_HOST_ASSERT(b == b_ and h == h_ and r == r_ and d == d_ and h == h__);
 
     LIGHTOP_HOST_ASSERT(A.scalar_type() == torch::kBFloat16 and A.stride(2) == 1);
@@ -245,50 +242,17 @@ static void bhd_hdr_bhr(const torch::Tensor& A, const torch::Tensor& B, const to
     D.copy_(at::einsum("bhd,hdr->bhr", {A, B}));
 }
 
-static void einsum(const std::string& expr,
-                   const torch::Tensor& a,
-                   const torch::Tensor& b,
-                   const torch::Tensor& d,
-                   const std::optional<torch::Tensor>& c,
-                   const bool& use_hipblaslt) {
-    LIGHTOP_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
-    LIGHTOP_HOST_ASSERT(b.scalar_type() == torch::kBFloat16);
-    LIGHTOP_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
-    if (c.has_value()) {
-        LIGHTOP_HOST_ASSERT(c->scalar_type() == torch::kFloat);
-        LIGHTOP_HOST_ASSERT(d.scalar_type() == torch::kFloat);
-    }
-
-    if (expr == "bmk,bnk->mn") {
-        // batched reduction uses per-batch hipblaslt matmul; use_hipblaslt flag is ignored
-        (void)use_hipblaslt;
-        bmk_bnk_mn(a, b, d, c);
-    } else if (expr == "bhr,hdr->bhd") {
-        LIGHTOP_HOST_ASSERT(not c.has_value());
-        bhr_hdr_bhd(a, b, d, use_hipblaslt);
-    } else if (expr == "bhd,hdr->bhr") {
-        LIGHTOP_HOST_ASSERT(not c.has_value());
-        bhd_hdr_bhr(a, b, d, use_hipblaslt);
-    } else {
-        std::ostringstream oss;
-        oss << "Unsupported einsum expression: " << expr;
-        LIGHTOP_HOST_UNREACHABLE(oss.str().c_str());
-    }
-}
-
-static void fp8_bmm(const torch::Tensor& a, const torch::Tensor& sfa,
-                    const torch::Tensor& b, const torch::Tensor& sfb,
-                    const torch::Tensor& d,
-                    const std::optional<torch::Tensor>& c,
-                    std::optional<std::tuple<int, int, int>> /*recipe*/,
-                    const std::string& /*compiled_dims*/) {
+void fp8_bmm(const torch::Tensor& a, const torch::Tensor& sfa,
+             const torch::Tensor& b, const torch::Tensor& sfb,
+             const torch::Tensor& d,
+             const std::optional<torch::Tensor>& c) {
     LIGHTOP_HOST_ASSERT(a.stride(-1) == 1 or a.stride(-2) == 1);
     LIGHTOP_HOST_ASSERT(b.stride(-1) == 1 or b.stride(-2) == 1);
     LIGHTOP_HOST_ASSERT(d.stride(-1) == 1);
 
-    const auto [batch_size, m, k] = get_shape<3>(a);
-    const auto [batch_size_, n, k_] = get_shape<3>(b);
-    const auto [batch_size__, m_, n_] = get_shape<3>(d);
+    const auto [batch_size, m, k] = deepgemm::get_shape<3>(a);
+    const auto [batch_size_, n, k_] = deepgemm::get_shape<3>(b);
+    const auto [batch_size__, m_, n_] = deepgemm::get_shape<3>(d);
     LIGHTOP_HOST_ASSERT(batch_size == batch_size_ and batch_size == batch_size__);
     LIGHTOP_HOST_ASSERT(m == m_ and n == n_ and k == k_);
     LIGHTOP_HOST_ASSERT(a.scalar_type() == torch::kFloat8_e4m3fn);
@@ -303,46 +267,39 @@ static void fp8_bmm(const torch::Tensor& a, const torch::Tensor& sfa,
     const auto beta = torch::tensor(c.has_value() ? 1.f : 0.f, torch::TensorOptions().dtype(torch::kFloat32));
     const auto output = c.has_value() ? c.value() : d;
 
-    // Match deepgemm/gemm.py: op.fp8_gemm(b, a, sfb, sfa, d, n, m, k, batch, "TN", ...)
-    fp8_gemm(b, a, sfb, sfa, output, n, m, k, batch_size, "TN", alpha, beta, std::nullopt);
+    deepgemm::fp8_gemm(b, a, sfb, sfa, output, n, m, k, batch_size, "TN", alpha, beta, std::nullopt);
 }
 
-// Per-channel FP8 scales from cast_fp8_* are 2D ([b,h] or [h,d]); only permute data tensors.
-static torch::Tensor permute_scale_bh(const torch::Tensor& scale_bh) {
+torch::Tensor permute_scale_bh(const torch::Tensor& scale_bh) {
     LIGHTOP_HOST_ASSERT(scale_bh.dim() == 2);
-    return scale_bh.permute({1, 0}).contiguous(); // [b,h] -> [h,b], matches batch x [h,b,r]
+    return scale_bh.permute({1, 0}).contiguous();
 }
 
-static void fp8_einsum(const std::string& expr,
-                       const std::pair<torch::Tensor, torch::Tensor>& a,
-                       const std::pair<torch::Tensor, torch::Tensor>& b,
-                       const torch::Tensor& d,
-                       const std::optional<torch::Tensor>& c,
-                       const std::tuple<int, int, int>& /*recipe*/) {
-    if (expr == "bhr,hdr->bhd") {
-        const auto perm_a = a.first.permute({1, 0, 2}).contiguous();
-        const auto perm_sfa = permute_scale_bh(a.second);
-        auto perm_d = d.permute({1, 0, 2}).contiguous();
-        const auto perm_c = c.has_value() ? std::make_optional(c.value().permute({1, 0, 2}).contiguous()) : std::nullopt;
-        fp8_bmm(perm_a, perm_sfa, b.first.contiguous(), b.second.contiguous(), perm_d, perm_c, std::nullopt, "nk");
-        d.copy_(perm_d.permute({1, 0, 2}));
+} // namespace
+
+void einsum(const std::string& expr,
+            const torch::Tensor& a,
+            const torch::Tensor& b,
+            const torch::Tensor& d,
+            const std::optional<torch::Tensor>& c,
+            const bool& use_hipblaslt) {
+    LIGHTOP_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
+    LIGHTOP_HOST_ASSERT(b.scalar_type() == torch::kBFloat16);
+    LIGHTOP_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
+    if (c.has_value()) {
+        LIGHTOP_HOST_ASSERT(c->scalar_type() == torch::kFloat);
+        LIGHTOP_HOST_ASSERT(d.scalar_type() == torch::kFloat);
+    }
+
+    if (expr == "bmk,bnk->mn") {
+        (void)use_hipblaslt;
+        bmk_bnk_mn(a, b, d, c);
+    } else if (expr == "bhr,hdr->bhd") {
+        LIGHTOP_HOST_ASSERT(not c.has_value());
+        bhr_hdr_bhd(a, b, d);
     } else if (expr == "bhd,hdr->bhr") {
-        const auto perm_a = a.first.permute({1, 0, 2}).contiguous();
-        const auto perm_sfa = permute_scale_bh(a.second);
-        const auto perm_b = b.first.permute({0, 2, 1}).contiguous();
-        LIGHTOP_HOST_ASSERT(b.second.dim() == 2);
-        const auto perm_sfb = b.second.contiguous(); // [h, r] from cast_fp8_hdr_scale_hr
-        auto perm_d = d.permute({1, 0, 2}).contiguous();
-        const auto perm_c = c.has_value() ? std::make_optional(c.value().permute({1, 0, 2}).contiguous()) : std::nullopt;
-        fp8_bmm(perm_a, perm_sfa, perm_b, perm_sfb, perm_d, perm_c, std::nullopt, "nk");
-        d.copy_(perm_d.permute({1, 0, 2}));
-    } else if (expr == "bhd,bhr->hdr") {
-        const auto perm_a = a.first.permute({1, 2, 0}).contiguous();
-        const auto perm_b = b.first.permute({1, 2, 0}).contiguous();
-        LIGHTOP_HOST_ASSERT(a.second.dim() == 2 and b.second.dim() == 2);
-        const auto perm_sfa = a.second.contiguous(); // [h, d]
-        const auto perm_sfb = b.second.contiguous(); // [h, r]
-        fp8_bmm(perm_a, perm_sfa, perm_b, perm_sfb, d, c, std::nullopt, "mn");
+        LIGHTOP_HOST_ASSERT(not c.has_value());
+        bhd_hdr_bhr(a, b, d);
     } else {
         std::ostringstream oss;
         oss << "Unsupported einsum expression: " << expr;
@@ -350,16 +307,41 @@ static void fp8_einsum(const std::string& expr,
     }
 }
 
-void register_apis(pybind11::module_& m) {
-    namespace py = pybind11;
-    m.def("einsum", &einsum,
-          py::arg("expr"), py::arg("a"), py::arg("b"),
-          py::arg("d"), py::arg("c") = std::nullopt,
-          py::arg("use_hipblaslt") = true);
-    m.def("fp8_einsum", &fp8_einsum,
-          py::arg("expr"), py::arg("a"), py::arg("b"),
-          py::arg("d"), py::arg("c") = std::nullopt,
-          py::arg("recipe") = std::make_tuple(1, 128, 128));
+void fp8_einsum(const std::string& expr,
+                const std::pair<torch::Tensor, torch::Tensor>& a,
+                const std::pair<torch::Tensor, torch::Tensor>& b,
+                const torch::Tensor& d,
+                const std::optional<torch::Tensor>& c,
+                const std::tuple<int, int, int>& /*recipe*/) {
+    if (expr == "bhr,hdr->bhd") {
+        const auto perm_a = a.first.permute({1, 0, 2}).contiguous();
+        const auto perm_sfa = permute_scale_bh(a.second);
+        auto perm_d = d.permute({1, 0, 2}).contiguous();
+        const auto perm_c = c.has_value() ? std::make_optional(c.value().permute({1, 0, 2}).contiguous()) : std::nullopt;
+        fp8_bmm(perm_a, perm_sfa, b.first.contiguous(), b.second.contiguous(), perm_d, perm_c);
+        d.copy_(perm_d.permute({1, 0, 2}));
+    } else if (expr == "bhd,hdr->bhr") {
+        const auto perm_a = a.first.permute({1, 0, 2}).contiguous();
+        const auto perm_sfa = permute_scale_bh(a.second);
+        const auto perm_b = b.first.permute({0, 2, 1}).contiguous();
+        LIGHTOP_HOST_ASSERT(b.second.dim() == 2);
+        const auto perm_sfb = b.second.contiguous();
+        auto perm_d = d.permute({1, 0, 2}).contiguous();
+        const auto perm_c = c.has_value() ? std::make_optional(c.value().permute({1, 0, 2}).contiguous()) : std::nullopt;
+        fp8_bmm(perm_a, perm_sfa, perm_b, perm_sfb, perm_d, perm_c);
+        d.copy_(perm_d.permute({1, 0, 2}));
+    } else if (expr == "bhd,bhr->hdr") {
+        const auto perm_a = a.first.permute({1, 2, 0}).contiguous();
+        const auto perm_b = b.first.permute({1, 2, 0}).contiguous();
+        LIGHTOP_HOST_ASSERT(a.second.dim() == 2 and b.second.dim() == 2);
+        const auto perm_sfa = a.second.contiguous();
+        const auto perm_sfb = b.second.contiguous();
+        fp8_bmm(perm_a, perm_sfa, perm_b, perm_sfb, d, c);
+    } else {
+        std::ostringstream oss;
+        oss << "Unsupported einsum expression: " << expr;
+        LIGHTOP_HOST_UNREACHABLE(oss.str().c_str());
+    }
 }
 
 } // namespace deepgemm::einsum
