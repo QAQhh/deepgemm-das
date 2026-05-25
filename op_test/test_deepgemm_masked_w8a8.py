@@ -91,8 +91,8 @@ def deepgemm_masked_impl_w8a8_ep_benchmark(hidden_states, weight13, w13_scale, m
     if USE_LOW_LATENCY_MASKED:
         n_ll, k_ll, e_ll = weight13.size(1), hidden_states.size(2), len(masked_m)
         if not (
-            n_ll in (3072, 4096, 6144, 7168)
-            and k_ll in (1536, 2048, 3072, 6144, 7168)
+            n_ll in (2048, 3072, 4096, 6144, 7168)
+            and k_ll in (1024, 1536, 2048, 3072, 6144, 7168)
             and e_ll in (1, 16, 32, 64)
         ):
             raise ValueError(
