@@ -56,7 +56,10 @@ namespace DEEP_GEMM
 
 #define MOE_LL_K_SWITCH(k, ...) \
   [&] {                                                       \
-  if (k == 1536) {                                   \
+  if (k == 1024) {                                   \
+    constexpr static int K = 1024;                   \
+    return __VA_ARGS__();                                   \
+  } else if (k == 1536) {                                   \
     constexpr static int K = 1536;                   \
     return __VA_ARGS__();                                   \
   } else if (k == 2048) {                                   \
@@ -80,7 +83,10 @@ namespace DEEP_GEMM
 
 #define MOE_LL_N_SWITCH(n, ...) \
   [&] {                                                       \
-  if (n == 3072) {                                   \
+  if (n == 2048) {                                   \
+    constexpr static int N = 2048;                   \
+    return __VA_ARGS__();                                   \
+  } else if (n == 3072) {                                   \
     constexpr static int N = 3072;                   \
     return __VA_ARGS__();                                   \
   } else if (n == 4096) {                                   \

@@ -39,8 +39,8 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
     
     n_ll, k_ll, e_ll = weight.size(1), weight.size(2), weight.size(0)
     if not (
-        n_ll in (3072, 4096, 6144, 7168)
-        and k_ll in (1536, 2048, 3072, 6144, 7168)
+        n_ll in (2048, 3072, 4096, 6144, 7168)
+        and k_ll in (1024, 1536, 2048, 3072, 6144, 7168)
         and e_ll in (1, 16, 32, 64)
     ):
         raise ValueError(
