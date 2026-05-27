@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // MoE Marlin W8A8 GEMM2 prefill-down FP8 — TORCH_LIBRARY_FRAGMENT in ``deep_gemm`` namespace.
 //
-// Exposes MOE_W8A8_I8_PERCHANNEL_MARLIN_HIP_NT_PREFILL_DOWN_FP8 with the same MoE-routing
-// signature as ``moe_w8a8_marlin_decode_down_fp8`` / ``moe_w8a8_i8_marlin_prefill_down``.
+// Exposes MOE_W8A8_I8_PERCHANNEL_MARLIN_HIP_NT_PREFILL_DOWN_FP8 (MoE Marlin routing API).
 
 #include <torch/extension.h>
 #include <c10/core/DeviceGuard.h>
@@ -131,4 +130,5 @@ TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
       torch::kCUDA,
       &moe_marlin::moe_marlin_w8a8_gemm2_prefill_down_fp8);
 }
+
 
