@@ -144,4 +144,3 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
 
 if __name__ == "__main__":
     test_m_grouped_prefill_down_fp8_contiguous(acc_check=True)
-

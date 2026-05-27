@@ -5914,6 +5914,10 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_fp8(
 
 
 // ------------------------------------------------------------------------------------------------ gemm_decode_marlin_2 -------------------------------------------------------- //
+// kFromMIndices=true: sorted_token_ids_offset is interpreted as raw m_indices (sign bit
+// = pad marker, row index = clamp(load index, sorted_token_lens-1)). topk_weights is
+// assumed to be a constant 1.0f (factored out by the caller). Used by the contiguous
+// MOE GEMM that consumes m_indices directly.
 template<bool Is_store_A, 
     int A_prefetch_level, 
     int B_prefetch_level, 
@@ -5928,7 +5932,9 @@ template<bool Is_store_A,
     int GROUP_N,
     int GROUP_K,
     typename Element, 
-    typename ElementAccum = int32_t>                                                                                                            
+    typename ElementAccum = int32_t,
+    bool kFromMIndices = false,
+    int N_LOOP_NUM = 4>
 __forceinline__ __device__ void  gemm_nt_marlin_prefill_2_fp8(
     const Element* input_ptr, 
     const Element* weight_ptr, 
@@ -5957,13 +5963,13 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_2_fp8(
     int* tok_ids_store,
     int* token_index_store,
     float weight_dot_a_scale[WARP_M / 16][4],
-    float b_scale[4][(WARP_N / 16) ],
-    float tmp[4][WARP_M / 16][4][WARP_N / 16],
+    float b_scale[N_LOOP_NUM][(WARP_N / 16) ],
+    float tmp[N_LOOP_NUM][WARP_M / 16][4][WARP_N / 16],
     uint32_t real_topk
 
     ) {
 
-        constexpr int n_loop_num = 4;
+        constexpr int n_loop_num = N_LOOP_NUM;
         
     const int size_k = seqlen_A_stride;
 
@@ -6046,15 +6052,17 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_2_fp8(
     #pragma unroll
     for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
         for (int index = warp_id;index < MFMA_M / 4;index+=WARP_NUM){
-            // int sorted_token_idx = sorted_token_ids_offset[std::min(bidx * BLOCK_M + m_tile * MFMA_M + col_id + index*4, int(sorted_token_lens - 1))];
-            // g_row_A[m_tile] = (std::min(sorted_token_idx / top_k,  max_n_len_offset - 1)) * size_k + col_id * 16;
-            // sorted_token_ids_element = sorted_token_ids_offset[std::min(bidx * BLOCK_M + m_tile * MFMA_M + col_id + index*4, int(sorted_token_lens - 1))];
-            // inline_buffer_load_dword(sorted_token_ids_element, std::min(bidx * BLOCK_M + m_tile * MFMA_M + col_id + index*4, int(sorted_token_lens - 1)), g_sorted_token_ids_offset, 0);
-            // vmcnt_wait(0);
-            
-            int token_ids = sorted_token_ids_element[m_tile] & 0x00FFFFFF;
-            int topk_ids =  (sorted_token_ids_element[m_tile] & 0xFF000000) >> 24; 
-            int token_index = token_ids * real_topk /* top_k */ + topk_ids;
+            int token_index;
+            if constexpr (kFromMIndices) {
+                // sorted_token_ids_element[m_tile] currently holds raw m_indices[row].
+                // Row is the (clamped) load index — identity mapping in contiguous mode.
+                int row = std::min(bidx * BLOCK_M + m_tile * MFMA_M + col_id + index*4, int(sorted_token_lens - 1));
+                token_index = row;
+            } else {
+                int token_ids = sorted_token_ids_element[m_tile] & 0x00FFFFFF;
+                int topk_ids =  (sorted_token_ids_element[m_tile] & 0xFF000000) >> 24;
+                token_index = token_ids * real_topk /* top_k */ + topk_ids;
+            }
             g_row_A[m_tile] = (std::min(token_index,  max_n_len_offset - 1)) * size_k + row_id * 4 ;
             
         }
@@ -6195,6 +6203,25 @@ k_start_b = warp_k_id * WARP_K * size_n + kloop * (WARP_K * 2 ) * size_n;
 
 n_loop ++;
 
+{
+  #pragma unroll
+  for (int min_tile_m = 0; min_tile_m < WARP_M / 16 ; min_tile_m ++){
+    #pragma unroll
+    for (int i =0; i < 4; i++){
+      int it = (min_tile_m * 16 + i * 4 + col_id) / 4;
+      if constexpr (kFromMIndices) {
+        int row = bidx * BLOCK_M + min_tile_m * 16 + i * 4 + col_id;
+        tok_ids_store[it] = (sorted_token_ids_element_store[it] < 0) ? 1 : 0;
+        token_index_store[it] = row;
+      } else {
+        int token_ids_store = sorted_token_ids_element_store[it] & 0x00FFFFFF;
+        tok_ids_store[it] =  (sorted_token_ids_element_store[it] & 0xFF000000) >> 24;
+        token_index_store[it] = token_ids_store * real_topk + tok_ids_store[it];
+      }
+    }
+  }
+}
+
 // 主循环
 for(n_loop;n_loop < n_loop_num;n_loop++)
 {
@@ -6235,33 +6262,6 @@ for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
     }
 }
 __builtin_amdgcn_sched_barrier(0);
-
-   {
-
-  
-  // for (int col_id_tmp = col_id; col_id_tmp < BLOCK_SIZE_M; col_id_tmp += 4  ){
-  #pragma unroll
-  for (int min_tile_m = 0; min_tile_m < WARP_M / 16 ; min_tile_m ++){
-    #pragma unroll
-    for (int i =0; i < 4; i++){
-      int it = (min_tile_m * 16 + i * 4 + col_id) / 4;
-      // sorted_token_ids_element_store[it] = sorted_token_ids[std::min(bidx * BLOCK_SIZE_M+ col_id_tmp, int(sorted_token_lens - 1))];
-      int token_ids_store = sorted_token_ids_element_store[it] & 0x00FFFFFF;
-      tok_ids_store[it] =  (sorted_token_ids_element_store[it] & 0xFF000000) >> 24; 
-      // if(tok_ids_store[it] < 8){
-        token_index_store[it] = token_ids_store * real_topk + tok_ids_store[it];
-
-      // }
-      // else{
-      //   token_index_store[it] = size_m * 1; // 写入dummy内存
-      // }
-    //   token_index_store[it] =  tok_ids_store[it] < 8 ?   (token_ids_store * 8 + tok_ids_store[it]) : max_n_len_offset ;
-
-    }
-  }
-
-
-}
 
 __builtin_amdgcn_sched_barrier(0);
 vmcnt_only_wait( 3* ( WARP_N / MFMA_N ));
