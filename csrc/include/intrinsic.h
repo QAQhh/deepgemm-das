@@ -2,18 +2,8 @@
 #include "hip/hip_fp16.h"
 #include "hip/hip_bf16.h"
 #include "hip/hip_runtime.h"
-
-// DTK hipcc sets __AMDGCN__ on GPU targets; host g++ sets neither.
-#if defined(__HIP_DEVICE_COMPILE__) || defined(__AMDGCN__)
-#define DEEPGEMM_GPU_CODE 1
-#endif
 using bhalf_t = __hip_bfloat16;
 using half  = __half;
-// _Float16 is a GCC/Clang native half type used for AMDGPU vector attrs; it is not
-// available when this header is parsed by host-only C++ (e.g. torch extension build).
-#ifndef __FLT16_MANT_DIG__
-using _Float16 = half;
-#endif
 using BFloat16 = bhalf_t;
 using Float16 = half;
 using Int32 = int;
@@ -21,6 +11,16 @@ using Int16 = unsigned short;
 using Float32 = float;
 using f8_t = uint8_t;
 
+using half2_t = __attribute__((__vector_size__(2 * sizeof(_Float16)))) _Float16;
+using half4_t = __attribute__((__vector_size__(4 * sizeof(_Float16)))) _Float16;
+using half8_t = __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16;
+using v4bh    = __attribute__((__vector_size__(4 * sizeof(short)))) short;
+using floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
+using uintx4  = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
+using intx4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+using intx2 = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+using int8x16 = __attribute__((__vector_size__(16 * sizeof(int8_t)))) char;
+using floatx2 = __attribute__((__vector_size__(2 * sizeof(float)))) float;
 //fp8_e4m3 definitions
 struct alignas(1) Float8_e4m3_t{
     /// Data container
@@ -29,73 +29,34 @@ struct alignas(1) Float8_e4m3_t{
     __host__ __device__ Float8_e4m3_t(uint8_t value): data(value) {}
 };
 
-// Host-only C++ (e.g. torch extension .cpp built with g++) does not give subscriptable
-// GNU vector types from __vector_size__; device HIP compilation does.
-template <typename Element, size_t len>
-struct vec_host {
-    Element data[len];
-    __host__ __device__ Element& operator[](size_t i) { return data[i]; }
-    __host__ __device__ const Element& operator[](size_t i) const { return data[i]; }
-};
-
-#if defined(DEEPGEMM_GPU_CODE)
-#define DEEPGEMM_VEC_TYPE(Element, len) \
-    __attribute__((__vector_size__(len * sizeof(Element)))) Element
-#else
-#define DEEPGEMM_VEC_TYPE(Element, len) vec_host<Element, len>
-#endif
-
-using uint = uint32_t;
-
 template <typename Element, size_t len>
 struct vec {
-    using type = DEEPGEMM_VEC_TYPE(Element, len);
+    using type = __attribute__((__vector_size__(len * sizeof(Element)))) Element;
 };
 
 // 特化：为 __half 类型提供专门的实现
 template <size_t len>
 struct vec<__half, len> {
-#if defined(DEEPGEMM_GPU_CODE)
     using type = __attribute__((__vector_size__(len * sizeof(uint16_t)))) _Float16;
-#else
-    using type = vec_host<uint16_t, len>;
-#endif
 };
 
 // 特化：为 BFloat16 类型提供专门的实现
 template <size_t len>
 struct vec<BFloat16, len> {
-    using type = DEEPGEMM_VEC_TYPE(unsigned short, len);
+    using type = __attribute__((__vector_size__(len * sizeof(uint16_t)))) unsigned short;
 };
 
-// 特化：为 int8_t 类型提供专门的实现
+// 特化：为 BFloat16 类型提供专门的实现
 template <size_t len>
 struct vec<int8_t, len> {
-    using type = DEEPGEMM_VEC_TYPE(char, len);
+    using type = __attribute__((__vector_size__(len * sizeof(int8_t)))) char;
 };
 
 // 特化：为 int 类型提供专门的实现
 template <size_t len>
 struct vec<int, len> {
-    using type = DEEPGEMM_VEC_TYPE(int, len);
+    using type = __attribute__((__vector_size__(len * sizeof(int)))) int;
 };
-
-// 特化：为 uint32_t 类型提供专门的实现
-template <size_t len>
-struct vec<uint32_t, len> {
-    using type = DEEPGEMM_VEC_TYPE(uint32_t, len);
-};
-
-using half2_t = DEEPGEMM_VEC_TYPE(_Float16, 2);
-using half4_t = DEEPGEMM_VEC_TYPE(_Float16, 4);
-using half8_t = DEEPGEMM_VEC_TYPE(_Float16, 8);
-using v4bh    = DEEPGEMM_VEC_TYPE(short, 4);
-using floatx4 = DEEPGEMM_VEC_TYPE(float, 4);
-using uintx4  = DEEPGEMM_VEC_TYPE(uint32_t, 4);
-using intx4   = DEEPGEMM_VEC_TYPE(int, 4);
-using intx2   = DEEPGEMM_VEC_TYPE(int, 2);
-using int8x16 = DEEPGEMM_VEC_TYPE(char, 16);
-using floatx2 = DEEPGEMM_VEC_TYPE(float, 2);
 
 template <typename Element, size_t len>
 union union_vec{
@@ -115,11 +76,9 @@ union union_vec{
   vec<bhalf_t, 8>::type b8t_array[len * sizeof(Element) / 16];
 };
 
-#if defined(DEEPGEMM_GPU_CODE)
-
 template<const int kHeadDim, typename T>
-__device__ __forceinline__ typename vec<uint32_t, 4>::type tcp_cache_swizzle_func(const T* ptr) {
-    typename vec<uint32_t, 4>::type res;
+__device__ __forceinline__ typename vec<uint, 4>::type tcp_cache_swizzle_func(const T* ptr) {
+    typename vec<uint, 4>::type res;
     *(uint64_t*)&res = reinterpret_cast<uint64_t>(ptr); //res[0]放首地址信息
     if constexpr (kHeadDim == 196) {
         res[1] += 0x41800000; // 62 bit: cache swizzle;  48~61: Stride
@@ -311,7 +270,7 @@ __device__ __forceinline__ void cp_async4(float* smem_ptr, uintx4 global_addr, c
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装buffer_load_dword
 template<typename src_type=int8_t, typename dst_type=float, const int dword_count=1, const int auxilariy=0>
-__forceinline__ __device__ void builtin_buffer_load_dword_lds(src_type *const shared_addr, const typename vec<uint32_t,4>::type rsrc, const int &lds_offset, const int gvOffset_s, const int &gvOffset_v) {
+__forceinline__ __device__ void builtin_buffer_load_dword_lds(src_type *const shared_addr, const typename vec<uint,4>::type rsrc, const int &lds_offset, const int gvOffset_s, const int &gvOffset_v) {
     constexpr int bytes_per_element = sizeof(dst_type);
     dst_type *ptr = reinterpret_cast<dst_type*>(shared_addr) + lds_offset;
     __builtin_amdgcn_raw_buffer_load_lds(
@@ -622,9 +581,6 @@ __device__ typename vec<float, 4>::type mmac<bhalf_t>(const typename vec<bhalf_t
     #endif
     return v4f;
 }
-
-#endif // DEEPGEMM_GPU_CODE
-
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //float和e4m3互转
 #if !defined(__NVCC__)
@@ -949,11 +905,10 @@ __device__ __forceinline__ void GetBLockIdx(
     }
   }
 
-#if defined(DEEPGEMM_GPU_CODE)
 
 // bufferload函数
 template<typename src_type=int8_t, typename dst_type=float, const int dword_count=4, const int auxilariy=0>
-__forceinline__ __device__ void builtin_buffer_load_dword_lds4(src_type *const shared_addr, const typename vec<uint32_t,4>::type rsrc, const int &lds_offset, const int gvOffset_s, const int &gvOffset_v) {
+__forceinline__ __device__ void builtin_buffer_load_dword_lds4(src_type *const shared_addr, const typename vec<uint,4>::type rsrc, const int &lds_offset, const int gvOffset_s, const int &gvOffset_v) {
     constexpr int bytes_per_element = sizeof(dst_type);
     dst_type *ptr = reinterpret_cast<dst_type*>(shared_addr) + lds_offset;
     __builtin_amdgcn_raw_buffer_load_lds(
@@ -1041,5 +996,3 @@ __forceinline__ __device__ void builtin_buffer_load_dword_lds4(src_type *const s
         }\
     }\
 }
-
-#endif // DEEPGEMM_GPU_CODE

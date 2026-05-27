@@ -1,6 +1,6 @@
 # python3 op_test/test_einsum.py
 # python3 -m pytest op_test/test_einsum.py -v
-"""Einsum 测试（DCU / hipBLASLt），对齐 deepgemm.einsum / fp8_einsum。"""
+"""Einsum 测试：BF16 走 bmm，FP8 走 fp8_gemm。"""
 from __future__ import annotations
 
 import random
@@ -227,7 +227,7 @@ def test_bmk_bnk_mn_accuracy() -> None:
                 if dtype == torch.bfloat16:
                     ref_d = ref_d.to(torch.bfloat16)
 
-                einsum("bmk,bnk->mn", a, b, d, c=c, use_hipblaslt=False)
+                einsum("bmk,bnk->mn", a, b, d, c=c)
                 atol = 1e-5
                 diff = calc_diff(d, ref_d)
                 assert diff < atol, (
@@ -320,7 +320,7 @@ def run_bmk_bnk_mn_bench() -> None:
     a = torch.randn((s, m, k), dtype=torch.bfloat16, device=DEVICE)
     b = torch.randn((s, n, k), dtype=torch.bfloat16, device=DEVICE)
     d = torch.empty((m, n), dtype=torch.bfloat16, device=DEVICE)
-    t_ms = bench_ms(lambda: einsum("bmk,bnk->mn", a, b, d, use_hipblaslt=False))
+    t_ms = bench_ms(lambda: einsum("bmk,bnk->mn", a, b, d))
     t_s = t_ms * 1e-3
     print(
         f"  {t_ms:.0f} us | {2 * s * m * n * k / t_s / 1e12:.1f} TFLOPS | "
@@ -334,7 +334,7 @@ def run_bhr_hdr_bhd_bench() -> None:
     x = torch.randn((b, h, r), device=DEVICE, dtype=torch.bfloat16)
     y = torch.randn((h, d, r), device=DEVICE, dtype=torch.bfloat16)
     z = torch.empty((b, h, d), device=DEVICE, dtype=torch.bfloat16)
-    t_ms = bench_ms(lambda: einsum("bhr,hdr->bhd", x, y, z, use_hipblaslt=True))
+    t_ms = bench_ms(lambda: einsum("bhr,hdr->bhd", x, y, z))
     t_s = t_ms * 1e-3
     print(
         f"  b={b} h={h} r={r} d={d}: {t_ms:.0f} us | "

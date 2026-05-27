@@ -349,8 +349,10 @@ def get_extensions():
     extra_link_args = ['-ldl', '-lrocblas', '-lhipblaslt', '-lhipblas']
     
     op_files = glob.glob('./csrc/py_itfs_cu/*.cu') + glob.glob('./csrc/*.cpp')
+    _DISABLED_SRCS = ['deepgemm_ops.cpp', 'low_latency_grouped_gemm.cu']
     # hipify 产物 deepgemm_ops_hip.cpp 与 deepgemm_ops.cpp 均含 PYBIND11_MODULE，只编一份
-    op_files = [f for f in op_files if os.path.basename(f) != 'deepgemm_ops.cpp']
+    # 临时禁用：恢复编译时从集合中移除对应文件名
+    op_files = [f for f in op_files if os.path.basename(f) not in _DISABLED_SRCS]
     extension = CUDAExtension
     rocm_home=_find_rocm_home()
     include_dirs.append(rocm_home+'/hiprand/include')

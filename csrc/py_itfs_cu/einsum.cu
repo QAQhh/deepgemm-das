@@ -1,13 +1,4 @@
-#include <hip/hip_runtime.h>
-#include <hipblaslt/hipblaslt.h>
-
-#include <ATen/hip/HIPContext.h>
-#include <ATen/ops/einsum.h>
-
-#include <mutex>
 #include <sstream>
-#include <unordered_map>
-#include <vector>
 
 #include <torch/extension.h>
 
@@ -17,166 +8,10 @@
 #include "tensor_utils.h"
 
 namespace deepgemm::einsum {
-namespace detail {
-
-class HipBlasLtHandleManager {
-public:
-    static HipBlasLtHandleManager& instance() {
-        static HipBlasLtHandleManager mgr;
-        return mgr;
-    }
-
-    hipblasLtHandle_t getHandleForCurrentDevice() {
-        int dev = 0;
-        hipGetDevice(&dev);
-        std::call_once(*init_flags_[dev], [&]() {
-            const auto status = hipblasLtCreate(&handles_[dev]);
-            if (status != HIPBLAS_STATUS_SUCCESS) {
-                throw std::runtime_error("hipblasLtCreate failed");
-            }
-        });
-        return handles_[dev];
-    }
-
-private:
-    HipBlasLtHandleManager() {
-        int device_count = 0;
-        hipGetDeviceCount(&device_count);
-        handles_.resize(device_count);
-        init_flags_.resize(device_count);
-        for (int i = 0; i < device_count; ++i) {
-            init_flags_[i] = std::make_unique<std::once_flag>();
-        }
-    }
-
-    ~HipBlasLtHandleManager() {
-        for (auto& h : handles_) {
-            if (h != nullptr) {
-                hipblasLtDestroy(h);
-            }
-        }
-    }
-
-    std::vector<hipblasLtHandle_t> handles_;
-    std::vector<std::unique_ptr<std::once_flag>> init_flags_;
-};
-
-class BlasltMatmulDesc {
-public:
-    explicit BlasltMatmulDesc(hipblasComputeType_t compute_type, hipDataType scale_type) {
-        hipblasLtMatmulDescCreate(&desc_, compute_type, scale_type);
-    }
-
-    ~BlasltMatmulDesc() {
-        hipblasLtMatmulDescDestroy(desc_);
-    }
-
-    hipblasLtMatmulDesc_t get() const { return desc_; }
-
-private:
-    hipblasLtMatmulDesc_t desc_;
-};
-
-class BlasltMatmulDescManager {
-public:
-    static BlasltMatmulDesc& get(hipblasComputeType_t compute_type, hipDataType scale_type) {
-        static std::unordered_map<uint64_t, std::unique_ptr<BlasltMatmulDesc>> cache;
-        const uint64_t key = (static_cast<uint64_t>(compute_type) << 32) | static_cast<uint64_t>(scale_type);
-        if (cache.find(key) == cache.end()) {
-            cache[key] = std::make_unique<BlasltMatmulDesc>(compute_type, scale_type);
-        }
-        return *cache[key];
-    }
-};
-
-void hipblaslt_bf16_matmul(
-        const void* a_ptr, const void* b_ptr, void* d_ptr,
-        int64_t m, int64_t n, int64_t k,
-        int64_t batch,
-        int64_t stride_a, int64_t stride_b, int64_t stride_d,
-        hipblasOperation_t trans_a, hipblasOperation_t trans_b,
-        float alpha, float beta,
-        hipDataType dtype_d = HIP_R_16BF) {
-    hipblasLtHandle_t handle = HipBlasLtHandleManager::instance().getHandleForCurrentDevice();
-
-    const size_t a_row = trans_a == HIPBLAS_OP_N ? static_cast<size_t>(m) : static_cast<size_t>(k);
-    const size_t a_col = trans_a == HIPBLAS_OP_N ? static_cast<size_t>(k) : static_cast<size_t>(m);
-    const size_t b_row = trans_b == HIPBLAS_OP_N ? static_cast<size_t>(k) : static_cast<size_t>(n);
-    const size_t b_col = trans_b == HIPBLAS_OP_N ? static_cast<size_t>(n) : static_cast<size_t>(k);
-    const size_t lda = trans_a == HIPBLAS_OP_N ? static_cast<size_t>(m) : static_cast<size_t>(k);
-    const size_t ldb = trans_b == HIPBLAS_OP_N ? static_cast<size_t>(k) : static_cast<size_t>(n);
-    const size_t ldc = static_cast<size_t>(m);
-    const size_t ldd = static_cast<size_t>(m);
-
-    auto& desc = BlasltMatmulDescManager::get(HIPBLAS_COMPUTE_32F, HIP_R_32F);
-    hipblasLtMatmulDesc_t matmul_desc = desc.get();
-
-    hipblasLtMatrixLayout_t mat_a_layout = nullptr;
-    hipblasLtMatrixLayout_t mat_b_layout = nullptr;
-    hipblasLtMatrixLayout_t mat_c_layout = nullptr;
-    hipblasLtMatrixLayout_t output_layout = nullptr;
-    hipblasLtMatmulPreference_t pref = nullptr;
-
-    hipblasLtMatrixLayoutCreate(&mat_a_layout, HIP_R_16BF, a_row, a_col, lda);
-    hipblasLtMatrixLayoutCreate(&mat_b_layout, HIP_R_16BF, b_row, b_col, ldb);
-    hipblasLtMatrixLayoutCreate(&mat_c_layout, dtype_d, static_cast<size_t>(m), static_cast<size_t>(n), ldc);
-    hipblasLtMatrixLayoutCreate(&output_layout, dtype_d, static_cast<size_t>(m), static_cast<size_t>(n), ldd);
-
-    if (batch > 1) {
-        hipblasLtMatrixLayoutSetAttribute(mat_a_layout, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
-        hipblasLtMatrixLayoutSetAttribute(mat_a_layout, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_a, sizeof(stride_a));
-        hipblasLtMatrixLayoutSetAttribute(mat_b_layout, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
-        hipblasLtMatrixLayoutSetAttribute(mat_b_layout, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_b, sizeof(stride_b));
-        hipblasLtMatrixLayoutSetAttribute(mat_c_layout, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
-        hipblasLtMatrixLayoutSetAttribute(mat_c_layout, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_d, sizeof(stride_d));
-        hipblasLtMatrixLayoutSetAttribute(output_layout, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
-        hipblasLtMatrixLayoutSetAttribute(output_layout, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_d, sizeof(stride_d));
-    }
-
-    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
-    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
-
-    hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_DEFAULT;
-    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue));
-
-    hipblasLtMatmulHeuristicResult_t heuristic_result[1];
-    int returned_algo_count = 0;
-    int max_workspace_size = 0;
-    hipblasLtMatmulPreferenceCreate(&pref);
-    hipblasLtMatmulPreferenceSetAttribute(
-            pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_workspace_size, sizeof(max_workspace_size));
-    hipblasLtMatmulAlgoGetHeuristic(
-            handle, matmul_desc, mat_a_layout, mat_b_layout, mat_c_layout, output_layout,
-            pref, 1, heuristic_result, &returned_algo_count);
-
-    const float alpha_host = alpha;
-    const float beta_host = beta;
-    const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
-    hipblasLtMatmul(
-            handle, matmul_desc, &alpha_host,
-            a_ptr, mat_a_layout,
-            b_ptr, mat_b_layout,
-            &beta_host, d_ptr, mat_c_layout,
-            d_ptr, output_layout,
-            &heuristic_result[0].algo, nullptr, 0, stream);
-
-    hipblasLtMatrixLayoutDestroy(mat_a_layout);
-    hipblasLtMatrixLayoutDestroy(mat_b_layout);
-    hipblasLtMatrixLayoutDestroy(mat_c_layout);
-    hipblasLtMatrixLayoutDestroy(output_layout);
-    hipblasLtMatmulPreferenceDestroy(pref);
-}
-
-bool early_return(int m, int n, int k) {
-    return m == 0 || n == 0 || k == 0;
-}
-
-} // namespace detail
-
 namespace {
 
 bool early_return(int m, int n, int k) {
-    return detail::early_return(m, n, k);
+    return m == 0 || n == 0 || k == 0;
 }
 
 void bmk_bnk_mn(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
@@ -208,38 +43,44 @@ void bmk_bnk_mn(const torch::Tensor& a, const torch::Tensor& b, const torch::Ten
     }
 }
 
-void bhr_hdr_bhd(const torch::Tensor& A, const torch::Tensor& B, const torch::Tensor& D) {
-    const auto [b, h, r] = deepgemm::get_shape<3>(A);
-    const auto [h_, d, r_] = deepgemm::get_shape<3>(B);
-    const auto [b_, h__, d_] = deepgemm::get_shape<3>(D);
-    LIGHTOP_HOST_ASSERT(b == b_ and h == h_ and r == r_ and d == d_ and h == h__);
+// bhr,hdr->bhd: permute to head-major batch GEMM, then permute back.
+void bhr_hdr_bhd(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
+    const auto [b_sz, h, r] = deepgemm::get_shape<3>(a);
+    const auto [h_, d_sz, r_] = deepgemm::get_shape<3>(b);
+    const auto [b_, h__, d_] = deepgemm::get_shape<3>(d);
+    LIGHTOP_HOST_ASSERT(b_sz == b_ and h == h_ and r == r_ and d_sz == d_ and h == h__);
 
-    LIGHTOP_HOST_ASSERT(A.scalar_type() == torch::kBFloat16 and A.stride(2) == 1);
-    LIGHTOP_HOST_ASSERT(B.scalar_type() == torch::kBFloat16 and B.stride(2) == 1);
-    LIGHTOP_HOST_ASSERT(D.scalar_type() == torch::kBFloat16 and D.stride(2) == 1);
+    LIGHTOP_HOST_ASSERT(a.scalar_type() == torch::kBFloat16 and a.stride(2) == 1);
+    LIGHTOP_HOST_ASSERT(b.scalar_type() == torch::kBFloat16 and b.stride(2) == 1);
+    LIGHTOP_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 and d.stride(2) == 1);
 
-    if (early_return(b, d, r)) {
+    if (early_return(b_sz, d_sz, r)) {
         return;
     }
 
-    D.copy_(at::einsum("bhr,hdr->bhd", {A, B}));
+    const auto a_hbr = a.permute({1, 0, 2}).contiguous();
+    const auto out_hbd = at::bmm(a_hbr, b.transpose(-1, -2));
+    d.copy_(out_hbd.permute({1, 0, 2}));
 }
 
-void bhd_hdr_bhr(const torch::Tensor& A, const torch::Tensor& B, const torch::Tensor& D) {
-    const auto [b, h, d] = deepgemm::get_shape<3>(A);
-    const auto [h_, d_, r] = deepgemm::get_shape<3>(B);
-    const auto [b_, h__, r_] = deepgemm::get_shape<3>(D);
-    LIGHTOP_HOST_ASSERT(b == b_ and h == h_ and r == r_ and d == d_ and h == h__);
+// bhd,hdr->bhr
+void bhd_hdr_bhr(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
+    const auto [b_sz, h, d_sz] = deepgemm::get_shape<3>(a);
+    const auto [h_, d_, r] = deepgemm::get_shape<3>(b);
+    const auto [b_, h__, r_] = deepgemm::get_shape<3>(d);
+    LIGHTOP_HOST_ASSERT(b_sz == b_ and h == h_ and r == r_ and d_sz == d_ and h == h__);
 
-    LIGHTOP_HOST_ASSERT(A.scalar_type() == torch::kBFloat16 and A.stride(2) == 1);
-    LIGHTOP_HOST_ASSERT(B.scalar_type() == torch::kBFloat16 and B.stride(2) == 1);
-    LIGHTOP_HOST_ASSERT(D.scalar_type() == torch::kBFloat16 and D.stride(2) == 1);
+    LIGHTOP_HOST_ASSERT(a.scalar_type() == torch::kBFloat16 and a.stride(2) == 1);
+    LIGHTOP_HOST_ASSERT(b.scalar_type() == torch::kBFloat16 and b.stride(2) == 1);
+    LIGHTOP_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 and d.stride(2) == 1);
 
-    if (early_return(b, r, d)) {
+    if (early_return(b_sz, r, d_sz)) {
         return;
     }
 
-    D.copy_(at::einsum("bhd,hdr->bhr", {A, B}));
+    const auto a_hbd = a.permute({1, 0, 2}).contiguous();
+    const auto out_hbr = at::bmm(a_hbd, b);
+    d.copy_(out_hbr.permute({1, 0, 2}));
 }
 
 void fp8_bmm(const torch::Tensor& a, const torch::Tensor& sfa,
@@ -281,8 +122,7 @@ void einsum(const std::string& expr,
             const torch::Tensor& a,
             const torch::Tensor& b,
             const torch::Tensor& d,
-            const std::optional<torch::Tensor>& c,
-            const bool& use_hipblaslt) {
+            const std::optional<torch::Tensor>& c) {
     LIGHTOP_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
     LIGHTOP_HOST_ASSERT(b.scalar_type() == torch::kBFloat16);
     LIGHTOP_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
@@ -292,7 +132,6 @@ void einsum(const std::string& expr,
     }
 
     if (expr == "bmk,bnk->mn") {
-        (void)use_hipblaslt;
         bmk_bnk_mn(a, b, d, c);
     } else if (expr == "bhr,hdr->bhd") {
         LIGHTOP_HOST_ASSERT(not c.has_value());

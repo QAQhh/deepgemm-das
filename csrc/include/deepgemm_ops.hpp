@@ -124,8 +124,7 @@
 #define EINSUM_PYBIND \
     m.def("einsum", &deepgemm::einsum::einsum, "einsum", \
         py::arg("expr"), py::arg("a"), py::arg("b"), \
-        py::arg("d"), py::arg("c") = py::none(), \
-        py::arg("use_hipblaslt") = true); \
+        py::arg("d"), py::arg("c") = py::none()); \
     m.def("fp8_einsum", &deepgemm::einsum::fp8_einsum, "fp8_einsum", \
         py::arg("expr"), py::arg("a"), py::arg("b"), \
         py::arg("d"), py::arg("c") = py::none(), \
