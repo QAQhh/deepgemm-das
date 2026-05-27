@@ -46,7 +46,6 @@ __forceinline__ __device__ int inline_min_max(int source){
     return max<int>(min_value, min<int>(max_value, source));
 }
 
-
 template <typename T>
 __device__ __host__ T ceil_div(T a, T b) {
     return (a + b - 1) / b;
@@ -93,25 +92,6 @@ __device__  __forceinline__ void st_shared(const T* ptr, T val) {
     return *ptr = val;
 }
 
-// Tensor utils
-template <int N>
-static auto get_shape(const torch::Tensor& t) {
-    return [&t] <size_t... Is> (std::index_sequence<Is...>) {
-        return std::make_tuple(static_cast<int>(t.sizes()[Is])...);
-    }(std::make_index_sequence<N>());
-}
+} // namespace deepgemm
 
-static void major_check(const torch::Tensor& t) {
-    const auto dim = t.dim();
-    LIGHTOP_HOST_ASSERT(dim == 2 or dim == 3);
-    if (dim == 3) 
-        LIGHTOP_HOST_ASSERT(t.stride(0) == t.size(-2) * t.size(-1));
-    LIGHTOP_HOST_ASSERT(t.stride(-2) == 1 or t.stride(-1) == 1);
-}
-
-static void check_major_type_cd(const torch::Tensor& t) {
-    major_check(t);
-    LIGHTOP_HOST_ASSERT(t.stride(-1) == 1);
-}
-
-} // namespace `deepgemm`
+#include "tensor_utils.h"
