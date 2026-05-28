@@ -107,20 +107,19 @@ __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
   g_output = output + output_offset;
 
   // Pre-load per-row m_indices into the same register array the inner GEMM
-  // expects (sorted_token_ids_element_store). Kept the swizzled buffer-load so
-  // the compiler's vmcnt scheduling matches the marlin path exactly.
+  // expects (sorted_token_ids_element_store). Use normal scalar loads here to
+  // isolate whether the swizzled buffer-load path causes intermittent faults.
   constexpr int store_size = WARP_M / 4;
   int token_index_store[store_size];
   int tok_ids_store[store_size];
   int32_t sorted_token_ids_element_store[store_size];
-  auto g_m_indices_offset = tcp_cache_swizzle_func_no<64, int32_t>(m_indices);
 
   {
     for(int min_tile_m = 0 ; min_tile_m < WARP_M / mfma_m; min_tile_m ++){
       for(int i = 0; i < 4 ; i++){
         int m_idx = min_tile_m * 16 + i * 4 + col_id;
         int it = m_idx / 4;
-        inline_buffer_load_dword(sorted_token_ids_element_store[it], m_idx, g_m_indices_offset, bidx * BLOCK_SIZE_M);
+        sorted_token_ids_element_store[it] = m_indices[bidx * BLOCK_SIZE_M + m_idx];
       }
     }
   }

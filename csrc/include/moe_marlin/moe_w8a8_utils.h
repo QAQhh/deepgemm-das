@@ -6016,7 +6016,12 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_2_fp8(
             // int sorted_token_idx = sorted_token_ids_offset[std::min(bidx * BLOCK_M + m_tile * MFMA_M + col_id + index*4, int(sorted_token_lens - 1))];
             // g_row_A[m_tile] = (std::min(sorted_token_idx / top_k,  max_n_len_offset - 1)) * size_k + col_id * 16;
             // sorted_token_ids_element[m_tile] = sorted_token_ids_offset[std::min(bidx * BLOCK_M + m_tile * MFMA_M + col_id + index*4, int(sorted_token_lens - 1))];
-            inline_buffer_load_dword(sorted_token_ids_element[m_tile], std::min(bidx * BLOCK_M + m_tile * MFMA_M + col_id + index*4, int(sorted_token_lens - 1)), g_sorted_token_ids_offset, 0);
+            const int load_idx = std::min(bidx * BLOCK_M + m_tile * MFMA_M + col_id + index*4, int(sorted_token_lens - 1));
+            if constexpr (kFromMIndices) {
+                sorted_token_ids_element[m_tile] = sorted_token_ids_offset[load_idx];
+            } else {
+                inline_buffer_load_dword(sorted_token_ids_element[m_tile], load_idx, g_sorted_token_ids_offset, 0);
+            }
             // vmcnt_wait(0);
             
             // int token_ids = sorted_token_ids_element & 0x00FFFFFF;
