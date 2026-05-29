@@ -84,6 +84,108 @@ def get_deepgemm_groupgemm_w8a8_config(
     return config, status
 
 
+def _lookup_size_config(config_infos: dict[str, Any], key: str, m: int) -> tuple[dict[str, Any], bool]:
+    if key not in config_infos:
+        return {}, False
+
+    config_info = config_infos[key]
+    int_keys = []
+    for raw_key in config_info.keys():
+        try:
+            int_keys.append(int(raw_key))
+        except (TypeError, ValueError):
+            continue
+    if not int_keys:
+        return {}, False
+
+    # Prefer the smallest tuned M that covers the requested size; otherwise use
+    # the closest tuned point so large shapes can still reuse the nearest result.
+    greater_numbers = [num for num in int_keys if num >= m]
+    selected_m = min(greater_numbers) if greater_numbers else min(
+        int_keys, key=lambda token: abs(token - m)
+    )
+    config = config_info.get(str(selected_m), {})
+    return config, bool(config)
+
+
+@functools.lru_cache
+def get_deepgemm_contiguous_fp8_config(
+    M: int,
+    N: int,
+    K: int,
+    device_name: str,
+    num_cus: int,
+    dtype: Optional[str] = "bfloat16",
+) -> tuple[dict[str, Any], bool]:
+    """
+    获取 contiguous FP8 grouped GEMM 的 size-aware 配置。
+
+    JSON 格式与 masked tune 配置保持一致:
+    {
+        "N_K": {
+            "M": {"MODE": 64, "N_LOOP_NUM": 2}
+        }
+    }
+    可以通过 DEEPGEMM_CONTIGUOUS_FP8_CONFIG 指向自定义配置文件。
+    """
+    del dtype
+
+    config_file_path = os.environ.get("DEEPGEMM_CONTIGUOUS_FP8_CONFIG")
+    if not config_file_path:
+        gfx_version = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        config_file_name = (
+            f"DEEPGEMM_CONTIGUOUS_FP8_{N}_{K}_{gfx_version.upper()}_CU{num_cus}.json"
+        )
+        config_file_path = os.path.join(
+            os.path.dirname(os.path.realpath(__file__)), "configs", config_file_name
+        )
+
+    try:
+        with open(config_file_path, "r") as file:
+            config_infos = json.load(file)
+    except FileNotFoundError:
+        return {}, False
+
+    key = f"{N}_{K}"
+    config, status = _lookup_size_config(config_infos, key, M)
+    if status:
+        return config, True
+
+    # Also allow a flatter file layout keyed only by M for quick experiments.
+    config, status = _lookup_size_config(config_infos, "default", M)
+    return config, status
+
+
+def save_deepgemm_contiguous_fp8_config(
+    config: dict[str, Any],
+    M: int,
+    N: int,
+    K: int,
+    num_cus: int,
+) -> None:
+    """保存 contiguous FP8 grouped GEMM tune 结果。"""
+    gfx_version = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    config_file_name = f"DEEPGEMM_CONTIGUOUS_FP8_{N}_{K}_{gfx_version.upper()}_CU{num_cus}.json"
+    configs_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "configs")
+    os.makedirs(configs_dir, exist_ok=True)
+    config_file_path = os.path.join(configs_dir, config_file_name)
+
+    try:
+        with open(config_file_path, "r") as file:
+            config_infos = json.load(file)
+    except FileNotFoundError:
+        config_infos = {}
+
+    key = f"{N}_{K}"
+    config_infos.setdefault(key, {})
+    config_infos[key][str(M)] = config
+
+    with open(config_file_path, "w") as file:
+        json.dump(config_infos, file, indent=4)
+
+    print(f"Config saved to {config_file_path}")
+
+
 def get_all_groupgemm_modes() -> list[int]:
     """
     获取所有可用的 groupgemm mode 列表

@@ -4,7 +4,7 @@
 // side routing build).
 //
 // Exposes deep_gemm::m_grouped_fp8_gemm_nt_contiguous_marlin
-//   mode       : 1000/32 -> BM=32, 64 -> BM=64, 128 -> BM=128
+//   mode       : 0 -> auto by M, 1000/32 -> BM=32, 64 -> BM=64, 128 -> BM=128
 //   n_loop_num : 0 = auto-pick largest valid in {4,2,1}; else must be 4/2/1
 
 #include <torch/extension.h>
@@ -28,7 +28,17 @@ const char* as_char_ptr(const torch::Tensor& t) {
   return reinterpret_cast<const char*>(t.data_ptr());
 }
 
-int resolve_block_m(int64_t mode) {
+int pick_block_m(int size_m, int64_t mode) {
+  if (mode == 0) {
+    if (size_m % 64 == 0) {
+      return 64;
+    }
+    if (size_m % 32 == 0) {
+      return 32;
+    }
+    TORCH_CHECK(false, "m_grouped_fp8_gemm_nt_contiguous_marlin: size_m=", size_m,
+                " is not divisible by 32/64/128 for auto BLOCK_M");
+  }
   if (mode == 64) {
     return 64;
   }
@@ -39,7 +49,7 @@ int resolve_block_m(int64_t mode) {
     return 32;
   }
   TORCH_CHECK(false, "m_grouped_fp8_gemm_nt_contiguous_marlin: unsupported mode ", mode,
-              " (use 1000/32, 64, or 128)");
+              " (use 0/auto, 1000/32, 64, or 128)");
 }
 
 bool is_valid_n_loop(int size_n, int n_loop_num) {
@@ -131,7 +141,7 @@ torch::Tensor m_grouped_fp8_gemm_nt_contiguous_marlin(
   const int size_k = static_cast<int>(input.size(1));
   const int size_n = static_cast<int>(output.size(-1));
 
-  const int block_m = resolve_block_m(mode);
+  const int block_m = pick_block_m(size_m, mode);
   const int resolved_n_loop = pick_n_loop_num(size_n, n_loop_num);
 
   TORCH_CHECK(size_m % block_m == 0,

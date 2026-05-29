@@ -3,7 +3,11 @@ import random
 import torch
 import triton
 
-from deepgemm import m_grouped_fp8_gemm_nt_contiguous, op
+from deepgemm import (
+    get_m_grouped_fp8_contiguous_config,
+    m_grouped_fp8_gemm_nt_contiguous,
+    op,
+)
 from deepgemm.m_group_gemm import pack_int8_weight_enk_to_w6_low_latency
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
 
@@ -47,6 +51,8 @@ def check_fp8_precision(
 def generate_m_grouped_contiguous(num_groups: int, expected_m_per_group: int, n: int, k: int):
     # actual_ms = [int(expected_m_per_group * random.uniform(0.7, 1.3)) for _ in range(num_groups)]
     actual_ms = [int(expected_m_per_group* 1)  for _ in range(num_groups)]
+    # actual_ms = [61, 65, 58, 73, 80, 67, 62, 77, 54, 71, 76, 55, 57, 74, 62, 59, 57, 46, 52, 54, 70, 48, 55, 47, 52, 74, 77, 47, 79, 50, 78, 51]
+
 
     aligned_ms = [align(actual_m, 256) for actual_m in actual_ms]
     m = sum(aligned_ms)
@@ -81,8 +87,12 @@ def _print_bench(label, m, n, k, elapsed_us):
 def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
     num_groups = 32
     expected_m_per_group_list = [ 64,128,256,512,1024]
-    n_list = [2048]
-    k_list = [4096]
+    n_list = [512, 1024 , 2048]
+    k_list = [128, 4096]
+    # num_groups = 4
+    # expected_m_per_group_list = [64, 128]
+    # n_list = [512, 1024]
+    # k_list = [128, 1024]
     # num_groups = 16
     # expected_m_per_group_list = [64, 512 , 8192]
     # n_list = [128,1024,2048]
@@ -99,8 +109,10 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
                 b_f8, b_scale = b
                 b_packed = [pack_int8_weight_enk_to_w6_low_latency(b_f8), b_scale]
                 w_asm = weight8bit_nt_kpack2_marlin(b_f8)
+                config = get_m_grouped_fp8_contiguous_config(m, n)
+                print(f"selected HIP config: MODE={config['MODE']} N_LOOP_NUM={config['N_LOOP_NUM']}")
 
-                m_grouped_fp8_gemm_nt_contiguous(a, b_packed, d, m_indices)
+                m_grouped_fp8_gemm_nt_contiguous(a, b_packed, d, m_indices, config=config)
                 op.m_grouped_fp8_gemm_nt_contiguous(
                     a_f8, w_asm, ref_d, a_scale, b_scale, m_indices, 1000
                 )
@@ -115,7 +127,9 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
                         print("FP8 精度检查合格（HIP vs ASM）！！！")
 
                 elapsed_hip = triton.testing.do_bench(
-                    lambda: m_grouped_fp8_gemm_nt_contiguous(a, b_packed, d, m_indices),
+                    lambda: m_grouped_fp8_gemm_nt_contiguous(
+                        a, b_packed, d, m_indices, config=config
+                    ),
                     quantiles=None,
                     return_mode="mean",
                 ) * 1000
@@ -128,8 +142,8 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
                 ) * 1000
                 _print_bench("deepGemm HIP contiguous FP8", m, n, k, elapsed_hip)
                 _print_bench("deepGemm ASM contiguous FP8", m, n, k, elapsed_asm)
-                ratio = elapsed_hip / elapsed_asm if elapsed_asm > 0 else float("inf")
-                print(f"HIP/ASM 耗时比: {ratio:.2f}x\n")
+                ratio = elapsed_asm / elapsed_hip   if elapsed_asm > 0 else float("inf")
+                print(f"HIP/ASM 性能比: {ratio:.2f}x\n")
 
 
 if __name__ == "__main__":

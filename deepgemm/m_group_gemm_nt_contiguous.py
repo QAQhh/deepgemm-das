@@ -5,22 +5,28 @@ from . import op
 _MARLIN_PREFILL_DOWN_BLOCK_M = 32
 _MARLIN_CONTIG_BLOCK_N = 128
 _DEFAULT_FP8_CONTIG_CONFIG = {"MODE": 64, "N_LOOP_NUM": 2}
+_LARGE_M_FP8_CONTIG_CONFIG = {"MODE": 64, "N_LOOP_NUM": 4}
+_FP8_CONTIG_NLOOP4_M_THRESHOLD = 8192 + 4096
+_VALID_FP8_CONTIG_BLOCK_M = (32, 64, 128)
 
 
 def _resolve_n_loop_num(size_n: int, requested: int) -> int:
     """Resolve n_loop_num for marlin contig FP8 GEMM.
 
-    ``N_LOOP_NUM=0`` delegates to the C++ auto picker (largest in {4,2,1}).
-    Otherwise use ``requested`` when ``N % (128 * requested) == 0``; if not,
-    fall back to the largest valid value not exceeding ``requested``, then any
-    valid value (e.g. default 2 -> 1 when N=128).
+    ``N_LOOP_NUM=0`` picks the largest valid value in {4,2,1}. Otherwise use
+    ``requested`` when ``N % (128 * requested) == 0``; if not, fall back to the
+    largest valid value not exceeding ``requested``, then any valid value
+    (e.g. default 2 -> 1 when N=128).
     """
-    if requested == 0:
-        return 0
     if requested not in (1, 2, 4):
-        raise ValueError(f"N_LOOP_NUM must be 0 (auto), 1, 2, or 4; got {requested}")
+        if requested != 0:
+            raise ValueError(f"N_LOOP_NUM must be 0 (auto), 1, 2, or 4; got {requested}")
     block_n = _MARLIN_CONTIG_BLOCK_N
-    if size_n % (block_n * requested) == 0:
+    if requested == 0:
+        for candidate in (4, 2, 1):
+            if size_n % (block_n * candidate) == 0:
+                return candidate
+    elif size_n % (block_n * requested) == 0:
         return requested
     for candidate in (4, 2, 1):
         if candidate <= requested and size_n % (block_n * candidate) == 0:
@@ -32,6 +38,45 @@ def _resolve_n_loop_num(size_n: int, requested: int) -> int:
         f"size_n={size_n} is not divisible by any of "
         f"{block_n * 4}, {block_n * 2}, or {block_n}"
     )
+
+
+def _normalize_fp8_contig_mode(mode: Any) -> int:
+    if isinstance(mode, str):
+        if mode.lower() != "auto":
+            raise ValueError(f"MODE must be 0/auto, 1000/32, 64, or 128; got {mode}")
+        return 0
+    return int(mode)
+
+
+def _resolve_block_m(size_m: int, requested: Any) -> int:
+    mode = _normalize_fp8_contig_mode(requested)
+    if mode == 0:
+        if size_m % 64 == 0:
+            return 64
+        if size_m % 32 == 0:
+            return 32
+        raise ValueError(f"size_m={size_m} is not divisible by 32/64/128")
+    if mode == 1000:
+        return 32
+    if mode in _VALID_FP8_CONTIG_BLOCK_M:
+        return mode
+    raise ValueError(f"MODE must be 0/auto, 1000/32, 64, or 128; got {requested}")
+
+
+def get_m_grouped_fp8_contiguous_config(size_m: int, size_n: int) -> Dict[str, int]:
+    """Return the size-aware marlin contiguous FP8 config used by the wrapper."""
+    size_m = int(size_m)
+    size_n = int(size_n)
+    config = (
+        _LARGE_M_FP8_CONTIG_CONFIG
+        if size_m > _FP8_CONTIG_NLOOP4_M_THRESHOLD
+        else _DEFAULT_FP8_CONTIG_CONFIG
+    )
+    block_m = _resolve_block_m(size_m, config.get("MODE", _DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
+    n_loop_num = _resolve_n_loop_num(
+        size_n, int(config.get("N_LOOP_NUM", _DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
+    )
+    return {"MODE": block_m, "N_LOOP_NUM": n_loop_num}
 
 
 def m_grouped_i8_gemm_nt_contiguous(
@@ -70,15 +115,16 @@ def m_grouped_fp8_gemm_nt_contiguous(
     m_indices: torch.Tensor,
     config: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
-    if config is None:
-        config = _DEFAULT_FP8_CONTIG_CONFIG
-    mode = config["MODE"]
-    # N_LOOP_NUM: 0 = auto-pick largest valid in {4, 2, 1}; else force 4/2/1.
-    requested_n_loop = int(config.get("N_LOOP_NUM", _DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
-    size_n = int(output.size(-1))
-    n_loop_num = _resolve_n_loop_num(size_n, requested_n_loop)
     input, a_scale = a
     b_qweight, b_scale = b
+    size_m = int(input.size(0))
+    size_n = int(output.size(-1))
+    if config is None:
+        config = get_m_grouped_fp8_contiguous_config(size_m, size_n)
+    mode = _resolve_block_m(size_m, config.get("MODE", _DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
+    # N_LOOP_NUM: 0 = auto-pick largest valid in {4, 2, 1}; else prefer 4/2/1.
+    requested_n_loop = int(config.get("N_LOOP_NUM", _DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
+    n_loop_num = _resolve_n_loop_num(size_n, requested_n_loop)
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
     torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous_marlin(
