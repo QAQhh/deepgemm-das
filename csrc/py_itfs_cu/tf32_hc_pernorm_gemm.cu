@@ -375,11 +375,6 @@ void tf32_hc_pernorm_gemm_impl(const torch::Tensor& a,
     dim3 gridDim(num_splits * ceil_div(m, block_m), 1, 1);
     dim3 blockDim(WARP_NUM * 64, 1, 1);
 
-    printf("m: %d, n: %d, k: %d, num_splits: %d\n", m, n, k, num_splits);
-    printf("block_m: %d, block_k: %d, block_n: %d, WARP_M: %d, WARP_N: %d, WARP_K: %d, WARP_NUM: %d\n", block_m, block_k, block_n, WARP_M, block_n, WARP_K, WARP_NUM);
-    printf("smem_size: %d\n", smem_size);
-    printf("num_stage: %d\n", num_stage);
-    printf("a_ptr: %p, b_ptr: %p, d_ptr: %p, sqr_sum_ptr: %p\n", a.data_ptr<c10::BFloat16>(), b.data_ptr<float>(), d.data_ptr<float>(), sqr_sum.data_ptr<float>());
     if (n <= 16)
       tf32_hc_pernorm_gemm_kernel<block_m, block_k, 16, WARP_M, 16, WARP_K, WARP_NUM, 1>
       <<<gridDim, blockDim, smem_size, stream>>>(
