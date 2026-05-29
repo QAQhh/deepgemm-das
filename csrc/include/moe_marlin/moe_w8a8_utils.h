@@ -6337,24 +6337,24 @@ for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
 }
 
 
-#pragma unroll
-    for(int min_tile_m =0 ; min_tile_m < (WARP_M / MFMA_M) ; min_tile_m ++){
-        #pragma unroll
-        for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
-          #pragma unroll
-          for(int it =0; it < 2 ;it++){
+// #pragma unroll
+//     for(int min_tile_m =0 ; min_tile_m < (WARP_M / MFMA_M) ; min_tile_m ++){
+//         #pragma unroll
+//         for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
+//           #pragma unroll
+//           for(int it =0; it < 2 ;it++){
           
-            const int tile_idx = min_tile_m * (WARP_N / MFMA_N) + min_tile_n * 2 + it;
-            #pragma unroll
-            for(int reg_id =0; reg_id < 4 ; reg_id ++){
-                tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = C_reg[n_loop][tile_idx][reg_id] * weight_dot_a_scale[min_tile_m][reg_id] * b_scale[n_loop][min_tile_n * 2 + it];
-            //   value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = b32_to_b16<ElementAccum> (tmp);
-            }
+//             const int tile_idx = min_tile_m * (WARP_N / MFMA_N) + min_tile_n * 2 + it;
+//             #pragma unroll
+//             for(int reg_id =0; reg_id < 4 ; reg_id ++){
+//                 tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = C_reg[n_loop][tile_idx][reg_id] * weight_dot_a_scale[min_tile_m][reg_id] * b_scale[n_loop][min_tile_n * 2 + it];
+//             //   value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = b32_to_b16<ElementAccum> (tmp);
+//             }
               
-          }
+//           }
           
-        }
-    }
+//         }
+//     }
 
     
 __builtin_amdgcn_sched_barrier(0);
@@ -6433,24 +6433,24 @@ for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
 
 
 
-    #pragma unroll
-    for(int min_tile_m =0 ; min_tile_m < (WARP_M / MFMA_M) ; min_tile_m ++){
-        #pragma unroll
-        for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
-          #pragma unroll
-          for(int it =0; it < 2 ;it++){
+    // #pragma unroll
+    // for(int min_tile_m =0 ; min_tile_m < (WARP_M / MFMA_M) ; min_tile_m ++){
+    //     #pragma unroll
+    //     for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
+    //       #pragma unroll
+    //       for(int it =0; it < 2 ;it++){
           
-            const int tile_idx = min_tile_m * (WARP_N / MFMA_N) + min_tile_n * 2 + it;
-            #pragma unroll
-            for(int reg_id =0; reg_id < 4 ; reg_id ++){
-              tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = C_reg[n_loop][tile_idx][reg_id] * weight_dot_a_scale[min_tile_m][reg_id] * b_scale[n_loop][min_tile_n * 2 + it];
-            //   value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = b32_to_b16<ElementAccum> ( tmp);
-            }
+    //         const int tile_idx = min_tile_m * (WARP_N / MFMA_N) + min_tile_n * 2 + it;
+    //         #pragma unroll
+    //         for(int reg_id =0; reg_id < 4 ; reg_id ++){
+    //           tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = C_reg[n_loop][tile_idx][reg_id] * weight_dot_a_scale[min_tile_m][reg_id] * b_scale[n_loop][min_tile_n * 2 + it];
+    //         //   value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = b32_to_b16<ElementAccum> ( tmp);
+    //         }
               
-          }
+    //       }
           
-        }
-    }
+    //     }
+    // }
 
 __builtin_amdgcn_sched_barrier(0);
 vmcnt_wait(0);
@@ -6593,24 +6593,24 @@ __builtin_amdgcn_sched_barrier(0);
 
 
 
-#pragma unroll
-    for(int min_tile_m =0 ; min_tile_m < (WARP_M / MFMA_M) ; min_tile_m ++){
-        #pragma unroll
-        for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
-          #pragma unroll
-          for(int it =0; it < 2 ;it++){
+// #pragma unroll
+//     for(int min_tile_m =0 ; min_tile_m < (WARP_M / MFMA_M) ; min_tile_m ++){
+//         #pragma unroll
+//         for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
+//           #pragma unroll
+//           for(int it =0; it < 2 ;it++){
           
-            const int tile_idx = min_tile_m * (WARP_N / MFMA_N) + min_tile_n * 2 + it;
-            #pragma unroll
-            for(int reg_id =0; reg_id < 4 ; reg_id ++){
-                tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = C_reg[n_loop][tile_idx][reg_id] * weight_dot_a_scale[min_tile_m][reg_id] * b_scale[n_loop][min_tile_n * 2 + it];
-            //   value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = b32_to_b16<ElementAccum> (tmp);
-            }
+//             const int tile_idx = min_tile_m * (WARP_N / MFMA_N) + min_tile_n * 2 + it;
+//             #pragma unroll
+//             for(int reg_id =0; reg_id < 4 ; reg_id ++){
+//                 tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = C_reg[n_loop][tile_idx][reg_id] * weight_dot_a_scale[min_tile_m][reg_id] * b_scale[n_loop][min_tile_n * 2 + it];
+//             //   value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = b32_to_b16<ElementAccum> (tmp);
+//             }
               
-          }
+//           }
           
-        }
-    }
+//         }
+//     }
 
     
 __builtin_amdgcn_sched_barrier(0);
@@ -6654,24 +6654,24 @@ for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
         }
     }
 }
-#pragma unroll
-    for(int min_tile_m =0 ; min_tile_m < (WARP_M / MFMA_M) ; min_tile_m ++){
-        #pragma unroll
-        for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
-          #pragma unroll
-          for(int it =0; it < 2 ;it++){
+// #pragma unroll
+//     for(int min_tile_m =0 ; min_tile_m < (WARP_M / MFMA_M) ; min_tile_m ++){
+//         #pragma unroll
+//         for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
+//           #pragma unroll
+//           for(int it =0; it < 2 ;it++){
           
-            const int tile_idx = min_tile_m * (WARP_N / MFMA_N) + min_tile_n * 2 + it;
-            #pragma unroll
-            for(int reg_id =0; reg_id < 4 ; reg_id ++){
-              tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = C_reg[n_loop][tile_idx][reg_id] * weight_dot_a_scale[min_tile_m][reg_id] * b_scale[n_loop][min_tile_n * 2 + it];
-            //   value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = b32_to_b16<ElementAccum> ( tmp);
-            }
+//             const int tile_idx = min_tile_m * (WARP_N / MFMA_N) + min_tile_n * 2 + it;
+//             #pragma unroll
+//             for(int reg_id =0; reg_id < 4 ; reg_id ++){
+//               tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = C_reg[n_loop][tile_idx][reg_id] * weight_dot_a_scale[min_tile_m][reg_id] * b_scale[n_loop][min_tile_n * 2 + it];
+//             //   value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = b32_to_b16<ElementAccum> ( tmp);
+//             }
               
-          }
+//           }
           
-        }
-    }
+//         }
+//     }
 
 
 
