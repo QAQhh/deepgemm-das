@@ -145,7 +145,7 @@ __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
   vec4_fp32 C_reg[n_loop_num][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0};
   __builtin_amdgcn_sched_barrier(0);
 
-  float tmp[n_loop_num][WARP_M / mfma_m][4][WARP_N / mfma_n];
+  // float tmp[n_loop_num][WARP_M / mfma_m][4][WARP_N / mfma_n];
 
   // real_topk parameter is irrelevant in kFromMIndices=true mode but kept for
   // call-site compatibility; pass 1 so the (dead) `topk_ids < real_topk` ==
@@ -163,11 +163,11 @@ __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
      /*top_k=*/1, m_indices, /*sorted_token_lens=*/size_m,
      expert_id, bidx,
      sorted_token_ids_element_store, tok_ids_store, token_index_store,
-     weight_dot_a_scale, b_scale, tmp, /*real_topk=*/1);
+     weight_dot_a_scale, b_scale, nullptr, /*real_topk=*/1);
 
   __builtin_amdgcn_sched_barrier(0);
 
-  scalar_t value[n_loop_num][WARP_M / mfma_m][4][WARP_N / mfma_n];
+ scalar_t value[n_loop_num][WARP_M / mfma_m][4][WARP_N / mfma_n];
   #pragma unroll
   for(int n_loop = 0; n_loop < n_loop_num; n_loop++){
     #pragma unroll
@@ -176,11 +176,15 @@ __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
       for(int min_tile_n = 0; min_tile_n < (WARP_N / 32); min_tile_n ++){
         #pragma unroll
         for(int i = 0; i < 2; i++){
-          const int tile_idx = min_tile_m * (WARP_N / mfma_n) + min_tile_n * 2 + i;
+          const int n_idx = min_tile_n * 2 + i;
+          const int tile_idx = min_tile_m * (WARP_N / mfma_n) + n_idx;
           #pragma unroll
           for(int reg_id = 0; reg_id < 4; reg_id ++){
-            value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + i] =
-                b32_to_b16<scalar_t>(tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + i]);
+            float tmp = C_reg[n_loop][tile_idx][reg_id] *
+                        weight_dot_a_scale[min_tile_m][reg_id] *
+                        b_scale[n_loop][n_idx];
+            value[n_loop][min_tile_m][reg_id][n_idx] =
+                b32_to_b16<scalar_t>(tmp);
           }
         }
       }
