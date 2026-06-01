@@ -196,6 +196,23 @@ def grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
         signal,
     )
 
+def grouped_gemm_w4a16_nt_masked_entry(
+    matrix_a: torch.Tensor,
+    matrix_b: torch.Tensor,
+    matrix_b_scale: torch.Tensor,
+    actual_tokens: torch.Tensor,
+    matrix_c: torch.Tensor,
+    max_tokens: int,
+    experts: int,
+    over_lap: bool = False,
+    signal: torch.Tensor = None
+
+):
+    # 加入口校验
+    return torch.ops.deep_gemm.low_latency_w4a16_gemm(
+        matrix_a, matrix_b, matrix_b_scale, 
+        actual_tokens, matrix_c, max_tokens, experts, over_lap,signal
+    )
 
 _CUSTOMER_N_TILE = 16
 _CUSTOMER_K_TILE = 16

@@ -316,6 +316,20 @@ __forceinline__ __device__ void buffer_load_reg_dwordx4_uint32(const T* ptr,   v
   return ;
 }
 
+template<typename T>
+__forceinline__ __device__ void buffer_load_reg_dwordx4_uint32_linear(const T* ptr, vec<uint32_t,4> & rsrc, const int vindex, int offset) {
+  (void)vindex;
+  const char* base = reinterpret_cast<const char*>(ptr);
+  rsrc = *reinterpret_cast<const vec<uint32_t,4>*>(base + offset);
+}
+
+
+template<typename T>
+__forceinline__ __device__ void buffer_load_reg_dwordx4_half8_linear(const T* ptr,   vec8_Element<T> & rsrc , const int vindex, int offset){
+  (void)vindex;
+  rsrc = *reinterpret_cast<const vec8_Element<T>*>(ptr + offset / sizeof(T));
+}
+
 template<typename T>	
 __forceinline__ __device__ void buffer_load_reg_dwordx4_half8(const T* ptr,   vec8_Element<T> & rsrc , const int vindex, int offset){ // const int offset
  
