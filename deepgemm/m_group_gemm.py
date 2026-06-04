@@ -166,6 +166,66 @@ def m_grouped_fp8_gemm_nt_masked_ll(
     return d
 
 
+
+def m_grouped_fp8_gemm_nt_masked_ll_tensor_wise(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    cu: int = 128,
+) -> torch.Tensor:
+    del config
+
+    experts = int(a[0].shape[0])
+    if int(masked_m.numel()) != experts:
+        raise ValueError(
+            f"masked_m length {masked_m.numel()} != expert count from a[0] ({experts})"
+        )
+    if int(b[0].shape[0]) != experts:
+        raise ValueError(
+            f"b[0].shape[0] ({b[0].shape[0]}) != expert count ({experts})"
+        )
+
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+
+    if a_scale.dim() == 3 and a_scale.size(-1) == 1:
+        a_scale = a_scale.squeeze(-1)
+    if b_scale.dim() == 2 and b_scale.size(1) == 1:
+        pass
+    elif b_scale.dim() == 1:
+        pass
+    else:
+        raise ValueError(
+            "tensor-wise B scale must have shape [E] or [E, 1], "
+            f"got {tuple(b_scale.shape)}"
+        )
+
+    a_scale = a_scale.contiguous()
+    b_scale = b_scale.contiguous()
+    masked_m_i32 = masked_m if masked_m.dtype == torch.int32 else masked_m.to(torch.int32)
+
+    grouped_gemm_fp8_fp8_bf16_nt_masked_tensor_wise_entry(
+        matrix_a,
+        matrix_b,
+        a_scale,
+        b_scale,
+        masked_m_i32,
+        d,
+        int(expected_m_per_group),
+        experts,
+        cu=cu,
+        over_lap=enable_overlap,
+        signal=signal,
+    )
+    return d
+
+
 def grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
     matrix_a: torch.Tensor,
     matrix_b: torch.Tensor,
@@ -195,6 +255,36 @@ def grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
         over_lap,
         signal,
     )
+
+
+def grouped_gemm_fp8_fp8_bf16_nt_masked_tensor_wise_entry(
+    matrix_a: torch.Tensor,
+    matrix_b: torch.Tensor,
+    matrix_a_scale: torch.Tensor,
+    matrix_b_scale: torch.Tensor,
+    actual_tokens: torch.Tensor,
+    matrix_c: torch.Tensor,
+    max_tokens: int,
+    experts: int,
+    cu: int = 128,
+    over_lap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+):
+    assert matrix_a_scale.is_contiguous()
+    return torch.ops.deep_gemm.low_latency_grouped_gemm_tensor_wise(
+        matrix_a,
+        matrix_b,
+        matrix_a_scale,
+        matrix_b_scale,
+        actual_tokens,
+        matrix_c,
+        max_tokens,
+        experts,
+        cu,
+        over_lap,
+        signal,
+    )
+
 
 def grouped_gemm_w4a16_nt_masked_entry(
     matrix_a: torch.Tensor,

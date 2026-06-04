@@ -29,7 +29,8 @@ template<
   int GROUP_N,
   int GROUP_K,
   int STAGES,
-  int N_LOOP_NUM>
+  int N_LOOP_NUM,
+  bool B_TENSOR_WISE = false>
 __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
   const Element* __restrict__ input,
   const Element* __restrict__ qweight,
@@ -102,7 +103,7 @@ __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
 
   const uint64_t qweight_offset = expert_offset + bidy * 64 * BLOCK_SIZE_N * n_loop_num;
   const uint32_t output_offset = bidy * BLOCK_SIZE_N * n_loop_num;
-  const uint64_t weight_scale_offset = stride_bse * stride_bsn * expert_id + bidy * BLOCK_SIZE_N * n_loop_num;
+  const uint64_t weight_scale_offset = B_TENSOR_WISE ? expert_id : stride_bse * stride_bsn * expert_id + bidy * BLOCK_SIZE_N * n_loop_num;
   scalar_t* g_output;
   g_output = output + output_offset;
 
@@ -126,7 +127,16 @@ __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
 
   auto g_qweight = qweight + qweight_offset;
   auto g_weight_scale = weight_scale + weight_scale_offset;
-  float *b_scale_ptr = weight_scale + weight_scale_offset + warp_n_id*WARP_N;
+  float tensor_weight_scale = 1.0f;
+  if constexpr (B_TENSOR_WISE)
+  {
+    tensor_weight_scale = weight_scale[expert_id];
+  }
+  float *b_scale_ptr = weight_scale + weight_scale_offset;
+  if constexpr (!B_TENSOR_WISE)
+  {
+    b_scale_ptr += warp_n_id * WARP_N;
+  }
 
   float b_scale[n_loop_num][(WARP_N / mfma_n)];
   {
@@ -135,8 +145,15 @@ __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
       #pragma unroll
       for(int min_tile_n = 0; min_tile_n < WARP_N / 32; min_tile_n++){
         for(int i = 0 ;i < 32 / mfma_n ;i++){
-          vec<uint,4> b_scale_ptr_prepared = tcp_cache_swizzle_func_no<128,float>(b_scale_ptr + BLOCK_SIZE_N * n_loop);
-          inline_buffer_load_dword(b_scale[n_loop][min_tile_n * 2 + i], row_id * 2, b_scale_ptr_prepared, min_tile_n * 32 + i);
+          if constexpr (B_TENSOR_WISE)
+          {
+            b_scale[n_loop][min_tile_n * 2 + i] = tensor_weight_scale;
+          }
+          else
+          {
+            vec<uint,4> b_scale_ptr_prepared = tcp_cache_swizzle_func_no<128,float>(b_scale_ptr + BLOCK_SIZE_N * n_loop);
+            inline_buffer_load_dword(b_scale[n_loop][min_tile_n * 2 + i], row_id * 2, b_scale_ptr_prepared, min_tile_n * 32 + i);
+          }
         }
       }
     }
