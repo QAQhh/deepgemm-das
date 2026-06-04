@@ -39,6 +39,7 @@ template <int BLOCK_SIZE_M,
           int WARP_K,
           int STAGES,
           int N_LOOP_NUM,
+          bool B_TENSOR_WISE,
           typename T_hidden>
 void launch_m_grouped_fp8_gemm_nt_contig(const LaunchParams& params,
                                         hipStream_t stream) {
@@ -78,7 +79,8 @@ void launch_m_grouped_fp8_gemm_nt_contig(const LaunchParams& params,
       GROUP_N,
       GROUP_K,
       STAGES,
-      N_LOOP_NUM><<<gridDim, blockDim, shared_mem_size, stream>>>(
+      N_LOOP_NUM,
+      B_TENSOR_WISE><<<gridDim, blockDim, shared_mem_size, stream>>>(
       params.ptr_A,
       params.ptr_B,
       reinterpret_cast<T_hidden*>(params.ptr_C),

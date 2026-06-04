@@ -140,6 +140,43 @@ def m_grouped_fp8_gemm_nt_contiguous(
     return output
 
 
+
+def m_grouped_fp8_gemm_nt_contiguous_tensor_wise(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
+    config: Optional[Dict[str, Any]] = None,
+) -> torch.Tensor:
+    input, a_scale = a
+    b_qweight, b_scale = b
+    size_m = int(input.size(0))
+    size_n = int(output.size(-1))
+    if config is None:
+        config = get_m_grouped_fp8_contiguous_config(size_m, size_n)
+    mode = _resolve_block_m(size_m, config.get("MODE", _DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
+    requested_n_loop = int(config.get("N_LOOP_NUM", _DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
+    n_loop_num = _resolve_n_loop_num(size_n, requested_n_loop)
+    if m_indices.dtype != torch.int32:
+        m_indices = m_indices.to(torch.int32)
+    if not (b_scale.dim() == 1 or (b_scale.dim() == 2 and b_scale.size(1) == 1)):
+        raise ValueError(
+            "tensor-wise contiguous B scale must have shape [E] or [E, 1], "
+            f"got {tuple(b_scale.shape)}"
+        )
+    torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous_marlin_tensor_wise(
+        input,
+        b_qweight,
+        output,
+        a_scale,
+        b_scale.contiguous(),
+        m_indices,
+        mode,
+        n_loop_num,
+    )
+    return output
+
+
 def m_grouped_bf16_gemm_nt_contiguous(
     a: torch.Tensor,
     b: torch.Tensor,

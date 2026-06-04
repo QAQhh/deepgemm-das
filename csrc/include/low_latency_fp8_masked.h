@@ -198,7 +198,7 @@ namespace DEEP_GEMM
         }
       }
 
-      template <class Acc_Type, int32_t EXPERTS, int N, int K, int BLOCK_M, int BLOCK_N, int BLOCK_K, int WARP_M, int WARP_N, int NUM_WARPS, int K_SCALE_RANGE, int N_SCALE_RANGE, int CUs>
+      template <class Acc_Type, int32_t EXPERTS, int N, int K, int BLOCK_M, int BLOCK_N, int BLOCK_K, int WARP_M, int WARP_N, int NUM_WARPS, int K_SCALE_RANGE, int N_SCALE_RANGE, int CUs, bool B_TENSOR_WISE = false>
       __global__ __launch_bounds__(256, 1) void kGroupGemm(const char *__restrict__ matrixA,
                                                            const char *__restrict__ matrixB,
                                                            const float *__restrict__ matrixA_scale,
@@ -291,7 +291,11 @@ namespace DEEP_GEMM
           bhalf_t *cur_matrixC = MatrixC + e * M * N;
           // scale base ptr
           const float *cur_matrix_as = matrixA_scale + e * M;
-          const float *cur_matrix_bs = matrixB_scale + e * N;
+          float tensor_weight_scale = 1.0f;
+          if constexpr (B_TENSOR_WISE)
+          {
+            tensor_weight_scale = matrixB_scale[e];
+          }
           const int32_t shfl_src_lane = (lane_id % 16) * 4 + (lane_id / 16);
 
           while ((tile_id >= last_expert_end) && (tile_id < last_expert_end + cur_expert_tiles))
@@ -319,10 +323,13 @@ namespace DEEP_GEMM
             float input_scale = matrixA_scale[sa_offset];
             // int32_t sb_offset = e * N + tile_n * BLOCK_N + ld_row;
             vec<float, MMA_C_REGS> weight_scale[N_REPEAT];
-            for (int i = 0; i < N_REPEAT; ++i)
+            if constexpr (!B_TENSOR_WISE)
             {
-              const vec<float, MMA_C_REGS> *p_ws = reinterpret_cast<const vec<float, MMA_C_REGS> *>(matrixB_scale + e * N + tile_n * BLOCK_N + (i * NUM_WARPS + warp_idx) * MMA_N + ld_col * MMA_C_REGS);
-              weight_scale[i] = p_ws[0];
+              for (int i = 0; i < N_REPEAT; ++i)
+              {
+                const vec<float, MMA_C_REGS> *p_ws = reinterpret_cast<const vec<float, MMA_C_REGS> *>(matrixB_scale + e * N + tile_n * BLOCK_N + (i * NUM_WARPS + warp_idx) * MMA_N + ld_col * MMA_C_REGS);
+                weight_scale[i] = p_ws[0];
+              }
             }
 
 // loop
@@ -382,7 +389,15 @@ namespace DEEP_GEMM
               vec4_bf16 st;
               for (int32_t i = 0; i < MMA_C_REGS; i++)
               {
-                float r_st = float(rC[n][i]) * input_scale * weight_scale[n][i];
+                float r_st;
+                if constexpr (B_TENSOR_WISE)
+                {
+                  r_st = float(rC[n][i]) * input_scale * tensor_weight_scale;
+                }
+                else
+                {
+                  r_st = float(rC[n][i]) * input_scale * weight_scale[n][i];
+                }
 
                 bhalf_t tmp = bhalf_t(r_st);
                 st[i] = reinterpret_cast<unsigned short &>(tmp);
@@ -831,7 +846,8 @@ namespace DEEP_GEMM
         }
       }
 
-      void masked_fp8_gemm(
+      template <bool B_TENSOR_WISE>
+      void masked_fp8_gemm_impl(
           const torch::Tensor &matrix_a,
           const torch::Tensor &matrix_b,
           const torch::Tensor &matri_a_scale,
@@ -850,7 +866,13 @@ namespace DEEP_GEMM
         TORCH_CHECK(matrix_a.dim() == 3, "expect tensor matrix_a is 3 which is ", matrix_a.dim());
         TORCH_CHECK(matrix_b.dim() == 6, "expect tensor matrix_b is 6 which is ", matrix_b.dim());
         TORCH_CHECK(matri_a_scale.dim() == b_block_wise ? 3 : 2, "expect tensor matri_a_scale is", b_block_wise ? 3 : 2, "which is ", matri_a_scale.dim());
-        TORCH_CHECK(matrixb_scale.dim() == b_block_wise ? 3 : 2, "expect tensor matrixb_scale is", b_block_wise ? 3 : 2, "which is ", matrixb_scale.dim());
+        TORCH_CHECK(
+            B_TENSOR_WISE ? (!b_block_wise && (matrixb_scale.dim() == 1 || (matrixb_scale.dim() == 2 && matrixb_scale.size(1) == 1)))
+                          : (matrixb_scale.dim() == (b_block_wise ? 3 : 2)),
+            B_TENSOR_WISE ? "expect tensor-wise matrixb_scale shape [E] or [E,1] for non-block-wise"
+                          : "expect tensor matrixb_scale dim mismatch");
+        TORCH_CHECK(matrixb_scale.size(0) == experts,
+                    "matrixb_scale expert dim mismatch, got ", matrixb_scale.size(0), " expected ", experts);
         TORCH_CHECK(actual_tokens.dim() == 1, "expect tensor actual_tokens is 1 which is ", actual_tokens.dim());
         TORCH_CHECK(matrix_c.dim() == 3, "expect tensor matrix_c is 3 which is ", matrix_c.dim());
         TORCH_CHECK(matrix_a.size(0) == matrix_b.size(0), "expect same experts in  matrix_a ", matrix_a.size(0), "and matrix_b ", matrix_b.size(0));
@@ -900,9 +922,46 @@ namespace DEEP_GEMM
                                                                                                   kGroupGemmBlockWise_<Acc_Type, EXPERTS, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs,SBO><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC,d_signal);
 
                                                                                                 }else{
-                                                                                                  kGroupGemm<Acc_Type, EXPERTS, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
+                                                                                                  kGroupGemm<Acc_Type, EXPERTS, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
 
                                                                                                 } }) }) }) }) }) })
+      }
+
+      void masked_fp8_gemm(
+          const torch::Tensor &matrix_a,
+          const torch::Tensor &matrix_b,
+          const torch::Tensor &matri_a_scale,
+          const torch::Tensor &matrixb_scale,
+          const torch::Tensor &actual_tokens,
+          torch::Tensor &matrix_c,
+          int64_t max_tokens,
+          int64_t experts,
+          int64_t cu_s,
+          bool b_block_wise,
+          bool b_overlap,
+          const c10::optional<torch::Tensor> &signal)
+      {
+        masked_fp8_gemm_impl<false>(matrix_a, matrix_b, matri_a_scale, matrixb_scale,
+                                    actual_tokens, matrix_c, max_tokens, experts, cu_s,
+                                    b_block_wise, b_overlap, signal);
+      }
+
+      void masked_fp8_gemm_tensor_wise(
+          const torch::Tensor &matrix_a,
+          const torch::Tensor &matrix_b,
+          const torch::Tensor &matri_a_scale,
+          const torch::Tensor &matrixb_scale,
+          const torch::Tensor &actual_tokens,
+          torch::Tensor &matrix_c,
+          int64_t max_tokens,
+          int64_t experts,
+          int64_t cu_s,
+          bool b_overlap,
+          const c10::optional<torch::Tensor> &signal)
+      {
+        masked_fp8_gemm_impl<true>(matrix_a, matrix_b, matri_a_scale, matrixb_scale,
+                                   actual_tokens, matrix_c, max_tokens, experts, cu_s,
+                                   false, b_overlap, signal);
       }
     } // end namespace MASKED
 
