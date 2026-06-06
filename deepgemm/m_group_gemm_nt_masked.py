@@ -148,8 +148,11 @@ def m_grouped_w8a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                   masked_m: torch.Tensor,
                                   expected_m_per_group: int,
                                   config: Optional[Dict[str, Any]] = {"MODE": 1002,}) -> torch.Tensor:
-    size_k = a[0].shape[2]
-    mode = deepgemm_masked_config_i8fp8(expected_m_per_group, size_k)  # topk*(bs*ep16) / 256  -> bs / 2
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
+    else:
+        size_k = a[0].shape[2]
+        mode = deepgemm_masked_config_i8fp8(expected_m_per_group, size_k)  # topk*(bs*ep16) / 256  -> bs / 2
     input, a_scale = a
     b_qweight, b_scale = b
     output = d
