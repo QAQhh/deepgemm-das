@@ -74,12 +74,10 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   /* grid sizes */
   size_t localWorkSize[3] = {BLOCKDIM, 1, 1};
   size_t globalWorkSize[3] = {1, 1, 1};
-  auto need_size_m = std::min(size_m, expected_m_per_group*1.3);
-  // globalWorkSize[0] = DIVIDE(need_size_m, BLOCKN);
-  // globalWorkSize[1] = DIVIDE(size_n, BLOCKM);
-  // globalWorkSize[2] = experts_num;
-
-  globalWorkSize[0] = 128;
+  auto need_size_m = std::min(size_m, static_cast<int>(expected_m_per_group * 1.3));
+  globalWorkSize[0] = DIVIDE(need_size_m, BLOCKN);
+  globalWorkSize[1] = DIVIDE(size_n, BLOCKM);
+  globalWorkSize[2] = experts_num;
 
   unsigned int problemNumGroupTiles0 = globalWorkSize[0];
   unsigned int problemNumGroupTiles1 = globalWorkSize[1];
