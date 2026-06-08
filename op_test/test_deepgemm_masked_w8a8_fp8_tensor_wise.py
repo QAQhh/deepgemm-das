@@ -5,10 +5,7 @@ import math
 import torch
 import triton
 from typing import Type, Optional
-from deepgemm.m_group_gemm import (
-    m_grouped_fp8_gemm_nt_masked_ll,
-    pack_int8_weight_enk_to_w6_low_latency,
-)
+from deepgemm.m_group_gemm import m_grouped_fp8_gemm_nt_masked_ll_tensor_wise, pack_int8_weight_enk_to_w6_low_latency
 
 from vllm.platforms import current_platform
 device_name = current_platform.get_device_name().replace(" ", "_")
@@ -29,7 +26,7 @@ def native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale,
     # print("C shape after bmm:", C.shape)
     # print("input_scale shape:", input_scale.shape)
     # print("weight_scale shape:", weight_scale.shape)
-    C = input_scale * C * weight_scale.transpose(1,2)  # Broadcast per-column scale
+    C = input_scale * C * weight_scale.view(-1, 1, 1)  # Broadcast per-tensor weight scale
     C = C.to(output_dtype)
 
     return C
@@ -39,12 +36,12 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
     
     n_ll, k_ll, e_ll = weight.size(1), weight.size(2), weight.size(0)
     if not (
-        n_ll in (2048, 3072, 4096, 6144, 7168)
-        and k_ll in (1024, 1536, 2048, 3072, 6144, 7168)
-        and e_ll in (1, 16, 32, 64)
+        n_ll in (2048, 4096, 6144)
+        and k_ll in (1024, 2048, 6144)
+        and e_ll in (1, 64)
     ):
         raise ValueError(
-            "m_grouped_fp8_gemm_nt_masked_ll: (N,K,E) must match MOE_LL_*_SWITCH in "
+            "m_grouped_fp8_gemm_nt_masked_ll_tensor_wise: (N,K,E) must match MOE_LL_*_SWITCH in "
             "csrc/include/low_latency_fp8_masked_utils.h; "
             f"got N={n_ll}, K={k_ll}, E={e_ll}"
         )
@@ -59,7 +56,7 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
     torch.cuda.synchronize()
 
     
-    m_grouped_fp8_gemm_nt_masked_ll((input, input_scale),
+    m_grouped_fp8_gemm_nt_masked_ll_tensor_wise((input, input_scale),
                                   (weight_ll, weight_scale),
                                     gemm1_out_cuda,
                                     masked_m,
@@ -71,7 +68,7 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
 
     # warm up
     for _ in range(10):
-        m_grouped_fp8_gemm_nt_masked_ll((input, input_scale),
+        m_grouped_fp8_gemm_nt_masked_ll_tensor_wise((input, input_scale),
             (weight_ll, weight_scale),
             gemm1_out_cuda,
             masked_m,
@@ -83,7 +80,7 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
 
     # gemm1
     asm_gemm1_cost = triton.testing.do_bench(
-            lambda: m_grouped_fp8_gemm_nt_masked_ll((input, input_scale),
+            lambda: m_grouped_fp8_gemm_nt_masked_ll_tensor_wise((input, input_scale),
             (weight_ll, weight_scale),
             gemm1_out_cuda,
             masked_m,
@@ -172,7 +169,7 @@ def _deepgemm_masked_generate(m: int,
 
     weight = torch.randint(-16, 17, (E,n ,k),  device=device).to(torch.float8_e4m3fn)
 
-    weight_scale = (torch.randn((E,n,1), device=device, dtype=torch.float32))
+    weight_scale = (torch.randn((E,1), device=device, dtype=torch.float32))
     
     # input = torch.ones_like(input)
     # input_scale = torch.ones_like(input_scale)

@@ -1,19 +1,9 @@
 import torch
-import time
-from lmslim import quant_ops 
-from typing import Optional, Type
+from typing import Type
 import pandas as pd
-import os
-import json
-from deepgemm import m_grouped_i8_gemm_nt_contiguous, m_grouped_fp8_gemm_nt_contiguous
-import torch
-import random
 import triton
+from deepgemm import m_grouped_i8_gemm_nt_contiguous
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
-from vllm.platforms import current_platform
-
-device_name = current_platform.get_device_name().replace(" ", "_")
-num_cus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 seed = 0
 torch.manual_seed(seed)
@@ -30,7 +20,7 @@ def to_int8(tensor: torch.Tensor):
 def generate_m_grouped_contiguous(num_groups: int, expected_m_per_group: int, n: int, k: int):
     #每个group实际的M
     actual_ms = [int(expected_m_per_group) for _ in range(num_groups)]
-    #将M对齐到128
+    # contiguous接口要求每个group的M按256对齐，padding行用m_indices=-1标记
     aligned_ms = [align(actual_m, 256) for actual_m in actual_ms]
     #group的M的总和
     m = sum(aligned_ms)
@@ -41,7 +31,7 @@ def generate_m_grouped_contiguous(num_groups: int, expected_m_per_group: int, n:
     m_indices = torch.empty(m, device='cuda', dtype=torch.int32)
     d = torch.empty((m, n), device='cuda', dtype=torch.bfloat16)
 
-    ref_d = torch.empty((m, n), device='cuda', dtype=torch.bfloat16)
+    ref_d = torch.zeros((m, n), device='cuda', dtype=torch.bfloat16)
 
     start = 0
     for i, (actual_m, aligned_m) in enumerate(zip(actual_ms, aligned_ms)):
@@ -65,80 +55,98 @@ def generate_m_grouped_contiguous(num_groups: int, expected_m_per_group: int, n:
     return m, group_a, group_b, m_indices, d, ref_d
 
 def torch_gemm(
-    A: torch.Tensor,          # [B, M, K]
-    B: torch.Tensor,          # [B_ext, N, K] （注意这里按“行”参与点积，对应原代码的 B[n, k] 索引）
-    C: torch.Tensor,          # [B, M, N]
-    scaleA: torch.Tensor,     # [B, M]
-    scaleB: torch.Tensor,     # [B_ext, N]
+    A: torch.Tensor,          # [M, K]
+    B: torch.Tensor,          # [E, N, K]
+    C: torch.Tensor,          # [M, N]
+    scaleA: torch.Tensor,     # [M] or [M, 1]
+    scaleB: torch.Tensor,     # [E, N] or [E, N, 1]
     alpha: float,
     beta: float,
-    skipA: int = 1,
-    skipB: int = 1,
     m_index_h: torch.Tensor = None  # [M]，元素为 e_id，-1 表示跳过
 ) -> torch.Tensor:
 
-    M, K = A.shape
-    B_ext, N, Kb = B.shape
+    if m_index_h is None:
+        raise ValueError('m_index_h is required for contiguous grouped GEMM')
 
     D = C.clone()
-    # 为了数值稳定，按 float32 做累加与缩放，再 cast 回 D.dtype
-    for b in range(1):
-        for m_idx in range(0, M, skipA):
-            e_id = int(m_index_h[m_idx].item())
-            if e_id == -1:
-                continue
-            bp = b + e_id
-            if bp < 0 or bp >= B_ext:
-                # 越界直接跳过（与原逻辑一致，不写入）
-                continue
-
-            a_row = A[m_idx, :].to(torch.float32)       # [K]
-            sa = scaleA[m_idx].to(torch.float32)
-
-            for n_idx in range(0, N, skipB):
-                b_row = B[bp, n_idx, :].to(torch.float32)   # [K]
-                sb = scaleB[bp, n_idx].to(torch.float32)
-
-                s = torch.dot(a_row, b_row)                 # sum over k
-                s = s * sa * sb
-
-                val = alpha * s + beta * C[m_idx, n_idx].to(torch.float32)
-                D[m_idx, n_idx] = val.to(D.dtype)
+    B_ext = B.shape[0]
+    for e_id in range(B_ext):
+        rows = m_index_h == e_id
+        if not torch.any(rows):
+            continue
+        out = A[rows].to(torch.float32) @ B[e_id].to(torch.float32).t()
+        out = out * scaleA[rows].to(torch.float32).reshape(-1, 1)
+        out = out * scaleB[e_id].to(torch.float32).reshape(1, -1)
+        if beta != 0:
+            out = alpha * out + beta * C[rows].to(torch.float32)
+        elif alpha != 1:
+            out = alpha * out
+        D[rows] = out.to(D.dtype)
 
     return D
 
-def test_m_grouped_gemm_contiguous(warmup_iters=10, test_iters=100, acc_check=True) -> None:
+
+def check_w8a8_precision(
+    ref_d: torch.Tensor,
+    d: torch.Tensor,
+    m_indices: torch.Tensor,
+    rtol: float = 1e-2,
+    atol: float = 5e-2,
+) -> bool:
+    valid_mask = (m_indices >= 0).unsqueeze(1).expand_as(ref_d)
+    ref_valid = ref_d.masked_select(valid_mask)
+    d_valid = d.masked_select(valid_mask)
+    if ref_valid.numel() == 0:
+        print('W8A8 精度检查: 无有效行，跳过')
+        return True
+
+    abs_err = (ref_valid.float() - d_valid.float()).abs()
+    ref_abs = ref_valid.float().abs().clamp(min=1e-7)
+    rel_err = abs_err / ref_abs
+    print(
+        f'  W8A8 精度统计: max_abs_err={abs_err.max().item():.6f}, '
+        f'mean_abs_err={abs_err.mean().item():.6f}, '
+        f'max_rel_err={rel_err.max().item():.6f}, '
+        f'mean_rel_err={rel_err.mean().item():.6f}'
+    )
+    return torch.allclose(ref_valid, d_valid, rtol=rtol, atol=atol)
+
+def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=True) -> None:
     num_groups = 16
-    expected_m_per_group_list = [64]
-    n_list = [512]
-    k_list = [512]
+    expected_m_per_group_list = [128, 256, 512]
+    n_k_list = [(2048, 2048)]
     out_dtype = torch.bfloat16
-    for i in range(0,len(k_list),1):
-        for me in expected_m_per_group_list:
-            expected_m_per_group, n, k = me, n_list[0], k_list[0]
-            m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(num_groups, expected_m_per_group, n, k)
+
+    for expected_m_per_group in expected_m_per_group_list:
+        for n, k in n_k_list:
+            m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
+                num_groups, expected_m_per_group, n, k
+            )
             print("m:{} n:{} k:{}".format(m, n, k))
             a_int8, a_scale = a
             b_int8, b_scale = b
-            bm_int8 = []
             w = weight8bit_nt_kpack2_marlin(b_int8)
             b = [w, b_scale]
-            for _ in range(1):
+
+            for _ in range(warmup_iters):
                 m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices)
             torch.cuda.synchronize()
 
-            if (acc_check):
-                ref_d = torch_gemm(a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices)
-                if not torch.allclose(ref_d, d, rtol=1e-2, atol=5e-2):
-                    print("精度检查不合格！！！") 
-                else:
-                    print("精度检查合格！！！")
-            
-            elapsed_time = 0
-            elapsed_time = triton.testing.do_bench(lambda:m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices),quantiles=None, return_mode="mean")*1000
-            print(f"deepGemm continue算子速度测试结果 ({out_dtype}) - M{m}xN{n}xK{k}, 平均耗时: {elapsed_time:.2f} us")
+            if acc_check:
+                ref_d = torch_gemm(
+                    a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices
+                )
+                ok = check_w8a8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
+                if not ok:
+                    print("精度检查不合格！！！")
+                    raise AssertionError(
+                        f"W8A8 contiguous precision check failed: M={m}, N={n}, K={k}"
+                    )
+                print("精度检查合格！！！")
 
-test_m_grouped_gemm_contiguous(acc_check=False)
+            print(
+                f"deepGemm contiguous W8A8 精度测试 ({out_dtype}) - M{m}xN{n}xK{k}"
+            )
 
 
 def deepgemm_contiguous_w8a8_benchmark(
@@ -173,10 +181,12 @@ def deepgemm_contiguous_w8a8_benchmark(
 
     if verify_precision:
         ref_d = torch_gemm(a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices)
-        if not torch.allclose(ref_d, d, rtol=1e-2, atol=5e-2):
-            print("精度检查不合格！！！")
+        ok = check_w8a8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
+        if not ok:
+            print('精度检查不合格！！！')
+            raise AssertionError(f'W8A8 contiguous precision check failed: M={m}, N={n}, K={k}')
         else:
-            print("精度检查合格")
+            print('精度检查合格')
 
     computes = 2 * m * n * k
     tflops = computes / (asm_cost_us / 1e6) / 1e12
@@ -184,14 +194,15 @@ def deepgemm_contiguous_w8a8_benchmark(
     data_bytes += m * 4 + num_groups * n * 4  # scales float32
     bandwidth_gbs = data_bytes / (asm_cost_us / 1e6) / 1e9
 
-    return asm_cost_us, tflops, bandwidth_gbs, m, m
+    valid_m = int((m_indices >= 0).sum().item())
+    return asm_cost_us, tflops, bandwidth_gbs, m, valid_m
 
 
 def main_perf():
     num_groups = 16
-    expected_m_per_group_list = [128, 256]
-    n_list = [4096, 7168]
-    k_list = [7168, 2048]
+    expected_m_per_group_list = [128, 256, 512]
+    n_list = [2048]
+    k_list = [2048]
     out_dtype = torch.bfloat16
 
     df_E = []
@@ -218,7 +229,7 @@ def main_perf():
                 n=n,
                 k=k,
                 out_dtype=out_dtype,
-                verify_precision=False,
+                verify_precision=True,
             )
 
             asm_costs.append(asm_cost_us)
@@ -254,8 +265,15 @@ def main_perf():
         }
     )
     excel_name = "DeepGEMM_contiguous_groupgemm_w8a8.xlsx"
-    df.to_excel(excel_name, index=False)
-    print("表格已保存到 {} 文件中。".format(excel_name))
+    try:
+        df.to_excel(excel_name, index=False)
+        print("表格已保存到 {} 文件中。".format(excel_name))
+    except ModuleNotFoundError as exc:
+        if exc.name != "openpyxl":
+            raise
+        csv_name = "DeepGEMM_contiguous_groupgemm_w8a8.csv"
+        df.to_csv(csv_name, index=False)
+        print("openpyxl 未安装，表格已改存到 {} 文件中。".format(csv_name))
 
 
 if __name__ == "__main__":
