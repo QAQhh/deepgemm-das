@@ -117,25 +117,21 @@ def m_grouped_fp8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     input, a_scale = a
     b_qweight, b_scale = b
-    size_m = int(input.size(0))
-    size_n = int(output.size(-1))
-    if config is None:
-        config = get_m_grouped_fp8_contiguous_config(size_m, size_n)
-    mode = _resolve_block_m(size_m, config.get("MODE", _DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
-    # N_LOOP_NUM: 0 = auto-pick largest valid in {4, 2, 1}; else prefer 4/2/1.
-    requested_n_loop = int(config.get("N_LOOP_NUM", _DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
-    n_loop_num = _resolve_n_loop_num(size_n, requested_n_loop)
+    # Production contiguous FP8 path: fixed BM=64, BN=256, N_LOOP_NUM=2.
+    # The public Python API stays unchanged; unsupported shapes fail in the
+    # registered kernel instead of falling back to the legacy HIPC path.
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
-    torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous_marlin(
+    torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
         input,
         b_qweight,
         output,
-        a_scale,
-        b_scale,
-        m_indices,
-        mode,
-        n_loop_num,
+        a_scale.contiguous(),
+        b_scale.contiguous(),
+        m_indices.contiguous(),
+        64,
+        256,
+        2,
     )
     return output
 
