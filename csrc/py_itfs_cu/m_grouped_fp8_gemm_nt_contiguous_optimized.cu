@@ -342,10 +342,7 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
     int size_m,
     int size_n,
     int size_k,
-    int experts,
-    int input_scale_stride_m,
-    int weight_scale_stride_e,
-    int weight_scale_stride_n) {
+    int experts) {
   static_assert(BlockM == 64, "contiguous FP8 compiles BM=64 only");
   static_assert(BlockN == 256, "contiguous FP8 compiles BN=256 only");
   static_assert(BlockK == 128, "contiguous FP8 uses BK=128");
@@ -557,8 +554,8 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
 #pragma unroll
     for (int elem = 0; elem < kMmacVgprs; ++elem) {
       col_scale[n_frag][elem] =
-          weight_scale[static_cast<int64_t>(expert_id_s) * weight_scale_stride_e +
-                       static_cast<int64_t>(col_base + elem) * weight_scale_stride_n];
+          weight_scale[static_cast<int64_t>(expert_id_s) * size_n +
+                       col_base + elem];
     }
   }
 
@@ -570,7 +567,7 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
 #pragma unroll
     for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
       const int row = m_block_start + m_loop * kMmacRows + lane_row;
-      const float row_scale = input_scale[static_cast<int64_t>(row) * input_scale_stride_m];
+      const float row_scale = input_scale[row];
 #pragma unroll
       for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
         const int col_base = n_block_start +
@@ -597,7 +594,7 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
       if (row >= size_m || m_indices[row] < 0) {
         continue;
       }
-      const float row_scale = input_scale[static_cast<int64_t>(row) * input_scale_stride_m];
+      const float row_scale = input_scale[row];
 #pragma unroll
       for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
         const int col_base = n_block_start +
@@ -661,10 +658,6 @@ void launch_m_grouped_fp8_gemm_nt_contiguous_nloop(torch::Tensor input,
   TORCH_CHECK(input.scalar_type() == at::kFloat8_e4m3fn,
               "contiguous FP8 only supports the fp8_e4m3fn input path");
 
-  const int input_scale_stride_m = static_cast<int>(a_scale.stride(0));
-  const int weight_scale_stride_e = static_cast<int>(b_scale.stride(0));
-  const int weight_scale_stride_n = static_cast<int>(b_scale.stride(1));
-
   const dim3 block(kNumWarps * 64, 1, 1);
   const dim3 grid(ceil_div(size_n, kBlockN),
                   ceil_div(size_m, kBlockM), 1);
@@ -681,10 +674,7 @@ void launch_m_grouped_fp8_gemm_nt_contiguous_nloop(torch::Tensor input,
           size_m,
           size_n,
           size_k,
-          experts,
-          input_scale_stride_m,
-          weight_scale_stride_e,
-          weight_scale_stride_n);
+          experts);
 }
 
 bool current_device_is_gfx938() {
