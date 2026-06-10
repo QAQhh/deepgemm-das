@@ -720,8 +720,13 @@ torch::Tensor m_grouped_fp8_gemm_nt_contiguous(torch::Tensor input,
   TORCH_CHECK(b_qweight.dim() == 6,
               "packed weight must be [E,K/64,N/16,4,16,16]");
   TORCH_CHECK(output.dim() == 2, "output must be [M,N]");
-  TORCH_CHECK(a_scale.dim() == 1, "contiguous FP8 expects a_scale as [M]");
-  TORCH_CHECK(b_scale.dim() == 2, "contiguous FP8 expects b_scale as [E,N]");
+  TORCH_CHECK(a_scale.dim() == 1 || (a_scale.dim() == 2 && a_scale.size(1) == 1),
+              "contiguous FP8 expects a_scale as [M] or [M,1]");
+  TORCH_CHECK(a_scale.size(0) == input.size(0),
+              "a_scale M dimension must match input");
+  TORCH_CHECK(b_scale.dim() == 2 ||
+                  (b_scale.dim() == 3 && b_scale.size(2) == 1),
+              "contiguous FP8 expects b_scale as [E,N] or [E,N,1]");
   TORCH_CHECK(m_indices.numel() == input.size(0),
               "m_indices length must match M");
   TORCH_CHECK(b_qweight.size(3) == 4 && b_qweight.size(4) == 16 &&
@@ -734,11 +739,17 @@ torch::Tensor m_grouped_fp8_gemm_nt_contiguous(torch::Tensor input,
   TORCH_CHECK(block_m == 64 && block_n == 256,
               "contiguous FP8 is compiled only for BM=64, BN=256");
 
+  auto a_scale_kernel =
+      a_scale.dim() == 2 ? a_scale.view({a_scale.size(0)}) : a_scale;
+  auto b_scale_kernel =
+      b_scale.dim() == 3 ? b_scale.view({b_scale.size(0), b_scale.size(1)})
+                         : b_scale;
+
   const int resolved_n_loop =
       resolve_n_loop_num(static_cast<int>(output.size(1)),
                          static_cast<int>(n_loop_num));
   (void)resolved_n_loop;
-  launch_m_grouped_fp8_gemm_nt_contiguous_nloop<2>(input, b_qweight, output, a_scale, b_scale,
+  launch_m_grouped_fp8_gemm_nt_contiguous_nloop<2>(input, b_qweight, output, a_scale_kernel, b_scale_kernel,
                                 m_indices);
   return output;
 }
