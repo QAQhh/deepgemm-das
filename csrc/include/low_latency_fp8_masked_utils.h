@@ -54,108 +54,133 @@ namespace DEEP_GEMM
         return ret;
       }
 
-#define MOE_LL_K_SWITCH(k, ...) \
-  [&] {                                                       \
-  if (k == 1024) {                                   \
-    constexpr static int K = 1024;                   \
-    return __VA_ARGS__();                                   \
-  } else if (k == 1536) {                                   \
-    constexpr static int K = 1536;                   \
-    return __VA_ARGS__();                                   \
-  } else if (k == 2048) {                                   \
-    constexpr static int K = 2048;                   \
-    return __VA_ARGS__();                                   \
-  } else if (k == 3072) {                                   \
-    constexpr static int K = 3072;                   \
-    return __VA_ARGS__();                                   \
-  } else if (k == 4096) {                                   \
-    constexpr static int K = 4096;                   \
-    return __VA_ARGS__();                                   \
-  } else if (k == 6144) {                                   \
-    constexpr static int K = 6144;                   \
-    return __VA_ARGS__();                                   \
-  } else if (k == 7168) {                                   \
-    constexpr static int K = 7168;                   \
-    return __VA_ARGS__();                                   \
-  }else {                                                  \
-    std::cout<<"unsupported low latency k " << k << std::endl;         \
-  } }();
+#define MOE_LL_K_SWITCH(k, ...)                                             \
+  [&] {                                                                     \
+    if (k == 1024) {                                                        \
+      constexpr static int K = 1024;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (k == 1536) {                                                 \
+      constexpr static int K = 1536;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (k == 2048) {                                                 \
+      constexpr static int K = 2048;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (k == 3072) {                                                 \
+      constexpr static int K = 3072;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (k == 4096) {                                                 \
+      constexpr static int K = 4096;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (k == 6144) {                                                 \
+      constexpr static int K = 6144;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (k == 7168) {                                                 \
+      constexpr static int K = 7168;                                        \
+      return __VA_ARGS__();                                                 \
+    } else {                                                                \
+      std::cout << "unsupported low latency k " << k << std::endl;          \
+    }                                                                       \
+  }();
 
-#define MOE_LL_N_SWITCH(n, ...) \
-  [&] {                                                       \
-  if (n == 2048) {                                   \
-    constexpr static int N = 2048;                   \
-    return __VA_ARGS__();                                   \
-  } else if (n == 3072) {                                   \
-    constexpr static int N = 3072;                   \
-    return __VA_ARGS__();                                   \
-  } else if (n == 4096) {                                   \
-    constexpr static int N = 4096;                   \
-    return __VA_ARGS__();                                   \
-  } else if (n == 6144) {                                   \
-    constexpr static int N = 6144;                   \
-    return __VA_ARGS__();                                   \
-  } else if (n == 7168) {                                   \
-    constexpr static int N = 7168;                   \
-    return __VA_ARGS__();                                   \
-  } else {                                                  \
-    std::cout<<"unsupported low latency n " << n << std::endl;         \
-  } }();
+#define MOE_LL_N_SWITCH(n, ...)                                             \
+  [&] {                                                                     \
+    if (n == 2048) {                                                        \
+      constexpr static int N = 2048;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (n == 3072) {                                                 \
+      constexpr static int N = 3072;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (n == 4096) {                                                 \
+      constexpr static int N = 4096;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (n == 6144) {                                                 \
+      constexpr static int N = 6144;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (n == 7168) {                                                 \
+      constexpr static int N = 7168;                                        \
+      return __VA_ARGS__();                                                 \
+    } else {                                                                \
+      std::cout << "unsupported low latency n " << n << std::endl;          \
+    }                                                                       \
+  }();
 
-#define MOE_LL_E_SWITCH(num_expert, ...) \
-  [&] {                                                       \
-  if (num_expert == 1) {                                   \
-    constexpr static int EXPERTS = 1;                   \
-    return __VA_ARGS__();                                   \
-  } else if (num_expert == 16) {                                   \
-    constexpr static int EXPERTS = 16;                   \
-    return __VA_ARGS__();                                   \
-  } else if (num_expert == 32) {                                   \
-    constexpr static int EXPERTS = 32;                   \
-    return __VA_ARGS__();                                   \
-  } else if (num_expert == 64) {                                   \
-    constexpr static int EXPERTS = 64;                   \
-    return __VA_ARGS__();                                   \
-  }else {                                                  \
-    std::cout<<"unsupported low latency num_expert " << num_expert << std::endl;         \
-  } }();
+#define MOE_LL_E_SWITCH(num_expert, ...)                                    \
+  [&] {                                                                     \
+    if (num_expert == 1) {                                                  \
+      constexpr static int EXPERTS = 1;                                     \
+      return __VA_ARGS__();                                                 \
+    } else if (num_expert == 6) {                                           \
+      constexpr static int EXPERTS = 6;                                     \
+      return __VA_ARGS__();                                                 \
+    } else if (num_expert == 7) {                                           \
+      constexpr static int EXPERTS = 7;                                     \
+      return __VA_ARGS__();                                                 \
+    } else if (num_expert == 8) {                                           \
+      constexpr static int EXPERTS = 8;                                     \
+      return __VA_ARGS__();                                                 \
+    } else if (num_expert == 12) {                                          \
+      constexpr static int EXPERTS = 12;                                    \
+      return __VA_ARGS__();                                                 \
+    } else if (num_expert == 16) {                                          \
+      constexpr static int EXPERTS = 16;                                    \
+      return __VA_ARGS__();                                                 \
+    } else if (num_expert == 24) {                                          \
+      constexpr static int EXPERTS = 24;                                    \
+      return __VA_ARGS__();                                                 \
+    } else if (num_expert == 28) {                                          \
+      constexpr static int EXPERTS = 28;                                    \
+      return __VA_ARGS__();                                                 \
+    } else if (num_expert == 32) {                                          \
+      constexpr static int EXPERTS = 32;                                    \
+      return __VA_ARGS__();                                                 \
+    } else if (num_expert == 64) {                                          \
+      constexpr static int EXPERTS = 64;                                    \
+      return __VA_ARGS__();                                                 \
+    } else {                                                                \
+      std::cout << "unsupported low latency num_expert " << num_expert      \
+                << std::endl;                                               \
+    }                                                                       \
+  }();
 
-#define MOE_LL_TYPE_SWITCH(type, ...) \
-  [&] {                                                       \
-  if (type == at::kChar) {                                   \
-    using Acc_Type = int32_t;                   \
-    return __VA_ARGS__();                                   \
-  } else if (type == at::kFloat8_e4m3fn) {                                   \
-    using Acc_Type = float;                   \
-    return __VA_ARGS__();                                   \
-  }else {                                                  \
-    std::cout<<"unsupported low latency matrix_a type " << std::endl;         \
-  } }();
+#define MOE_LL_TYPE_SWITCH(type, ...)                                       \
+  [&] {                                                                     \
+    if (type == at::kChar) {                                                \
+      using Acc_Type = int32_t;                                             \
+      return __VA_ARGS__();                                                 \
+    } else if (type == at::kFloat8_e4m3fn) {                                \
+      using Acc_Type = float;                                               \
+      return __VA_ARGS__();                                                 \
+    } else {                                                                \
+      std::cout << "unsupported low latency matrix_a type " << std::endl;   \
+    }                                                                       \
+  }();
 
-#define MOE_LL_OVERLAP_SWITCH(overlap, ...) \
-  [&] {                                                       \
-  if (overlap == true) {                                   \
-    constexpr static bool SBO = true;                   \
-    return __VA_ARGS__();                                   \
-  } else {                                   \
-    constexpr static bool SBO = false;                   \
-    return __VA_ARGS__();                                   \
-  } }();
+#define MOE_LL_OVERLAP_SWITCH(overlap, ...)                                 \
+  [&] {                                                                     \
+    if (overlap == true) {                                                  \
+      constexpr static bool SBO = true;                                     \
+      return __VA_ARGS__();                                                 \
+    } else {                                                                \
+      constexpr static bool SBO = false;                                    \
+      return __VA_ARGS__();                                                 \
+    }                                                                       \
+  }();
 
-#define MOE_LL_CU_SWITCH(cu, ...) \
-  [&] {                                                       \
-  if (cu == 64) {                                   \
-    constexpr static int CUs = 64;                   \
-    return __VA_ARGS__();                                   \
-  } else if (cu == 128) {                                   \
-    constexpr static int CUs = 128;                   \
-    return __VA_ARGS__();                                   \
-  } else if (cu == 256) {                                   \
-    constexpr static int CUs = 256;                   \
-    return __VA_ARGS__();                                   \
-  }else {                                                  \
-    std::cout<<"unsupported low latency cu " << cu << std::endl;         \
-  } }();
+#define MOE_LL_CU_SWITCH(cu, ...)                                           \
+  [&] {                                                                     \
+    if (cu == 64) {                                                         \
+      constexpr static int CUs = 64;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (cu == 128) {                                                 \
+      constexpr static int CUs = 128;                                       \
+      return __VA_ARGS__();                                                 \
+    } else if (cu == 256) {                                                 \
+      constexpr static int CUs = 256;                                       \
+      return __VA_ARGS__();                                                 \
+    } else {                                                                \
+      std::cout << "unsupported low latency cu " << cu << std::endl;        \
+    }                                                                       \
+  }();
 
     } // end namespace MASKED_UTILS
 
