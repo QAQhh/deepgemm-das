@@ -4,7 +4,7 @@ from typing import Type
 import torch
 import triton
 from deepgemm import m_grouped_w8a8_gemm_nt_masked
-from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin  # pyright: ignore[reportMissingImports]
+from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin2  # pyright: ignore[reportMissingImports]
 from lmslim.layers.gemm.int8_utils import per_token_quant_int8
 
 
@@ -51,7 +51,7 @@ def generate_m_grouped_masked_w8a8(
     for expert_id in range(num_groups):
         masked_m[expert_id] = min(
             m,
-            int(expected_m_per_group * random.uniform(0.7, 1.3)),
+            int(expected_m_per_group * random.uniform(0.7, 3.3)),
         )
 
     return hidden_states, weight, w_scale, masked_m, d
@@ -134,7 +134,7 @@ def test_m_grouped_gemm_masked_w8a8_gfx936(
         "[gfx936 masked w8a8]",
         f"arch={_get_gfx_arch()}",
         "gemm=m_grouped_w8a8_gemm_nt_masked",
-        "weight_reorder=weight8bit_nt_kpack2_marlin",
+        "weight_reorder=weight8bit_nt_kpack2_marlin2_flat",
     )
 
     num_groups = 16
@@ -170,10 +170,16 @@ def test_m_grouped_gemm_masked_w8a8_gfx936(
             q_a = q_a.contiguous()
             a_scale = a_scale.contiguous()
             w_scale = w_scale.contiguous()
-            weight_marlin = weight8bit_nt_kpack2_marlin(weight).contiguous()
+            weight_marlin = (
+                weight8bit_nt_kpack2_marlin2(weight)
+                .contiguous()
+                .view(num_groups, n // 16, k * 16)
+                .contiguous()
+            )
 
             a = [q_a, a_scale]
             b = [weight_marlin, w_scale]
+            launch_expected_m_per_group = int(masked_m.max().item())
 
             for _ in range(warmup_iters):
                 m_grouped_w8a8_gemm_nt_masked(
@@ -181,7 +187,7 @@ def test_m_grouped_gemm_masked_w8a8_gfx936(
                     b,
                     d,
                     masked_m,
-                    expected_m_per_group,
+                    launch_expected_m_per_group,
                 )
             torch.cuda.synchronize()
 
@@ -203,7 +209,7 @@ def test_m_grouped_gemm_masked_w8a8_gfx936(
                     b,
                     d,
                     masked_m,
-                    expected_m_per_group,
+                    launch_expected_m_per_group,
                 ),
                 quantiles=None,
                 return_mode="mean",
