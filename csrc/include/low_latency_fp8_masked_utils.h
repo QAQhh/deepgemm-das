@@ -133,6 +133,9 @@ namespace DEEP_GEMM
     } else if (num_expert == 32) {                                          \
       constexpr static int EXPERTS = 32;                                    \
       return __VA_ARGS__();                                                 \
+    } else if (num_expert == 48) {                                          \
+      constexpr static int EXPERTS = 48;                                    \
+      return __VA_ARGS__();                                                 \
     } else if (num_expert == 64) {                                          \
       constexpr static int EXPERTS = 64;                                    \
       return __VA_ARGS__();                                                 \
