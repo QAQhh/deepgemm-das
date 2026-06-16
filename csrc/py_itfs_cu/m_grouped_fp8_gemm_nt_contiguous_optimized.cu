@@ -6,6 +6,10 @@
 
 #include <string>
 
+#define FP8_CONTIG_LL_V75_NO_TORCH_REGISTRATION
+#include "fp8_contig_ll/fp8_contig_ll_v75_bm128_bn256_bk64_nosetprio.inc.cuh"
+#undef FP8_CONTIG_LL_V75_NO_TORCH_REGISTRATION
+
 namespace m_grouped_fp8_contiguous {
 
 template <typename scalar_t, size_t len>
@@ -700,6 +704,12 @@ torch::Tensor m_grouped_fp8_gemm_nt_contiguous(torch::Tensor input,
                             int64_t block_n,
                             int64_t n_loop_num) {
   const c10::OptionalDeviceGuard device_guard(device_of(input));
+
+  if (block_m == 128 && block_n == 256 && n_loop_num == 4) {
+    return fp8_contig_ll_v75::fp8_contig_ll(input, b_qweight, output, a_scale,
+                                            b_scale, m_indices, block_m,
+                                            block_n, n_loop_num);
+  }
 
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda(),
               "input, packed weight, and output must be CUDA tensors");

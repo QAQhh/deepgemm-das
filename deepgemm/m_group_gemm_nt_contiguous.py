@@ -1,13 +1,14 @@
 import torch
 from typing import Optional, Dict, Any
 from . import op
-
-_MARLIN_PREFILL_DOWN_BLOCK_M = 32
-_MARLIN_CONTIG_BLOCK_N = 128
-_DEFAULT_FP8_CONTIG_CONFIG = {"MODE": 64, "N_LOOP_NUM": 2}
-_LARGE_M_FP8_CONTIG_CONFIG = {"MODE": 64, "N_LOOP_NUM": 4}
-_FP8_CONTIG_NLOOP4_M_THRESHOLD = 8192 + 4096
-_VALID_FP8_CONTIG_BLOCK_M = (32, 64, 128)
+from .configs.w8a8_fp8_contiguous import (
+    DEFAULT_FP8_CONTIG_CONFIG,
+    FP8_CONTIG_NLOOP4_M_THRESHOLD,
+    LARGE_M_FP8_CONTIG_CONFIG,
+    MARLIN_CONTIG_BLOCK_N,
+    VALID_FP8_CONTIG_BLOCK_M,
+    select_fp8_contig_hipc_config,
+)
 
 
 def _resolve_n_loop_num(size_n: int, requested: int) -> int:
@@ -21,7 +22,7 @@ def _resolve_n_loop_num(size_n: int, requested: int) -> int:
     if requested not in (1, 2, 4):
         if requested != 0:
             raise ValueError(f"N_LOOP_NUM must be 0 (auto), 1, 2, or 4; got {requested}")
-    block_n = _MARLIN_CONTIG_BLOCK_N
+    block_n = MARLIN_CONTIG_BLOCK_N
     if requested == 0:
         for candidate in (4, 2, 1):
             if size_n % (block_n * candidate) == 0:
@@ -58,7 +59,7 @@ def _resolve_block_m(size_m: int, requested: Any) -> int:
         raise ValueError(f"size_m={size_m} is not divisible by 32/64/128")
     if mode == 1000:
         return 32
-    if mode in _VALID_FP8_CONTIG_BLOCK_M:
+    if mode in VALID_FP8_CONTIG_BLOCK_M:
         return mode
     raise ValueError(f"MODE must be 0/auto, 1000/32, 64, or 128; got {requested}")
 
@@ -68,13 +69,13 @@ def get_m_grouped_fp8_contiguous_config(size_m: int, size_n: int) -> Dict[str, i
     size_m = int(size_m)
     size_n = int(size_n)
     config = (
-        _LARGE_M_FP8_CONTIG_CONFIG
-        if size_m > _FP8_CONTIG_NLOOP4_M_THRESHOLD
-        else _DEFAULT_FP8_CONTIG_CONFIG
+        LARGE_M_FP8_CONTIG_CONFIG
+        if size_m > FP8_CONTIG_NLOOP4_M_THRESHOLD
+        else DEFAULT_FP8_CONTIG_CONFIG
     )
-    block_m = _resolve_block_m(size_m, config.get("MODE", _DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
+    block_m = _resolve_block_m(size_m, config.get("MODE", DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
     n_loop_num = _resolve_n_loop_num(
-        size_n, int(config.get("N_LOOP_NUM", _DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
+        size_n, int(config.get("N_LOOP_NUM", DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
     )
     return {"MODE": block_m, "N_LOOP_NUM": n_loop_num}
 
@@ -117,9 +118,12 @@ def m_grouped_fp8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     input, a_scale = a
     b_qweight, b_scale = b
-    # Production contiguous FP8 path: fixed BM=64, BN=256, N_LOOP_NUM=2.
-    # The public Python API stays unchanged; unsupported shapes fail in the
-    # registered kernel instead of falling back to the legacy HIPC path.
+    if config is None:
+        block_m, block_n, n_loop_num = select_fp8_contig_hipc_config(int(input.size(0)))
+    else:
+        block_m = int(config.get("BLOCK_M", config.get("MODE", 128)))
+        block_n = int(config.get("BLOCK_N", 256))
+        n_loop_num = int(config.get("N_LOOP_NUM", 4))
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
     torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
@@ -129,9 +133,9 @@ def m_grouped_fp8_gemm_nt_contiguous(
         a_scale.contiguous(),
         b_scale.contiguous(),
         m_indices.contiguous(),
-        64,
-        256,
-        2,
+        block_m,
+        block_n,
+        n_loop_num,
     )
     return output
 
@@ -150,8 +154,8 @@ def m_grouped_fp8_gemm_nt_contiguous_tensor_wise(
     size_n = int(output.size(-1))
     if config is None:
         config = get_m_grouped_fp8_contiguous_config(size_m, size_n)
-    mode = _resolve_block_m(size_m, config.get("MODE", _DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
-    requested_n_loop = int(config.get("N_LOOP_NUM", _DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
+    mode = _resolve_block_m(size_m, config.get("MODE", DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
+    requested_n_loop = int(config.get("N_LOOP_NUM", DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
     n_loop_num = _resolve_n_loop_num(size_n, requested_n_loop)
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
