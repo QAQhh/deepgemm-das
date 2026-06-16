@@ -35,7 +35,7 @@ namespace DEEP_GEMM
       using bhalf_t = __hip_bfloat16;
       using namespace MASKED_UTILS;
 
-      template <int32_t EXPERTS, int M, int N, int K, int BLOCK_M, int BLOCK_N, int BLOCK_K, int WARP_M, int WARP_N, int NUM_WARPS, int K_SCALE_RANGE, int N_SCALE_RANGE, int CUs>
+      template <int M, int N, int K, int BLOCK_M, int BLOCK_N, int BLOCK_K, int WARP_M, int WARP_N, int NUM_WARPS, int K_SCALE_RANGE, int N_SCALE_RANGE, int CUs>
       __global__ __launch_bounds__(256, 1) void kGroupGemm_aggressive(const char *__restrict__ matrixA,
                                                                       const char *__restrict__ matrixB,
                                                                       const float *__restrict__ matrixA_scale,
@@ -85,8 +85,8 @@ namespace DEEP_GEMM
         __shared__ vec<int32_t, 4> LDS_transpose_buffer[NUM_WARPS][LDS_ROWS][LDS_COLS];
 
         constexpr int32_t EXPERT_TILES = M_TILES * N_TILES;
-        constexpr int32_t TOTAL_TILES = EXPERT_TILES * EXPERTS;
-        constexpr int32_t TILE_ITER_COUNT = ceil_div(TOTAL_TILES, CUs);
+        const int32_t total_tiles = EXPERT_TILES * num_expert;
+        const int32_t tile_iter_count = ceil_div(total_tiles, CUs);
         // thread info
         int tile_id = blockIdx.x;
         int tid = threadIdx.x;
@@ -113,14 +113,14 @@ namespace DEEP_GEMM
         int32_t last_expert_end = 0;
         // record each expert tokens
         int32_t local_tokens = 0;
-        if (lane_id < EXPERTS)
+        if (lane_id < num_expert)
         {
           local_tokens = actual_M[lane_id];
         }
-        for (int32_t it_tile = 0; it_tile < (TILE_ITER_COUNT); it_tile++)
+        for (int32_t it_tile = 0; it_tile < tile_iter_count; it_tile++)
         {
           int32_t cur_tile = it_tile * CUs + tile_id;
-          if (cur_tile >= TOTAL_TILES)
+          if (cur_tile >= total_tiles)
           {
             return;
           }
@@ -198,7 +198,7 @@ namespace DEEP_GEMM
         }
       }
 
-      template <class Acc_Type, int32_t EXPERTS, int N, int K, int BLOCK_M, int BLOCK_N, int BLOCK_K, int WARP_M, int WARP_N, int NUM_WARPS, int K_SCALE_RANGE, int N_SCALE_RANGE, int CUs, bool B_TENSOR_WISE = false>
+      template <class Acc_Type, int N, int K, int BLOCK_M, int BLOCK_N, int BLOCK_K, int WARP_M, int WARP_N, int NUM_WARPS, int K_SCALE_RANGE, int N_SCALE_RANGE, int CUs, bool B_TENSOR_WISE = false>
       __global__ __launch_bounds__(256, 1) void kGroupGemm(const char *__restrict__ matrixA,
                                                            const char *__restrict__ matrixB,
                                                            const float *__restrict__ matrixA_scale,
@@ -271,16 +271,16 @@ namespace DEEP_GEMM
         int32_t last_expert_end = 0;
         // record each expert tokens
         int32_t local_tokens = 0;
-        if (lane_id < EXPERTS)
+        if (lane_id < num_expert)
         {
           local_tokens = actual_M[lane_id];
         }
-        for (int e = 0; e < EXPERTS; ++e)
+        for (int e = 0; e < num_expert; ++e)
         {
           // TODO: opt actual M by shfl
           // int32_t cur_tokens = actual_M[e];
           // int32_t cur_tokens = __shfl(local_tokens, e);
-          int32_t cur_tokens = __builtin_amdgcn_readlane(local_tokens, e);
+          int32_t cur_tokens = actual_M[e];
           int m_tiles = ceil_div(cur_tokens, BLOCK_M);
           int32_t cur_expert_tiles = m_tiles * N_TILES;
           // expert base ptr
@@ -414,7 +414,6 @@ namespace DEEP_GEMM
       }
 
       template <class Acc_Type,
-                int32_t EXPERTS,
                 int N,
                 int K,
                 int BLOCK_M,
@@ -501,16 +500,16 @@ namespace DEEP_GEMM
         int32_t last_expert_end = 0;
         // record each expert tokens
         int32_t local_tokens = 0;
-        if (lane_id < EXPERTS)
+        if (lane_id < num_expert)
         {
           local_tokens = actual_M[lane_id];
         }
-        for (int e = 0; e < EXPERTS; ++e)
+        for (int e = 0; e < num_expert; ++e)
         {
           // TODO: opt actual M by shfl
           // int32_t cur_tokens = actual_M[e];
           // int32_t cur_tokens = __shfl(local_tokens, e);
-          int32_t cur_tokens = __builtin_amdgcn_readlane(local_tokens, e);
+          int32_t cur_tokens = actual_M[e];
           int m_tiles = ceil_div(cur_tokens, BLOCK_M);
           int32_t cur_expert_tiles = m_tiles * N_TILES;
           // expert base ptr
@@ -621,7 +620,6 @@ namespace DEEP_GEMM
       }
 
       template <class Acc_Type,
-                int32_t EXPERTS,
                 int N,
                 int K,
                 int BLOCK_M,
@@ -710,16 +708,16 @@ namespace DEEP_GEMM
         int32_t last_expert_end = 0;
         // record each expert tokens
         int32_t local_tokens = 0;
-        if (lane_id < EXPERTS)
+        if (lane_id < num_expert)
         {
           local_tokens = actual_M[lane_id];
         }
-        for (int e = 0; e < EXPERTS; ++e)
+        for (int e = 0; e < num_expert; ++e)
         {
           // TODO: opt actual M by shfl
           // int32_t cur_tokens = actual_M[e];
           // int32_t cur_tokens = __shfl(local_tokens, e);
-          int32_t cur_tokens = __builtin_amdgcn_readlane(local_tokens, e);
+          int32_t cur_tokens = actual_M[e];
           int m_tiles = ceil_div(cur_tokens, BLOCK_M);
           int32_t cur_expert_tiles = m_tiles * N_TILES;
           // expert base ptr
@@ -913,18 +911,17 @@ namespace DEEP_GEMM
         MOE_LL_OVERLAP_SWITCH(b_overlap, [&]
                               { MOE_LL_TYPE_SWITCH(type_a, [&]
                                                    { MOE_LL_CU_SWITCH(cu, [&]
-                                                                      { MOE_LL_E_SWITCH(num_expert, [&]
-                                                                                        { MOE_LL_N_SWITCH(n, [&]
+                                                                      { MOE_LL_N_SWITCH(n, [&]
                                                                                                           { MOE_LL_K_SWITCH(k, [&]
                                                                                                                             { dim3 grid(CUs, 1, 1);
                                                                                                 if (b_block_wise)
                                                                                                 {
-                                                                                                  kGroupGemmBlockWise_<Acc_Type, EXPERTS, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs,SBO><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC,d_signal);
+                                                                                                  kGroupGemmBlockWise_<Acc_Type, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs,SBO><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC,d_signal);
 
                                                                                                 }else{
-                                                                                                  kGroupGemm<Acc_Type, EXPERTS, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
+                                                                                                  kGroupGemm<Acc_Type, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
 
-                                                                                                } }) }) }) }) }) })
+                                                                                                } }) }) }) }) })
       }
 
       void masked_fp8_gemm(
