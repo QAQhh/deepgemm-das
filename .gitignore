@@ -26,3 +26,9 @@ run.sh
 **/*.txt
 test/**/*.json
 3rdparty/hipblaslt-install
+
+# Hipify generated files under csrc at any depth.
+csrc/**/*.hip
+csrc/**/*_hip.cuh
+csrc/**/*_hip.hpp
+csrc/**/*_hip.h

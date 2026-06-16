@@ -6,7 +6,7 @@
 
 #include <string>
 
-namespace fp8_contig_ll_v75 {
+namespace m_grouped_fp8_gemm_nt_contiguous_bm128_bn256_bk64_nloop4 {
 
 template <typename scalar_t, size_t len>
 using vec = __attribute__((__vector_size__(len * sizeof(scalar_t)))) scalar_t;
@@ -203,33 +203,8 @@ __device__ __forceinline__ void wait_lgkmcnt_zero() {
    (IDX) == 1 ? b_odd1 :                                                        \
    (IDX) == 2 ? b_odd2 : b_odd3)
 
-// v75 数字总览：
-// 1. CTA 负责 C[BM, BN] = C[128, 256]。
-// 2. K 方向每次推进 BK=64，所以一次 K tile 做 A[128,64] x B[64,256]。
-// 3. 一个 CTA 有 4 个 wave/warp，每个 wave=64 lanes，总线程数 4*64=256。
-// 4. 4 个 warp 按 1M x 4N 排布，每个 warp 覆盖四个连续 N16 fragment：
-//      warp0 -> C[ 0:128,   0: 64]
-//      warp1 -> C[ 0:128,  64:128]
-//      warp2 -> C[ 0:128, 128:192]
-//      warp3 -> C[ 0:128, 192:256]
-// 5. 每个 warp 负责 C[128,64]，内部拆成 8*4 个 M16xN16 MMAC subtile。
-// 6. MMAC 指令是 16x16x32，BK64 需要连续做 2 次 K32 MMAC。
-// 7. A 进 LDS：每个 warp 发两条 matrix_load_64x16_b8，
-//    分别搬 A[M16,K64] 的上半和下半；4 个 warp 合起来覆盖 A[M128,K64]。
-// 8. A LDS 使用双 stage：
-//      stage0: byte [0, 8192)
-//      stage1: byte [8192, 16384)
-//    total LDS = 128*64*2 = 16384B。
-// 9. B 不进 LDS：每个 warp 直接 buffer_load B[K64,N64] 到寄存器。
-// 10. 当前版本严格按序章 / 主循环 / 收尾组织 A 双 stage pipeline：
-//     prologue 预加载 even tile0；
-//     steady state 先 load 当前 tile，再 compute 上一个 tile，最后 wait 当前 tile；
-//     tail 先发最后一个 odd tile，再 compute final even，最后 compute final odd。
-// 11. v75 基于 v73，只把 BM 从 64 扩到 128，继续保持 no-setprio：
-//     main compute 保留 vmcnt(5)；
-//     tail even 保留 vmcnt(2)。
 template <int BlockM, int BlockN, int BlockK, int NumWarps, int NLoopNum>
-__global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
+__global__ __launch_bounds__(256, 1) void kernel(
     const char* __restrict__ input,
     const char* __restrict__ packed_weight_w6,
     const float* __restrict__ input_scale,
@@ -251,22 +226,22 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
   return;
 #else
 
-  constexpr int kWarpSize = 64;          // AMD 一个 wave 有 64 lanes。
-  constexpr int kMmacRows = 16;          // 单条 MMAC 输出 M 方向 16 行。
-  constexpr int kMmacCols = 16;          // 单条 MMAC 输出 N 方向 16 列。
-  constexpr int kMmacVgprs = 4;          // 每个 lane 输出 4 个 fp32 accumulator。
-  constexpr int kWarpM = 128;            // 每个 warp 覆盖 M128。
-  constexpr int kMSubtiles = kWarpM / kMmacRows;  // 128/16=8 个 M subtile。
-  constexpr int kAccumTile = 32;         // fp8 MMAC 的 K 粒度是 32。
-  constexpr int kK64Tile = 64;           // 本版 BK=64，也是一整段 A matrix_load 宽度。
-  constexpr int kALdsRowPairStride = 128;  // LDS 中相邻 row-pair 的字节跨度。
-  constexpr int kKLoops = BlockK / kAccumTile;   // 64/32=2 次 MMAC。
-  constexpr int kK64Loops = BlockK / kK64Tile;   // 64/64=1 个 K64 包。
-  constexpr int kNFragments = 4;                 // 本版每 warp 计算 4 个 N16。
-  constexpr int kAStageBytes = BlockM * BlockK;  // A LDS stage: 128*64=8192B。
-  constexpr int kAStages = 2;                    // A LDS 使用 even/odd 双 stage。
-  constexpr int kALdsTotalBytes = kAStages * kAStageBytes;  // 2*8192=16384B。
-  constexpr int kALdsTileBytes = kMmacRows * BlockK;  // 一个 M16xK64 小块 1024B。
+  constexpr int kWarpSize = 64;
+  constexpr int kMmacRows = 16;
+  constexpr int kMmacCols = 16;
+  constexpr int kMmacVgprs = 4;
+  constexpr int kWarpM = 128;
+  constexpr int kMSubtiles = kWarpM / kMmacRows;
+  constexpr int kAccumTile = 32;
+  constexpr int kK64Tile = 64;
+  constexpr int kALdsRowPairStride = 128;
+  constexpr int kKLoops = BlockK / kAccumTile;
+  constexpr int kK64Loops = BlockK / kK64Tile;
+  constexpr int kNFragments = 4;
+  constexpr int kAStageBytes = BlockM * BlockK;
+  constexpr int kAStages = 2;
+  constexpr int kALdsTotalBytes = kAStages * kAStageBytes;
+  constexpr int kALdsTileBytes = kMmacRows * BlockK;
   static_assert(kMSubtiles == 8,
                 "each warp computes eight 16-row M subtiles");
   static_assert(kKLoops == 2,
@@ -278,8 +253,8 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
 
   __align__(16) __shared__ char a_lds[kALdsTotalBytes];
 
-  const int n_block_id = blockIdx.x;       // grid.x 沿 N，步长 BN=256。
-  const int m_block_id = blockIdx.y;       // grid.y 沿 M，步长 BM=128。
+  const int n_block_id = blockIdx.x;
+  const int m_block_id = blockIdx.y;
   const int m_block_start = m_block_id * BlockM;
   if (m_block_start >= size_m) {
     return;
@@ -291,20 +266,20 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
   }
   const int32_t expert_id_s = __builtin_amdgcn_readfirstlane(expert_id);
 
-  const int thread_id = threadIdx.x;       // 0..255。
-  const int warp_id_v = thread_id >> 6;    // 0..3，每 64 lanes 一个 warp。
+  const int thread_id = threadIdx.x;
+  const int warp_id_v = thread_id >> 6;
   const int warp_id = __builtin_amdgcn_readfirstlane(warp_id_v);
-  const int warp_m_group = 0;              // 4 个 warp 都复用同一个 M128 区域。
-  const int warp_n_group = warp_id;        // 0..3，选择 4 个 N64 分片。
-  const int lane_id = thread_id & (kWarpSize - 1);  // warp 内 0..63。
-  const int lane_row = lane_id & 15;                // 0..15，对应 MMAC M16。
-  const int lane_group = lane_id >> 4;              // 0..3，对应 K64 中 4 个 K16。
+  const int warp_m_group = 0;
+  const int warp_n_group = warp_id;
+  const int lane_id = thread_id & (kWarpSize - 1);
+  const int lane_row = lane_id & 15;
+  const int lane_group = lane_id >> 4;
 
-  const int n_block_start = n_block_id * BlockN;  // 当前 CTA 的 N256 起点。
-  const int k_tiles = size_k / BlockK;            // K 总循环次数，例如 4096/64=64。
+  const int n_block_start = n_block_id * BlockN;
+  const int k_tiles = size_k / BlockK;
   const int expert_b_base =
       static_cast<int>(static_cast<int64_t>(expert_id_s) * size_n * size_k);
-  const int b_n_tiles = size_n / kMmacCols;  // packed W6 的 N/16 tile 数。
+  const int b_n_tiles = size_n / kMmacCols;
 
   vec4_f32 acc[kMSubtiles][kNFragments];
 #pragma unroll
@@ -315,27 +290,17 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
     }
   }
 
-  // A 搬运：warp0..3 每个 warp 搬两个 M16 stripe。
-  // 第一组覆盖 M0..M63，第二组覆盖 M64..M127，合成 A[M128,K64]。
   const int a_load_m0 = warp_id * kMmacRows;
   const int a_load_m1 = a_load_m0 + NumWarps * kMmacRows;
   const int a_lds_write_bytes0 = a_load_m0 * BlockK;
   const int a_lds_write_bytes1 = a_load_m1 * BlockK;
   const int a_lds_base_addr =
       static_cast<int>(reinterpret_cast<size_t>(a_lds));
-  // N 计算：warp_n_group 选择四个连续 N16 fragment，lane_id&15 选择 fragment 内具体列。
   const int logical_n_base =
       n_block_start + warp_n_group * kNFragments * kMmacCols +
       (lane_id & 15);
   const int warp_m_start = warp_m_group * kWarpM;
 
-  // --- 1. 初始化 ---
-  // 一个 CTA 做 BM128 x BN256 x BK64。
-  // 4 个 warp 做 1M x 4N 排布；每个 warp 负责 M128 x N64。
-  // A 在 LDS 中共享；B 不进 LDS，每个 warp 直接从 global 取自己负责的 N64。
-  // 本版 A LDS 使用双 stage：
-  //   stage0/even 保存偶数 k_tile；
-  //   stage1/odd  保存奇数 k_tile。
   BOperand b_even0;
   BOperand b_even1;
   BOperand b_even2;
@@ -345,18 +310,13 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
   BOperand b_odd2;
   BOperand b_odd3;
   AOperand a_regs[2];
-  const int a_lane_row_pair = lane_row >> 1;  // 0..7，每两个 lane 对应一个 row-pair。
-  const int a_lane_col_group = lane_group;    // 0..3，对应 K 方向 4 个 16B group。
+  const int a_lane_row_pair = lane_row >> 1;
+  const int a_lane_col_group = lane_group;
   const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3;
-  const int a_lane_odd_k = (lane_id & 1) * kK64Tile;  // 奇偶 lane 选择 row-pair 内两个 64B 半区。
+  const int a_lane_odd_k = (lane_id & 1) * kK64Tile;
   const int a_stage0_base_addr = a_lds_base_addr;
   const int a_stage1_base_addr = a_lds_base_addr + kAStageBytes;
 
-  // --- 2. 序章 (Prolog) ---
-  // prologue 只准备第一个 even tile：
-  //   A tile0 -> LDS stage0；
-  //   B tile0 -> b_even0..3；
-  //   wait 后 stage0/even 成为主循环第一段 compute 的输入。
   {
     const int k_base = 0;
     const char* a_ptr0 =
@@ -390,16 +350,7 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
   }
   wait_vmcnt4_barrier();
 
-  // --- 3. 主循环 (Steady State) ---
-  // 每轮处理一对 odd/even tile，不使用动态 stage 下标：
-  //   3a load odd  -> stage1 / b_odd；
-  //   3b compute even；
-  //   3c wait odd ready；
-  //   3d load even -> stage0 / b_even；
-  //   3e compute odd；
-  //   3f wait even ready。
   for (int k_tile = 1; k_tile < k_tiles - 1; k_tile += 2) {
-    // 3a. 加载当前 odd tile 到 stage1/odd。
     {
       const int k_base = k_tile * BlockK;
       const char* a_ptr0 =
@@ -432,10 +383,7 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
       }
     }
 
-    // 3b. 计算已经就绪的 even tile，从 stage0/even 读 A。
     {
-      // A LDS -> A regs 使用 2 槽滚动：
-      // 先读当前 M16，计算当前时预读下一个 M16。
       DS_READ_A_M16_FROM_LDS(a_stage0_base_addr, warp_m_start/kMmacRows, a_regs[0]);
       wait_lgkmcnt_zero();
       wait_vmcnt5_zero();
@@ -466,11 +414,8 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
       }
     }
 
-    // 3c. 等待 odd tile 的 A matrix_load 进 LDS；odd B 在 MMAC 前补等。
-    //     这里仍保留 v69 已验证正确的保守 barrier 位置。
     wait_vmcnt4_barrier();
 
-    // 3d. 加载当前 even tile 到 stage0/even。
     {
       const int k_base = (k_tile + 1) * BlockK;
       const char* a_ptr0 =
@@ -503,7 +448,6 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
       }
     }
 
-    // 3e. 计算已经就绪的 odd tile，从 stage1/odd 读 A。
     {
       DS_READ_A_M16_FROM_LDS(a_stage1_base_addr, warp_m_start/kMmacRows, a_regs[0]);
       wait_lgkmcnt_zero();
@@ -535,14 +479,9 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
       }
     }
 
-    // 3f. 等待 even tile 的 A matrix_load 进 LDS；even B 在 MMAC 前补等。
-    //     这里仍保留 v69 已验证正确的保守 barrier 位置。
     wait_vmcnt4_barrier();
   }
 
-  // --- 4. 收尾 (Tail) ---
-  // 主循环退出时，最后一个 even tile 已经在 stage0/even 中就绪。
-  // 这里先发最后一个 odd tile 的 load，再计算 even tile，最后等待并计算 odd tile。
   {
     const int tail_odd_tile = k_tiles - 1;
     const int k_base = tail_odd_tile * BlockK;
@@ -576,7 +515,6 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
     }
   }
 
-  // 4a. 计算最后一个 even tile。
   {
     DS_READ_A_M16_FROM_LDS(a_stage0_base_addr, warp_m_start/kMmacRows, a_regs[0]);
     wait_lgkmcnt_zero();
@@ -608,7 +546,6 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
     }
   }
 
-  // 4b. 等待最后一个 odd tile 的 A matrix_load 到达，再从 stage1/odd 计算。
   wait_vmcnt4_barrier();
   {
     DS_READ_A_M16_FROM_LDS(a_stage1_base_addr, warp_m_start/kMmacRows, a_regs[0]);
@@ -641,9 +578,6 @@ __global__ __launch_bounds__(256, 1) void fp8_contig_ll_kernel(
     }
   }
 
-  // --- 5. 写回全局内存 ---
-  // N 维在 launch 侧保证按 BN=256 对齐；先缓存本 wave 负责列的 scale，
-  // 避免每个 M subtile 重复加载同一组 weight_scale。
   float col_scale[kNFragments][kMmacVgprs];
 #pragma unroll
   for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
@@ -727,7 +661,7 @@ int resolve_n_loop_num(int size_n, int requested) {
 }
 
 template <int NLoopNum>
-void launch_fp8_contig_ll_nloop(torch::Tensor input,
+void launch_nloop(torch::Tensor input,
                                 torch::Tensor b_qweight,
                                 torch::Tensor output,
                                 torch::Tensor a_scale,
@@ -751,9 +685,9 @@ void launch_fp8_contig_ll_nloop(torch::Tensor input,
   TORCH_CHECK(output.size(0) == size_m && output.size(1) == size_n,
               "output must be [M,N] matching input and packed weight");
   TORCH_CHECK(size_k % (2 * kBlockK) == 0,
-              "K must be divisible by 128 for v75 two-stage A pipeline");
+              "K must be divisible by 128 for the two-stage A pipeline");
   TORCH_CHECK(size_k >= 2 * kBlockK,
-              "K must be at least 128 for v75 two-stage A pipeline");
+              "K must be at least 128 for the two-stage A pipeline");
   TORCH_CHECK(size_n % kBlockN == 0,
               "N must be divisible by BLOCK_N=256 for contiguous FP8 BN256");
   TORCH_CHECK(input.scalar_type() == at::kFloat8_e4m3fn,
@@ -764,7 +698,7 @@ void launch_fp8_contig_ll_nloop(torch::Tensor input,
                   ceil_div(size_m, kBlockM), 1);
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
 
-  fp8_contig_ll_kernel<kBlockM, kBlockN, kBlockK, kNumWarps, NLoopNum>
+  kernel<kBlockM, kBlockN, kBlockK, kNumWarps, NLoopNum>
       <<<grid, block, 0, stream>>>(
           reinterpret_cast<const char*>(input.data_ptr()),
           reinterpret_cast<const char*>(b_qweight.data_ptr()),
@@ -791,7 +725,7 @@ bool current_device_is_gfx938() {
 }
 
 
-torch::Tensor fp8_contig_ll(torch::Tensor input,
+torch::Tensor run(torch::Tensor input,
                             torch::Tensor b_qweight,
                             torch::Tensor output,
                             torch::Tensor a_scale,
@@ -805,7 +739,7 @@ torch::Tensor fp8_contig_ll(torch::Tensor input,
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda(),
               "input, packed weight, and output must be CUDA tensors");
   TORCH_CHECK(current_device_is_gfx938(),
-              "fp8_contig_ll_v75 requires gfx938");
+              "contiguous FP8 kernel requires gfx938");
   TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
   TORCH_CHECK(b_qweight.is_contiguous(), "packed weight must be contiguous");
   TORCH_CHECK(output.is_contiguous(), "output must be contiguous");
@@ -850,20 +784,9 @@ torch::Tensor fp8_contig_ll(torch::Tensor input,
       resolve_n_loop_num(static_cast<int>(output.size(1)),
                          static_cast<int>(n_loop_num));
   (void)resolved_n_loop;
-  launch_fp8_contig_ll_nloop<4>(input, b_qweight, output, a_scale_kernel, b_scale_kernel,
+  launch_nloop<4>(input, b_qweight, output, a_scale_kernel, b_scale_kernel,
                                 m_indices);
   return output;
 }
 
-}  // namespace fp8_contig_ll_v75
-
-#ifndef FP8_CONTIG_LL_V75_NO_TORCH_REGISTRATION
-TORCH_LIBRARY(deep_gemm_versions_v75, m) {
-  m.def("fp8_contig_ll(Tensor input, Tensor b_qweight, Tensor output, "
-        "Tensor a_scale, Tensor b_scale, Tensor m_indices, int block_m, "
-        "int block_n, int n_loop_num) -> Tensor");
-  m.impl("fp8_contig_ll", torch::kCUDA, &fp8_contig_ll_v75::fp8_contig_ll);
 }
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}
-#endif
