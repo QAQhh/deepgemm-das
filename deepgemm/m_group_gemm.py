@@ -80,13 +80,14 @@ def m_grouped_w8a8_gemm_nt_masked_ll(
     expected_m_per_group: int,
     config: Optional[Dict[str, Any]] = None,
     *,
-    block_wise: bool = True,
+    block_wise: bool = False,
     cu: int = 128,
 ) -> torch.Tensor:
     """W8A8 entry point for low-latency masked GEMM.
 
     b[0] must be 6-D packed weights from pack_int8_weight_enk_to_w6_low_latency.
-    Use block_wise=False with 2-D per-token / per-channel scales. config is reserved.
+    The default scale layout is 2-D per-token / per-channel; set
+    block_wise=True for block-wise scales. config is reserved.
     """
     experts = int(a[0].shape[0])
     if int(masked_m.numel()) != experts:
@@ -97,6 +98,27 @@ def m_grouped_w8a8_gemm_nt_masked_ll(
         raise ValueError(
             f"b[0].shape[0] ({b[0].shape[0]}) != expert count ({experts})"
         )
+
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+    if not block_wise:
+        if a_scale.dim() == 3:
+            if a_scale.size(-1) != 1:
+                raise ValueError(
+                    "channel-wise a_scale must have shape [E,M] or [E,M,1], "
+                    f"got {tuple(a_scale.shape)}"
+                )
+            a_scale = a_scale.squeeze(-1)
+        if b_scale.dim() == 3:
+            if b_scale.size(-1) != 1:
+                raise ValueError(
+                    "channel-wise b_scale must have shape [E,N] or [E,N,1], "
+                    f"got {tuple(b_scale.shape)}"
+                )
+            b_scale = b_scale.squeeze(-1)
+    a = (matrix_a, a_scale.contiguous())
+    b = (matrix_b, b_scale.contiguous())
+
     m_grouped_gemm_fp8_fp8_bf16_nt_masked(
         a,
         b,
