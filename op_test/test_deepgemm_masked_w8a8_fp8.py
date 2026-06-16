@@ -38,7 +38,6 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
     if not (
         n_ll in (2048, 3072, 4096, 6144, 7168)
         and k_ll in (1024, 1536, 2048, 3072, 6144, 7168)
-        and e_ll in (1, 16, 32, 64)
     ):
         raise ValueError(
             "m_grouped_fp8_gemm_nt_masked_ll: (N,K,E) must match MOE_LL_*_SWITCH in "
@@ -222,7 +221,7 @@ def main():
     k_list=[6144, 2048]
     # k_list=[6272, 2176]
     
-    E=64
+    E_list=[1, 6, 7, 8, 12, 16, 24, 28, 32, 48, 64]
     expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
     # expected_m_per_group_list = [16]
     out_dtype=torch.bfloat16
@@ -244,40 +243,41 @@ def main():
     df_tflops = []
     df_bandwidth = []
 
-    for expected_m_per_group in expected_m_per_group_list:
-        for i in range(0,len(k_list),1):
-            print("expected_m_per_group:{} n:{} k:{} ".format(expected_m_per_group, n_list[i],k_list[i]))
-            input,input_scale,weight,weight_scale,masked_m,signal=_deepgemm_masked_generate(m=m, n=n_list[i],
-                    k=k_list[i],E=E,out_dtype=out_dtype,expected_m_per_group=expected_m_per_group, enable_overlap=enable_overlap)
-            
-            # print("signal:", signal)
-            # masked_m = torch.tensor([165, 18, 19, 20, 16, 18, 19, 20, 16, 18, 19, 20, 16, 18, 0, 0, ], device='cuda', dtype=torch.int)
-            print("masked_m:", masked_m)
-            asm_cost_gemm = deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_scale, masked_m, expected_m_per_group, out_dtype, enable_overlap, signal)
-            deepgemm_asm_costs.append(asm_cost_gemm)
-            df_E.append(E)
-            df_m.append(m)
-            df_n.append(n_list[i])
-            df_k.append(k_list[i])
-            df_expected_m.append(expected_m_per_group)
+    for E in E_list:
+        for expected_m_per_group in expected_m_per_group_list:
+            for i in range(0,len(k_list),1):
+                print("E:{} expected_m_per_group:{} n:{} k:{} ".format(E, expected_m_per_group, n_list[i],k_list[i]))
+                input,input_scale,weight,weight_scale,masked_m,signal=_deepgemm_masked_generate(m=m, n=n_list[i],
+                        k=k_list[i],E=E,out_dtype=out_dtype,expected_m_per_group=expected_m_per_group, enable_overlap=enable_overlap)
+                
+                # print("signal:", signal)
+                # masked_m = torch.tensor([165, 18, 19, 20, 16, 18, 19, 20, 16, 18, 19, 20, 16, 18, 0, 0, ], device='cuda', dtype=torch.int)
+                print("masked_m:", masked_m)
+                asm_cost_gemm = deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_scale, masked_m, expected_m_per_group, out_dtype, enable_overlap, signal)
+                deepgemm_asm_costs.append(asm_cost_gemm)
+                df_E.append(E)
+                df_m.append(m)
+                df_n.append(n_list[i])
+                df_k.append(k_list[i])
+                df_expected_m.append(expected_m_per_group)
 
-            valid_m = masked_m.sum().item()
-            print("valid_m:", valid_m, "masked_m:", masked_m)
-            computes = 2 * valid_m * n_list[i] * k_list[i]
-            tflops_asm = computes / (asm_cost_gemm / 1e6) / 1e12
+                valid_m = masked_m.sum().item()
+                print("valid_m:", valid_m, "masked_m:", masked_m)
+                computes = 2 * valid_m * n_list[i] * k_list[i]
+                tflops_asm = computes / (asm_cost_gemm / 1e6) / 1e12
 
-            data_bytes = (valid_m * k_list[i] + k_list[i] * n_list[i] * E + valid_m * n_list[i] * 2)# bfloat16)   
-            bandwidth_asm = data_bytes / (asm_cost_gemm / 1e6) / 1e9
+                data_bytes = (valid_m * k_list[i] + k_list[i] * n_list[i] * E + valid_m * n_list[i] * 2)# bfloat16)   
+                bandwidth_asm = data_bytes / (asm_cost_gemm / 1e6) / 1e9
 
-            
-            print("------------------------------------------------------")
-            print("deepgemm asm cost: {:.2f} us, {:.2f} TFlops".format(asm_cost_gemm, tflops_asm))
-            print("deepgemm asm bandwidth: {:.2f} GB/s".format(bandwidth_asm))
-            print("------------------------------------------------------") 
+                
+                print("------------------------------------------------------")
+                print("deepgemm asm cost: {:.2f} us, {:.2f} TFlops".format(asm_cost_gemm, tflops_asm))
+                print("deepgemm asm bandwidth: {:.2f} GB/s".format(bandwidth_asm))
+                print("------------------------------------------------------") 
 
 
-            df_tflops.append(tflops_asm)
-            df_bandwidth.append(bandwidth_asm)
+                df_tflops.append(tflops_asm)
+                df_bandwidth.append(bandwidth_asm)
 
 
     df = pd.DataFrame({'E':df_E, 'm':df_m,'n':df_n,'k':df_k,'expected_m':df_expected_m,'asm deepgemm 耗时(us)': deepgemm_asm_costs,'asm deepgemm TFlops':df_tflops,'asm deepgemm Bandwidth(GB/s)':df_bandwidth})
