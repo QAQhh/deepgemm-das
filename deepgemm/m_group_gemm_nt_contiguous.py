@@ -85,15 +85,35 @@ def m_grouped_i8_gemm_nt_contiguous(
     b: tuple[torch.Tensor, torch.Tensor],
     output: torch.Tensor,
     m_indices: torch.Tensor,
-    config: Optional[Dict[str, Any]] = {"MODE": 1000},
+    config: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
-    mode = config["MODE"]
     input, a_scale = a
     b_qweight, b_scale = b
-    return op.m_grouped_w8a8_gemm_nt_contiguous(
-        input, b_qweight, output, a_scale, b_scale, m_indices, mode
+    if config is None:
+        block_m, block_n, n_loop_num = 128, 256, 4
+    else:
+        block_m = int(config.get("BLOCK_M", config.get("MODE", 128)))
+        block_n = int(config.get("BLOCK_N", 256))
+        n_loop_num = int(config.get("N_LOOP_NUM", 4))
+    if b_qweight.dim() != 6:
+        raise ValueError(
+            "m_grouped_i8_gemm_nt_contiguous expects W6 packed weight "
+            "[E,K/64,N/16,4,16,16] from pack_int8_weight_enk_to_w6_low_latency"
+        )
+    if m_indices.dtype != torch.int32:
+        m_indices = m_indices.to(torch.int32)
+    torch.ops.deep_gemm.m_grouped_i8_gemm_nt_contiguous(
+        input,
+        b_qweight,
+        output,
+        a_scale.contiguous(),
+        b_scale.contiguous(),
+        m_indices.contiguous(),
+        block_m,
+        block_n,
+        n_loop_num,
     )
-
+    return output
 
 def m_grouped_i8_gemm_nt_contiguous_nopad(
     a: tuple[torch.Tensor, torch.Tensor],

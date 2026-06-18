@@ -3,7 +3,7 @@ from typing import Type
 import pandas as pd
 import triton
 from deepgemm import m_grouped_i8_gemm_nt_contiguous
-from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
+from deepgemm.m_group_gemm import pack_int8_weight_enk_to_w6_low_latency
 
 seed = 0
 torch.manual_seed(seed)
@@ -125,7 +125,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
             print("m:{} n:{} k:{}".format(m, n, k))
             a_int8, a_scale = a
             b_int8, b_scale = b
-            w = weight8bit_nt_kpack2_marlin(b_int8)
+            w = pack_int8_weight_enk_to_w6_low_latency(b_int8)
             b = [w, b_scale]
 
             for _ in range(warmup_iters):
@@ -162,7 +162,7 @@ def deepgemm_contiguous_w8a8_benchmark(
     )
     a_int8, a_scale = a
     b_int8, b_scale = b
-    w = weight8bit_nt_kpack2_marlin(b_int8)
+    w = pack_int8_weight_enk_to_w6_low_latency(b_int8)
     b = [w, b_scale]
 
     # warm up
