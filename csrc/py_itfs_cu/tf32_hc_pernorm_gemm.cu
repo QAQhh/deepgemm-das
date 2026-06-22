@@ -320,7 +320,7 @@ __global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
     lgkmcnt_wait_barrier(0);
 
     //0 + 16 + 32 + 48
-    if (lane_id < 16 && warp_idx * WARP_M + lane_id < shape_m) {
+    if (lane_id < 16 && warp_idx * WARP_M + lane_id < actual_m) {
         float sqr_sum_acc_1 = 0;
         sqr_sum_acc_1 += sqr_lds[warp_idx * 64 + lane_id];
         sqr_sum_acc_1 += sqr_lds[warp_idx * 64 + lane_id + 16];

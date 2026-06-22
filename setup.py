@@ -2,6 +2,7 @@ import torch
 from typing import List, Optional, Union
 import glob
 import os
+import shutil
 import shlex
 import subprocess
 import sys
@@ -97,6 +98,19 @@ def _join_rocm_home(*paths) -> str:
         raise EnvironmentError('ROCM_HOME environment variable is not set. ')
     return os.path.join(ROCM_HOME, *paths)
 
+def _find_hip_compiler() -> str:
+    for compiler in [
+        os.environ.get('AICC'),
+        shutil.which('aicc'),
+        '/opt/dtk/bin/aicc',
+        '/opt/dtk/aillvm/bin/aicc',
+        os.environ.get('HIPCC'),
+        shutil.which('hipcc'),
+    ]:
+        if compiler and os.path.exists(compiler):
+            return compiler
+    return _join_rocm_home('bin', 'hipcc')
+
 def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, sources,
                       objects, ldflags, library_target, with_cuda) -> None:
     def sanitize_flags(flags):
@@ -117,7 +131,7 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
     config.append(f'cxx = {compiler}')
     if with_cuda:
         if IS_HIP_EXTENSION:
-            nvcc = _join_rocm_home('bin', 'hipcc')
+            nvcc = _find_hip_compiler()
         config.append(f'nvcc = {nvcc}')
     flags = [f'cflags = {" ".join(cflags)}']
     flags.append(f'post_cflags = {" ".join(post_cflags)}')
@@ -341,7 +355,7 @@ def get_extensions():
     define_macros.append(('TORCH_EXTENSION_NAME', 'op'))
 
     # 全局默认编译选项（移除链接选项，链接选项应该在 extra_link_args 中）
-    extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w','-mllvm -enable-num-vgprs-512=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
+    extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w', '-mllvm', '-enable-num-vgprs-512=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
     if torch_version_over110():
         extra_compile_args['nvcc'].append('-DTORCH_VERSION_OVER_110')
     
