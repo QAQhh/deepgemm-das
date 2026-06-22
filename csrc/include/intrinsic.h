@@ -382,11 +382,11 @@ __forceinline__ __device__ void matrix_load_b8_lds_trans_builtin(size_t lds_addr
   #if defined(__gfx938__)
     int soffset = lds_addr_warp + 0x80000000;
     if constexpr (INSTM == 64 && INSTNM == 16) 
-        __builtin_hcu_matrix_load_64x16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_64X16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
     else if constexpr (INSTM == 128 && INSTNM == 16)
-        __builtin_hcu_matrix_load_128x16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_128X16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
     else if constexpr (INSTM == 64 && INSTNM == 32)
-        __builtin_hcu_matrix_load_64x32_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_64X32_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
   #endif
 }
 
@@ -395,11 +395,11 @@ __forceinline__ __device__ void matrix_load_b8_lds_builtin(size_t lds_addr_warp,
   #if defined(__gfx938__)
     int soffset = lds_addr_warp + 0x00000000;
     if constexpr (INSTM == 64 && INSTNM == 16) 
-        __builtin_hcu_matrix_load_64x16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_64X16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
     else if constexpr (INSTM == 128 && INSTNM == 16)
-        __builtin_hcu_matrix_load_128x16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_128X16_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
     else if constexpr (INSTM == 64 && INSTNM == 32)
-        __builtin_hcu_matrix_load_64x32_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_64X32_b8(rsrc, (__attribute__((address_space(3))) char*)(soffset), 0, T, R, 0, 0);
   #endif
 }
 
@@ -408,11 +408,11 @@ __forceinline__ __device__ void matrix_load_b16_lds_builtin(size_t lds_addr_warp
   #if defined(__gfx938__)
     int soffset = lds_addr_warp + 0x00000000;
     if constexpr (INSTM == 32 && INSTNM == 16)
-        __builtin_hcu_matrix_load_32x16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_32X16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
     else if constexpr (INSTM == 32 && INSTNM == 32)
-        __builtin_hcu_matrix_load_32x32_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_32X32_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
     else if constexpr (INSTM == 64 && INSTNM == 16)
-        __builtin_hcu_matrix_load_64x16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_64X16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
   #endif
 }
 
@@ -421,11 +421,11 @@ __forceinline__ __device__ void matrix_load_b16_lds_trans_builtin(size_t lds_add
   #if defined(__gfx938__)
     int soffset = lds_addr_warp + 0x80000000;
     if constexpr (INSTM == 32 && INSTNM == 16)
-        __builtin_hcu_matrix_load_32x16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_32X16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
     else if constexpr (INSTM == 32 && INSTNM == 32)
-        __builtin_hcu_matrix_load_32x32_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_32X32_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
     else if constexpr (INSTM == 64 && INSTNM == 16)
-        __builtin_hcu_matrix_load_64x16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
+        __builtin_hcu_matrix_load_64X16_b16(rsrc, (__attribute__((address_space(3))) short*)(soffset), 0, T, R, 0, 0);
   #endif
 }
 
