@@ -113,6 +113,37 @@
         py::arg("alpha"), \
         py::arg("beta"),  \
         py::arg("bias"));
+
+#define W8A16_LINEAR_PYBIND \
+    m.def("w8a16_linear", &deepgemm::w8a16_linear, "w8a16_linear", \
+        py::arg("a"), \
+        py::arg("b"), \
+        py::arg("scale"), \
+        py::arg("num_k_warps") = 0, \
+        py::arg("n_per_warp") = 0, \
+        py::arg("k_per_warp") = 0, \
+        py::arg("num_n_warps") = 0, \
+        py::arg("splitk") = 0, \
+        py::arg("block_m") = 0, \
+        py::arg("weight_layout") = 0); \
+    m.def("w8a16_linear_bias", &deepgemm::w8a16_linear_bias, "w8a16_linear_bias", \
+        py::arg("a"), \
+        py::arg("b"), \
+        py::arg("scale"), \
+        py::arg("bias"), \
+        py::arg("num_k_warps") = 0, \
+        py::arg("n_per_warp") = 0, \
+        py::arg("k_per_warp") = 0, \
+        py::arg("num_n_warps") = 0, \
+        py::arg("splitk") = 0, \
+        py::arg("block_m") = 0, \
+        py::arg("weight_layout") = 0); \
+    m.def("w8a16_dequant_weight", &deepgemm::w8a16_dequant_weight, "w8a16_dequant_weight", \
+        py::arg("b"), \
+        py::arg("scale")); \
+    m.def("w8a16_dequant_weight_bf16", &deepgemm::w8a16_dequant_weight_bf16, "w8a16_dequant_weight_bf16", \
+        py::arg("b"), \
+        py::arg("scale"));
 #define TF32_HC_PERNORM_GEMM_PYBIND \
     m.def("tf32_hc_pernorm_gemm", &deepgemm::tf32_hc_pernorm_gemm, "tf32_hc_pernorm_gemm", \
         py::arg("A"), \

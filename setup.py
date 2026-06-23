@@ -353,6 +353,9 @@ def get_extensions():
     define_macros = []
     # 显式设置 TORCH_EXTENSION_NAME 宏，确保编译时正确设置
     define_macros.append(('TORCH_EXTENSION_NAME', 'op'))
+    build_only_w8a16 = os.environ.get("DEEPGEMM_BUILD_ONLY_W8A16") == "1"
+    if build_only_w8a16:
+        define_macros.append(("DEEPGEMM_BUILD_ONLY_W8A16", "1"))
 
     # 全局默认编译选项（移除链接选项，链接选项应该在 extra_link_args 中）
     extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w', '-mllvm', '-enable-num-vgprs-512=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
@@ -362,7 +365,13 @@ def get_extensions():
     # 链接选项
     extra_link_args = ['-ldl', '-lrocblas', '-lhipblaslt', '-lhipblas']
     
-    op_files = glob.glob('./csrc/py_itfs_cu/*.cu') + glob.glob('./csrc/*.cpp')
+    if build_only_w8a16:
+        op_files = [
+            './csrc/py_itfs_cu/w8a16_linear.cu',
+            './csrc/deepgemm_ops.cpp',
+        ]
+    else:
+        op_files = glob.glob('./csrc/py_itfs_cu/*.cu') + glob.glob('./csrc/*.cpp')
     extension = CUDAExtension
     rocm_home=_find_rocm_home()
     include_dirs.append(rocm_home+'/hiprand/include')
@@ -406,7 +415,8 @@ setup(
             "hsa/*",
             "hsa/*/*",
             "hsa/*/*/*",
-            "hsa/*/*/*/*"
+            "hsa/*/*/*/*",
+            "hsa/*/*/*/*/*"
         ]
     },
     ext_modules=get_extensions(),
