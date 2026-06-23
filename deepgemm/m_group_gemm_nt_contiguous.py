@@ -139,7 +139,12 @@ def m_grouped_fp8_gemm_nt_contiguous(
     input, a_scale = a
     b_qweight, b_scale = b
     if config is None:
-        block_m, block_n, n_loop_num = select_fp8_contig_hipc_config(int(input.size(0)))
+        block_m, block_n, n_loop_num = select_fp8_contig_hipc_config(
+            int(input.size(0)),
+            size_n=int(output.size(-1)),
+            size_k=int(input.size(-1)),
+            num_groups=int(b_qweight.size(0)),
+        )
     else:
         block_m = int(config.get("BLOCK_M", config.get("MODE", 128)))
         block_n = int(config.get("BLOCK_N", 256))
