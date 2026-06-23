@@ -2,13 +2,21 @@ import torch
 from typing import Type
 import pandas as pd
 import triton
-from deepgemm import m_grouped_i8_gemm_nt_contiguous
+from deepgemm import op
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
 
 seed = 0
 torch.manual_seed(seed)
 torch.cuda.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)
+
+
+def m_grouped_i8_gemm_nt_contiguous_asm(a, b, output, m_indices, mode=1000):
+    input, a_scale = a
+    b_qweight, b_scale = b
+    return op.m_grouped_w8a8_gemm_nt_contiguous(
+        input, b_qweight, output, a_scale, b_scale, m_indices, mode
+    )
 
 
 def align(x, y):
@@ -129,7 +137,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
             b = [w, b_scale]
 
             for _ in range(warmup_iters):
-                m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices)
+                m_grouped_i8_gemm_nt_contiguous_asm(a, b, d, m_indices)
             torch.cuda.synchronize()
 
             if acc_check:
@@ -167,12 +175,12 @@ def deepgemm_contiguous_w8a8_benchmark(
 
     # warm up
     for _ in range(5):
-        m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices)
+        m_grouped_i8_gemm_nt_contiguous_asm(a, b, d, m_indices)
     torch.cuda.synchronize()
 
     asm_cost_us = (
         triton.testing.do_bench(
-            lambda: m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices),
+            lambda: m_grouped_i8_gemm_nt_contiguous_asm(a, b, d, m_indices),
             quantiles=None,
             return_mode="mean",
         )
