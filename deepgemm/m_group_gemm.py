@@ -1,6 +1,7 @@
 import os
 from typing import Any, Dict, Optional, Tuple
 import torch
+from .print_size import PRINT_SIZE_ENABLED, print_low_latency_masked_size
 
 def load_deep_gemm_library():
     lib_path = os.environ.get("DEEP_GEMM_LIB_PATH")
@@ -263,6 +264,22 @@ def grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
     signal: Optional[torch.Tensor] = None,
 ):
     assert matrix_a_scale.is_contiguous()
+    if PRINT_SIZE_ENABLED:
+        print_low_latency_masked_size(
+            "low_latency_grouped_gemm",
+            matrix_a,
+            matrix_b,
+            matrix_a_scale,
+            matrix_b_scale,
+            actual_tokens,
+            matrix_c,
+            max_tokens,
+            experts,
+            cu=cu,
+            block_wise=block_wise,
+            over_lap=over_lap,
+            signal=signal,
+        )
     return torch.ops.deep_gemm.low_latency_grouped_gemm(
         matrix_a,
         matrix_b,
@@ -293,6 +310,22 @@ def grouped_gemm_fp8_fp8_bf16_nt_masked_tensor_wise_entry(
     signal: Optional[torch.Tensor] = None,
 ):
     assert matrix_a_scale.is_contiguous()
+    if PRINT_SIZE_ENABLED:
+        print_low_latency_masked_size(
+            "low_latency_grouped_gemm_tensor_wise",
+            matrix_a,
+            matrix_b,
+            matrix_a_scale,
+            matrix_b_scale,
+            actual_tokens,
+            matrix_c,
+            max_tokens,
+            experts,
+            cu=cu,
+            block_wise="tensor_wise",
+            over_lap=over_lap,
+            signal=signal,
+        )
     return torch.ops.deep_gemm.low_latency_grouped_gemm_tensor_wise(
         matrix_a,
         matrix_b,
@@ -321,6 +354,20 @@ def grouped_gemm_w4a16_nt_masked_entry(
 
 ):
     # 加入口校验
+    if PRINT_SIZE_ENABLED:
+        print_low_latency_masked_size(
+            "low_latency_w4a16_gemm",
+            matrix_a,
+            matrix_b,
+            None,
+            matrix_b_scale,
+            actual_tokens,
+            matrix_c,
+            max_tokens,
+            experts,
+            over_lap=over_lap,
+            signal=signal,
+        )
     return torch.ops.deep_gemm.low_latency_w4a16_gemm(
         matrix_a, matrix_b, matrix_b_scale, 
         actual_tokens, matrix_c, max_tokens, experts, over_lap,signal
