@@ -19,6 +19,8 @@ def get_dtk_version(ROCM_HOME):
 
 dtk_version = get_dtk_version(ROCM_HOME)
 op = importlib.import_module('.op', __name__)
+from .print_size import install_op_size_printer
+install_op_size_printer(op)
 
 from .utils import gfx, DEEPGEMM_ROOT_DIR, DEEPGEMM_ASM_DIR
 from .m_group_gemm_nt_contiguous import m_grouped_i8_gemm_nt_contiguous, m_grouped_i8_gemm_nt_contiguous_nopad, \

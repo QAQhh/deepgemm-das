@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import torch
 
+from .print_size import PRINT_SIZE_ENABLED, print_moe_prefill_size
+
 __all__ = [
     "moe_w8a8_marlin_prefill_down_fp8",
     "assert_moe_prefill_down_fp8_shapes",
@@ -24,6 +26,21 @@ def moe_w8a8_marlin_prefill_down_fp8(
     real_topk: int,
 ) -> torch.Tensor:
     """MoE Marlin GEMM2 prefill-down FP8 (fp8 activations × fp8 Marlin weights → bf16)."""
+    if PRINT_SIZE_ENABLED:
+        print_moe_prefill_size(
+            "moe_w8a8_marlin_prefill_down_fp8",
+            input,
+            b_qweight,
+            output,
+            a_scale,
+            b_scale,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_pad,
+            top_k,
+            real_topk,
+        )
     return torch.ops.deep_gemm.moe_w8a8_marlin_prefill_down_fp8(
         input,
         b_qweight,

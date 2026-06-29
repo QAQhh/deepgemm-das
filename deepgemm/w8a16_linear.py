@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 import torch
 
 from . import op
+from .print_size import PRINT_SIZE_ENABLED, print_w8a16_linear_size
 
 
 _DEFAULT_CONFIG: Dict[str, int] = {
@@ -381,6 +382,9 @@ def w8a16_linear(
         config = {**config, "BLOCK_M": 16}
     elif kernel_type == 1 and int(config.get("BLOCK_M", 0)) <= 0:
         config = {**config, "BLOCK_M": 32}
+
+    if PRINT_SIZE_ENABLED:
+        print_w8a16_linear_size("w8a16_linear", x_2d, weight, scale_1d, bias, config)
 
     x_compute = x_2d
 
