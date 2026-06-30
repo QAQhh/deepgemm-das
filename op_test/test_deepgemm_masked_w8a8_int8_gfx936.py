@@ -21,10 +21,10 @@ def _get_gfx_arch() -> str:
     return arch.split(":")[0].lower()
 
 
-def _require_gfx936() -> None:
+def _require_gfx936_or_gfx92a() -> None:
     arch = _get_gfx_arch()
-    if arch != "gfx936":
-        raise RuntimeError(f"This test is for gfx936 masked W8A8 only, got {arch}")
+    if arch not in ("gfx936", "gfx92a"):
+        raise RuntimeError(f"This test is for gfx936/gfx92a masked W8A8 only, got {arch}")
 
 
 def to_int8(tensor: torch.Tensor):
@@ -129,9 +129,9 @@ def test_m_grouped_gemm_masked_w8a8_gfx936(
     warmup_iters: int = 5,
     acc_check: bool = True,
 ) -> None:
-    _require_gfx936()
+    _require_gfx936_or_gfx92a()
     print(
-        "[gfx936 masked w8a8]",
+        "[gfx936/gfx92a masked w8a8]",
         f"arch={_get_gfx_arch()}",
         "gemm=m_grouped_w8a8_gemm_nt_masked",
         "weight_reorder=weight8bit_nt_kpack2_marlin2_flat",
@@ -149,7 +149,7 @@ def test_m_grouped_gemm_masked_w8a8_gfx936(
             n = n_list[i]
             k = k_list[i]
             print(
-                "m:{} n:{} k:{} expected_m_per_group:{} (w8a8 masked gfx936)".format(
+                "m:{} n:{} k:{} expected_m_per_group:{} (w8a8 masked gfx936/gfx92a)".format(
                     m, n, k, expected_m_per_group
                 )
             )
@@ -201,7 +201,7 @@ def test_m_grouped_gemm_masked_w8a8_gfx936(
                 )
                 ok = check_w8a8_precision(ref_d, d, masked_m)
                 if not ok:
-                    raise AssertionError("gfx936 masked W8A8 precision check failed")
+                    raise AssertionError("gfx936/gfx92a masked W8A8 precision check failed")
 
             elapsed_time = triton.testing.do_bench(
                 lambda: m_grouped_w8a8_gemm_nt_masked(

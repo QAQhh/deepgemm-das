@@ -195,7 +195,7 @@ inline __device__ void builtin_amdgcn_mmac(
     const half4_t& reg_a,
     const half4_t& reg_b,
     float4_t& reg_c) {
-#if defined(__gfx936__) || defined(__gfx928__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
   reg_c = __builtin_amdgcn_mmac_f32_16x16x16f16(reg_a, reg_b, reg_c);
 #elif defined(__gfx938__)
   reg_c = __builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(reg_a, reg_b, reg_c, false, false);
@@ -208,7 +208,7 @@ inline __device__ void builtin_amdgcn_mmac_w16(
     const w16_vec4_t<Element>& reg_b,
     float4_t& reg_c) {
   if constexpr (std::is_same_v<Element, bf16_t>) {
-#if defined(__gfx936__) || defined(__gfx928__) || defined(__gfx938__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__) || defined(__gfx938__)
     reg_c = __builtin_hcu_mmac_f32_16x16x16_bf16(reg_a, reg_b, reg_c);
 #endif
   } else {

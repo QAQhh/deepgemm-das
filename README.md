@@ -11,6 +11,9 @@ DeepGEMM是一个专为简洁高效的通用矩阵相乘（GEMM）而设计的�
 安装脚本：
     python3 setup.py bdist_wheel
 
+若为 gfx92a 架构：
+    PYTORCH_ROCM_ARCH=gfx92a python3 setup.py bdist_wheel
+
 ## 算子介绍
 ### 核心算子
 
