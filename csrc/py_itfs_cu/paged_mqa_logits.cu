@@ -101,7 +101,7 @@ int get_sms_info() {
 
     std::string arch(prop.gcnArchName);
 
-    if (arch.rfind("gfx936", 0) == 0 && num_cus == 80) {
+    if ((arch.rfind("gfx936", 0) == 0 || arch.rfind("gfx92a", 0) == 0) && num_cus == 80) {
         sms = 320;
     }
     else if (arch.rfind("gfx938", 0) == 0 && num_cus == 64) {

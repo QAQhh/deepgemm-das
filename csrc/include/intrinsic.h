@@ -484,7 +484,7 @@ template<class Element>
 __device__ typename vec<float, 4>::type mmac(const typename vec<Element, 4>::type &v1, const typename vec<Element, 4>::type &v2, const typename vec<float, 4>::type &v3)
 {
     floatx4 v4f;
-    #if defined(__gfx936__) || defined(__gfx928__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
         v4f = __builtin_amdgcn_mmac_f32_16x16x16f16(v1, v2, v3);
     #elif defined(__gfx938__)
         v4f =__builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(v1, v2, v3, false, false);
@@ -499,7 +499,7 @@ __device__ typename vec<int, 4>::type mmac(const typename vec<Element, 8>::type 
     auto b = reinterpret_cast<const long*>(&v2);
     intx4 v4i;
     // __builtin_amdgcn_sched_barrier(0);
-    #if defined(__gfx936__) || defined(__gfx928__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
         v4i = __builtin_amdgcn_mmac_i32_16x16x32i8(*a, *b, v3);
     #elif defined(__gfx938__)
         const intx2 A = *(reinterpret_cast<const intx2 *>(&v1));
@@ -516,7 +516,7 @@ __device__ typename vec<int, 4>::type mmac_int8(const typename vec<Element, 8>::
     
     auto a = reinterpret_cast<const long*>(&v1);
     auto b = reinterpret_cast<const long*>(&v2);
-    #if defined(__gfx936__) || defined(__gfx928__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
     __builtin_amdgcn_sched_barrier(0);
     asm volatile(
         "v_mmac_i32_16x16x32_i8 %0, %1, %2, %0 \n"
@@ -535,7 +535,7 @@ __device__ typename vec<int, 4>::type mmac_int8(const typename vec<Element, 8>::
 template<class Element>
 __device__ typename vec<float, 4>::type mmac_fp8(const typename vec<Element, 8>::type &v1, const typename vec<Element, 8>::type &v2, typename vec<float, 4>::type &v3)
 {
-    #if defined(__gfx936__) || defined(__gfx928__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
         return v3;
     #elif defined(__gfx938__)
         const intx2 A = *(reinterpret_cast<const intx2 *>(&v1));
@@ -549,7 +549,7 @@ template<>
 __device__ typename vec<float, 4>::type mmac<half>(const typename vec<half, 4>::type &v1, const typename vec<half, 4>::type &v2, const typename vec<float, 4>::type &v3)
 {
     floatx4 v4f;
-    #if defined(__gfx936__) || defined(__gfx928__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
         v4f = __builtin_amdgcn_mmac_f32_16x16x16f16(v1, v2, v3);
     #endif
     return v4f;
@@ -562,7 +562,7 @@ __device__ typename vec<int, 4>::type mmac<int8_t>(const typename vec<int8_t, 8>
     auto a = reinterpret_cast<const long*>(&v1);
     auto b = reinterpret_cast<const long*>(&v2);
     intx4 v4i;
-    #if defined(__gfx936__) || defined(__gfx928__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
         v4i = __builtin_amdgcn_mmac_i32_16x16x32i8(*a, *b, v3);
     #elif defined(__gfx938__)
         const intx2 A = *(reinterpret_cast<const intx2 *>(&v1));
@@ -576,7 +576,7 @@ template<>
 __device__ typename vec<float, 4>::type mmac<bhalf_t>(const typename vec<bhalf_t, 4>::type &v1, const typename vec<bhalf_t, 4>::type &v2, const typename vec<float, 4>::type &v3)
 {
     floatx4 v4f;
-    #if defined(__gfx936__) || defined(__gfx928__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
         v4f = __builtin_amdgcn_mmac_f32_16x16x16bf16(v1, v2, v3);
     #endif
     return v4f;

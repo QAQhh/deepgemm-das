@@ -306,7 +306,7 @@ __forceinline__  __device__ void inline_vgpr_init_zero(VEC &dst, const int idx) 
 
 template<typename VEC>
 __forceinline__  __device__ void inline_vgpr4_init_zero(VEC &dst) {
-#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__) || defined(__gfx946__)
   asm ("v_mov_b64 %0, 0x0\n\t"
        "v_mov_b64 %1, 0x0\n\t"
       : "=v"(dst.u64[0]), "=v"(dst.u64[1])
@@ -323,7 +323,7 @@ __forceinline__  __device__ void inline_vgpr4_init_zero(VEC &dst) {
 
 template<typename VEC>
 __forceinline__  __device__ void inline_vgpr4_init_zero_4x4x4(VEC s_reg[4][4]) {
-#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__) || defined(__gfx946__)
   asm ("v_mov_b64 %0, 0x0\n\t"
        "v_mov_b64 %1, 0x0\n\t"
        "v_mov_b64 %2, 0x0\n\t"
@@ -373,7 +373,7 @@ __forceinline__  __device__ void inline_vgpr4_init_zero_4x4x4(VEC s_reg[4][4]) {
 
 template<typename VEC>
 __forceinline__  __device__ void inline_vgpr4_init_zero_4x2x4(VEC s_reg[4][4]) {
-#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__) || defined(__gfx946__)
   asm ("v_mov_b64 %0, 0x0\n\t"
        "v_mov_b64 %1, 0x0\n\t"
        "v_mov_b64 %2, 0x0\n\t"
@@ -408,7 +408,7 @@ __forceinline__  __device__ void inline_vgpr4_init_zero_4x2x4(VEC s_reg[4][4]) {
 
 template<typename VEC>
 __forceinline__  __device__ void inline_vgpr4_init_zero_1x4x4(VEC s_reg[1][4]) {
-#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__) || defined(__gfx946__)
   asm ("v_mov_b64 %0, 0x0\n\t"
        "v_mov_b64 %1, 0x0\n\t"
        "v_mov_b64 %2, 0x0\n\t"
@@ -424,7 +424,7 @@ __forceinline__  __device__ void inline_vgpr4_init_zero_1x4x4(VEC s_reg[1][4]) {
 
 template<typename VEC>
 __forceinline__  __device__ void inline_vgpr4_init_zero_1x2x4(VEC s_reg[1][4]) {
-#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__) || defined(__gfx946__)
   asm ("v_mov_b64 %0, 0x0\n\t"
        "v_mov_b64 %1, 0x0\n\t"
        "v_mov_b64 %2, 0x0\n\t"

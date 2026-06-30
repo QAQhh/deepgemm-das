@@ -431,7 +431,7 @@ __device__  vec<int, 4>  mmac(const   vec<Element, 8> &v1, const  vec<Element, 8
     // auto b = reinterpret_cast<const long*>(&v2);
     // intx4 v4i;
     // __builtin_amdgcn_sched_barrier(0);
-    #if defined(__gfx936__) || defined(__gfx928__) || defined(__gfx938__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__) || defined(__gfx938__)
         v3 = __builtin_hcu_mmac_i32_16x16x32_i8(v1, v2, v3);
     #endif
 
@@ -465,7 +465,7 @@ __device__  vec<int, 4>  mmac_int8(const  vec<Element, 8>  &v1, const  vec<Eleme
     
     auto a = reinterpret_cast<const long*>(&v1);
     auto b = reinterpret_cast<const long*>(&v2);
-    #if defined(__gfx936__) || defined(__gfx928__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
     __builtin_amdgcn_sched_barrier(0);
     asm volatile(
         "v_mmac_i32_16x16x32_i8 %0, %1, %2, %0 \n"
@@ -483,7 +483,7 @@ __device__  vec<int, 4>  mmac<int8_t>(const  vec<int8_t, 8>  &v1, const  vec<int
     // auto a = reinterpret_cast<const long*>(&v1);
     // auto b = reinterpret_cast<const long*>(&v2);
     // intx4 v4i;
-    #if defined(__gfx936__) || defined(__gfx928__) || defined(__gfx938__) 
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__) || defined(__gfx938__) 
         v3 = __builtin_hcu_mmac_i32_16x16x32_i8(v1, v2, v3);
     #endif
 

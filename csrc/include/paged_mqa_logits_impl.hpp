@@ -76,7 +76,7 @@ typedef union
     }
 
 inline __device__ void buffer_load_lds_x4(v4i* desc, uint8_t* smem_ptr, int offset) {
-    #if defined(__gfx936__) || defined(__gfx938__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__)
     __builtin_amdgcn_raw_buffer_load_lds(*desc,
                                          // Cast address type to which compiler can recognize as lds type.
                                          *(__attribute__((address_space(3))) int**) (&smem_ptr),
@@ -96,7 +96,7 @@ inline __device__ void builtin_b16_mmac(const fp16x4& reg_a, const fp16x4& reg_b
     } else {
         reg_c = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(*(v4bh*)&reg_a, *(v4bh*)&reg_b, reg_c, false, false);
     }
-    #elif defined(__gfx936__) || (__gfx928__)
+    #elif defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
     if constexpr (is_half) {
         reg_c = __builtin_amdgcn_mmac_f32_16x16x16f16(reg_a, reg_b, reg_c);
     } else {
@@ -656,7 +656,7 @@ __global__ void paged_mqa_logits_persistent_schedule(const Element* q,
         for (int j = 0; j < fetch_kv_block_cnt; ++j) {
             auto inner_warp_offset =
                 (t_id % 4 * kAlignmentKV + t_id / 4 * kHeadDim + i * K_TILE) * sizeof(__fp16);
-            #if defined(__gfx936__) || defined(__gfx938__)
+            #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__)
             __builtin_amdgcn_raw_buffer_load_lds(*src,
                                                  // Cast address type to which compiler can recognize as lds type.
                                                  *(__attribute__((address_space(3))) int**) (&smem_kv_stage),
@@ -723,7 +723,7 @@ __global__ void paged_mqa_logits_persistent_schedule(const Element* q,
             for (int j = 0; j < fetch_kv_block_cnt; ++j) {
                 auto inner_warp_offset =
                         (t_id % 4 * kAlignmentKV + t_id / 4 * kHeadDim + k_block * K_TILE) * sizeof(__fp16);
-                #if defined(__gfx936__) || defined(__gfx938__)
+                #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__)
                 __builtin_amdgcn_raw_buffer_load_lds(*src,
                                                      // Cast address type to which compiler can recognize as lds type.
                                                      *(__attribute__((address_space(3))) int**) (&smem_kv_stage),

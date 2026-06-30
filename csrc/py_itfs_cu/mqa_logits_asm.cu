@@ -70,7 +70,7 @@ struct half4x16 {
     }()
 template <bool is_half = true>
 inline __device__ void builtin_amdgcn_mmac(const half4_t& reg_a, const half4_t& reg_b, floatx4& reg_c) {
-#if defined(__gfx936__) || defined(__gfx928__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
     if constexpr (is_half)
         reg_c = __builtin_amdgcn_mmac_f32_16x16x16f16(reg_a, reg_b, reg_c);
     else
@@ -86,7 +86,7 @@ inline __device__ void builtin_amdgcn_mmac(const half4_t& reg_a, const half4_t& 
 
 template <bool is_e4m3 = true>
 inline __device__ void builtin_amdgcn_mmac_fp8(const intx2& reg_a, const intx2& reg_b, floatx4& reg_c) {
-    #if defined(__gfx936__) || defined(__gfx928__)
+    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
         return;
     #elif defined(__gfx938__)
         if constexpr (is_e4m3){
