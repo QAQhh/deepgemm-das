@@ -3,8 +3,8 @@ from typing import Type
 
 import torch
 import triton
-from deepgemm import m_grouped_w8a8_gemm_nt_masked
-from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin2  # pyright: ignore[reportMissingImports]
+from deepgemm import m_grouped_w8a8_gemm_nt_masked_gfx936
+from deepgemm import pack_w8a8_gfx936_weight_to_w6
 from lmslim.layers.gemm.int8_utils import per_token_quant_int8
 
 
@@ -134,7 +134,7 @@ def test_m_grouped_gemm_masked_w8a8_gfx936(
         "[gfx936/gfx92a masked w8a8]",
         f"arch={_get_gfx_arch()}",
         "gemm=m_grouped_w8a8_gemm_nt_masked",
-        "weight_reorder=weight8bit_nt_kpack2_marlin2_flat",
+        "weight_reorder=pack_w8a8_gfx936_weight_to_w6",
     )
 
     num_groups = 16
@@ -170,19 +170,14 @@ def test_m_grouped_gemm_masked_w8a8_gfx936(
             q_a = q_a.contiguous()
             a_scale = a_scale.contiguous()
             w_scale = w_scale.contiguous()
-            weight_marlin = (
-                weight8bit_nt_kpack2_marlin2(weight)
-                .contiguous()
-                .view(num_groups, n // 16, k * 16)
-                .contiguous()
-            )
+            weight_marlin = pack_w8a8_gfx936_weight_to_w6(weight)
 
             a = [q_a, a_scale]
             b = [weight_marlin, w_scale]
             launch_expected_m_per_group = int(masked_m.max().item())
 
             for _ in range(warmup_iters):
-                m_grouped_w8a8_gemm_nt_masked(
+                m_grouped_w8a8_gemm_nt_masked_gfx936(
                     a,
                     b,
                     d,
@@ -204,7 +199,7 @@ def test_m_grouped_gemm_masked_w8a8_gfx936(
                     raise AssertionError("gfx936/gfx92a masked W8A8 precision check failed")
 
             elapsed_time = triton.testing.do_bench(
-                lambda: m_grouped_w8a8_gemm_nt_masked(
+                lambda: m_grouped_w8a8_gemm_nt_masked_gfx936(
                     a,
                     b,
                     d,

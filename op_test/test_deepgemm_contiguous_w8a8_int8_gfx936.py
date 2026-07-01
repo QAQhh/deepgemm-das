@@ -2,21 +2,13 @@ import torch
 from typing import Type
 import pandas as pd
 import triton
-from deepgemm import op
-from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
+from deepgemm import m_grouped_w8a8_gemm_nt_contiguous_gfx936
+from deepgemm import pack_w8a8_gfx936_weight_to_w6
 
 seed = 0
 torch.manual_seed(seed)
 torch.cuda.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)
-
-
-def m_grouped_i8_gemm_nt_contiguous_asm(a, b, output, m_indices, mode=1000):
-    input, a_scale = a
-    b_qweight, b_scale = b
-    return op.m_grouped_w8a8_gemm_nt_contiguous(
-        input, b_qweight, output, a_scale, b_scale, m_indices, mode
-    )
 
 
 def align(x, y):
@@ -133,11 +125,11 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
             print("m:{} n:{} k:{}".format(m, n, k))
             a_int8, a_scale = a
             b_int8, b_scale = b
-            w = weight8bit_nt_kpack2_marlin(b_int8)
+            w = pack_w8a8_gfx936_weight_to_w6(b_int8)
             b = [w, b_scale]
 
             for _ in range(warmup_iters):
-                m_grouped_i8_gemm_nt_contiguous_asm(a, b, d, m_indices)
+                m_grouped_w8a8_gemm_nt_contiguous_gfx936(a, b, d, m_indices)
             torch.cuda.synchronize()
 
             if acc_check:
@@ -153,7 +145,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
                 print("精度检查合格！！！")
 
             print(
-                f"deepGemm contiguous W8A8 精度测试 ({out_dtype}) - M{m}xN{n}xK{k}"
+                f"deepGemm contiguous W8A8 gfx936 gfx936 精度测试 ({out_dtype}) - M{m}xN{n}xK{k}"
             )
 
 
@@ -170,17 +162,17 @@ def deepgemm_contiguous_w8a8_benchmark(
     )
     a_int8, a_scale = a
     b_int8, b_scale = b
-    w = weight8bit_nt_kpack2_marlin(b_int8)
+    w = pack_w8a8_gfx936_weight_to_w6(b_int8)
     b = [w, b_scale]
 
     # warm up
     for _ in range(5):
-        m_grouped_i8_gemm_nt_contiguous_asm(a, b, d, m_indices)
+        m_grouped_w8a8_gemm_nt_contiguous_gfx936(a, b, d, m_indices)
     torch.cuda.synchronize()
 
     asm_cost_us = (
         triton.testing.do_bench(
-            lambda: m_grouped_i8_gemm_nt_contiguous_asm(a, b, d, m_indices),
+            lambda: m_grouped_w8a8_gemm_nt_contiguous_gfx936(a, b, d, m_indices),
             quantiles=None,
             return_mode="mean",
         )
@@ -252,11 +244,11 @@ def main_perf():
 
             print("------------------------------------------------------")
             print(
-                "deepgemm contiguous asm cost: {:.2f} us, {:.2f} TFlops".format(
+                "deepgemm contiguous gfx936 gfx936 cost: {:.2f} us, {:.2f} TFlops".format(
                     asm_cost_us, tflops
                 )
             )
-            print("deepgemm contiguous asm bandwidth: {:.2f} GB/s".format(bandwidth_gbs))
+            print("deepgemm contiguous gfx936 gfx936 bandwidth: {:.2f} GB/s".format(bandwidth_gbs))
             print("------------------------------------------------------")
 
     df = pd.DataFrame(
