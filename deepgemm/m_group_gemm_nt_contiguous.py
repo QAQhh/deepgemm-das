@@ -138,7 +138,7 @@ def m_grouped_w8a8_gemm_nt_contiguous_gfx936(
     m_indices: torch.Tensor,
     config: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
-    """gfx936/gfx928 INT8 contiguous HIPC path using pack-time B N16 permutation."""
+    """gfx936/gfx92a/gfx928 INT8 contiguous HIPC path using pack-time B N16 permutation."""
     input, a_scale = a
     b_qweight, b_scale = b
     if config is None:
@@ -168,7 +168,7 @@ def m_grouped_w8a8_gemm_nt_contiguous_gfx936(
     )
     return output
 
-# Backward-compatible alias for earlier gfx936 experiments.
+# Backward-compatible alias for earlier gfx936/gfx92a experiments.
 m_grouped_i8_gemm_nt_contiguous_gfx936_pack_permute = m_grouped_w8a8_gemm_nt_contiguous_gfx936
 
 def m_grouped_i8_gemm_nt_contiguous_nopad(

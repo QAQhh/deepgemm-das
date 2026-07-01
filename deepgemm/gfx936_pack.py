@@ -6,9 +6,9 @@ _CUSTOMER_K_PACK = _CUSTOMER_K_TILE * 4
 
 
 def pack_w8a8_gfx936_weight_to_w6(weight_enk: torch.Tensor) -> torch.Tensor:
-    """Pack logical [E, N, K] W8A8 int8 weights for gfx936/gfx928 HIPC kernels.
+    """Pack logical [E, N, K] W8A8 int8 weights for gfx936/gfx92a/gfx928 HIPC kernels.
 
-    The gfx936 int8 MMAC consumes the B operand in a different N16 lane order
+    The gfx936/gfx92a int8 MMAC consumes the B operand in a different N16 lane order
     from gfx938. This pack-time permutation keeps the kernel load path natural.
     Output layout is [E, K/64, N/16, 4, 16, 16].
     """
@@ -34,5 +34,5 @@ def pack_w8a8_gfx936_weight_to_w6(weight_enk: torch.Tensor) -> torch.Tensor:
     )
 
 
-# Backward-compatible alias for earlier gfx936 experiments.
+# Backward-compatible alias for earlier gfx936/gfx92a experiments.
 pack_int8_weight_enk_to_w6_gfx936_pack_permute = pack_w8a8_gfx936_weight_to_w6

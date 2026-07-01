@@ -24,7 +24,7 @@ namespace DEEP_GEMM
       {
 #if defined(__gfx938__)
         v3 = __builtin_hcu_mmac_i32_16x16x32_i8_lit_clamp_lts(v1, v2, v3, 1, 0, 0);
-#elif defined(__gfx936__) || defined(__gfx928__)
+#elif defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
         v3 = __builtin_hcu_mmac_i32_16x16x32_i8(v1, v2, v3);
 #endif
         return v3;
