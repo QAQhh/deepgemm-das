@@ -173,6 +173,50 @@ def m_grouped_w8a8_gemm_nt_masked_impl(a: tuple[torch.Tensor, torch.Tensor],
                                         masked_m, expected_m_per_group, mode)
     return output
 
+
+def m_grouped_w8a8_gemm_nt_masked_gfx936(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    *,
+    block_wise: bool = False,
+    cu: int = 128,
+) -> torch.Tensor:
+    """gfx936/gfx928 INT8 masked low-latency path using pack-time B N16 permutation."""
+    input, a_scale = a
+    b_qweight, b_scale = b
+    if masked_m.dtype != torch.int32:
+        masked_m = masked_m.to(torch.int32)
+    if not block_wise:
+        if a_scale.dim() == 3:
+            if a_scale.size(-1) != 1:
+                raise ValueError(f"a_scale must be [E,M] or [E,M,1], got {tuple(a_scale.shape)}")
+            a_scale = a_scale.squeeze(-1)
+        if b_scale.dim() == 3:
+            if b_scale.size(-1) != 1:
+                raise ValueError(f"b_scale must be [E,N] or [E,N,1], got {tuple(b_scale.shape)}")
+            b_scale = b_scale.squeeze(-1)
+    torch.ops.deep_gemm.m_grouped_w8a8_gemm_nt_masked_gfx936(
+        input,
+        b_qweight,
+        a_scale.contiguous(),
+        b_scale.contiguous(),
+        masked_m.contiguous(),
+        d,
+        int(expected_m_per_group),
+        int(input.size(0)),
+        int(cu),
+        bool(block_wise),
+        False,
+        None,
+    )
+    return d
+
+# Backward-compatible alias for earlier gfx936 experiments.
+m_grouped_w8a8_gemm_nt_masked_gfx936_pack_permute = m_grouped_w8a8_gemm_nt_masked_gfx936
+
 def m_grouped_bf16_gemm_nt_masked(a: torch.Tensor,
                                   b: torch.Tensor,
                                   d: torch.Tensor,

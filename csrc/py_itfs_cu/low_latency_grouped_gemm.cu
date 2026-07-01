@@ -62,6 +62,23 @@ TORCH_LIBRARY_FRAGMENT(deep_gemm, m)
   m.impl("low_latency_grouped_gemm", torch::kCUDA, &group_gemm_fp8_masked);
 
   m.def(
+      "m_grouped_w8a8_gemm_nt_masked_gfx936("
+      "Tensor matrix_a, "
+      "Tensor matrix_b, "
+      "Tensor matrix_a_scale, "
+      "Tensor matrix_b_scale, "
+      "Tensor actual_tokens, "
+      "Tensor! matrix_c, "
+      "int max_tokens, "
+      "int experts, "
+      "int cu_s, "
+      "bool block_wise, "
+      "bool b_overlap, "
+      "Tensor? signal"
+      ") -> (Tensor)");
+  m.impl("m_grouped_w8a8_gemm_nt_masked_gfx936", torch::kCUDA, &group_gemm_fp8_masked);
+
+  m.def(
       "low_latency_grouped_gemm_tensor_wise("
       "Tensor matrix_a, "
       "Tensor matrix_b, "
