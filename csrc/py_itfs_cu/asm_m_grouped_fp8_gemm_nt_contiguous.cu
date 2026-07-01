@@ -7,7 +7,7 @@
 #include <hip/hip_hcc.h>
 #include <vector>
 
-#include "aiter_hip_common.h"
+#include "hip_common.h"
 #include "asm_m_grouped_w8a8_gemm_nt_contiguous.h"
 
 using half_t  = __half;
