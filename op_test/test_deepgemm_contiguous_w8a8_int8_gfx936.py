@@ -11,6 +11,18 @@ torch.cuda.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)
 
 
+def _get_gfx_arch() -> str:
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    arch = getattr(props, "gcnArchName", props.name)
+    return arch.split(":")[0].lower()
+
+
+def _require_gfx936_or_gfx92a() -> None:
+    arch = _get_gfx_arch()
+    if arch not in ("gfx936", "gfx92a"):
+        raise RuntimeError(f"This test is for gfx936/gfx92a contiguous W8A8 only, got {arch}")
+
+
 def align(x, y):
     return ((x + y - 1) // y) * y
 
@@ -112,6 +124,7 @@ def check_w8a8_precision(
     return torch.allclose(ref_valid, d_valid, rtol=rtol, atol=atol)
 
 def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=True) -> None:
+    _require_gfx936_or_gfx92a()
     num_groups = 16
     expected_m_per_group_list = [128, 256, 512]
     n_k_list = [(2048, 2048)]
@@ -145,7 +158,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
                 print("精度检查合格！！！")
 
             print(
-                f"deepGemm contiguous W8A8 gfx936 gfx936 精度测试 ({out_dtype}) - M{m}xN{n}xK{k}"
+                f"deepGemm contiguous W8A8 gfx936/gfx92a 精度测试 ({out_dtype}) - M{m}xN{n}xK{k}"
             )
 
 
@@ -157,6 +170,7 @@ def deepgemm_contiguous_w8a8_benchmark(
     out_dtype: Type[torch.dtype] = torch.bfloat16,
     verify_precision: bool = False,
 ):
+    _require_gfx936_or_gfx92a()
     m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
         num_groups, expected_m_per_group, n, k
     )
@@ -244,11 +258,11 @@ def main_perf():
 
             print("------------------------------------------------------")
             print(
-                "deepgemm contiguous gfx936 gfx936 cost: {:.2f} us, {:.2f} TFlops".format(
+                "deepgemm contiguous gfx936/gfx92a cost: {:.2f} us, {:.2f} TFlops".format(
                     asm_cost_us, tflops
                 )
             )
-            print("deepgemm contiguous gfx936 gfx936 bandwidth: {:.2f} GB/s".format(bandwidth_gbs))
+            print("deepgemm contiguous gfx936/gfx92a bandwidth: {:.2f} GB/s".format(bandwidth_gbs))
             print("------------------------------------------------------")
 
     df = pd.DataFrame(

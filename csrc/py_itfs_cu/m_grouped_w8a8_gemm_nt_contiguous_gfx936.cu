@@ -180,7 +180,7 @@ __device__ __forceinline__ void wait_lgkmcnt_zero() {
 
 #if defined(__gfx938__)
 #define MMAC_I8_K32(ACC, A_REG, B_REG)                                          do {                                                                             (ACC) = __builtin_hcu_mmac_i32_16x16x32_i8_lit_clamp_lts(                          (A_REG), (B_REG), (ACC), 1, 0, 0);                                       } while (0)
-#elif defined(__gfx936__) || defined(__gfx928__)
+#elif defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
 #define MMAC_I8_K32(ACC, A_REG, B_REG)                                          do {                                                                             (ACC) = __builtin_hcu_mmac_i32_16x16x32_i8((A_REG), (B_REG), (ACC));         } while (0)
 #else
 #define MMAC_I8_K32(ACC, A_REG, B_REG) do { } while (0)
@@ -258,7 +258,7 @@ __global__ __launch_bounds__(256, 1) void i8_contig_ll_kernel(
   static_assert(NLoopNum == 4,
                 "contiguous int8 uses four N fragments per warp");
 
-#if !(defined(__gfx938__) || defined(__gfx936__) || defined(__gfx928__))
+#if !(defined(__gfx938__) || defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__))
   return;
 #else
 
@@ -788,6 +788,7 @@ bool current_device_is_supported_gfx() {
 
   const std::string arch(prop.gcnArchName);
   return arch.rfind("gfx938", 0) == 0 || arch.rfind("gfx936", 0) == 0 ||
+         arch.rfind("gfx92a", 0) == 0 ||
          arch.rfind("gfx928", 0) == 0;
 }
 
@@ -806,7 +807,7 @@ torch::Tensor i8_contig_ll(torch::Tensor input,
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda(),
               "input, packed weight, and output must be CUDA tensors");
   TORCH_CHECK(current_device_is_supported_gfx(),
-              "i8_contig_ll_v92 requires gfx938/gfx936/gfx928");
+              "i8_contig_ll_v92 requires gfx938/gfx936/gfx92a/gfx928");
   TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
   TORCH_CHECK(b_qweight.is_contiguous(), "packed weight must be contiguous");
   TORCH_CHECK(output.is_contiguous(), "output must be contiguous");

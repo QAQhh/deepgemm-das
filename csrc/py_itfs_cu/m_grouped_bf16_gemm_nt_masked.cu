@@ -7,7 +7,7 @@
 #include <hip/hip_hcc.h>
 #include <vector>
 
-#include "aiter_hip_common.h"
+#include "hip_common.h"
 #include "m_grouped_gemm_nt_masked.h"
 
 #define DEBUG 0

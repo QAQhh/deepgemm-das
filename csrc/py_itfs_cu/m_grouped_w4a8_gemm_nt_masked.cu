@@ -7,7 +7,7 @@
 #include <hip/hip_hcc.h>
 #include <vector>
 
-#include "aiter_hip_common.h"
+#include "hip_common.h"
 #include "m_grouped_gemm_nt_masked.h"
 #include "intrinsic.h"
 #include "m_grouped_gemm_config.h"
@@ -242,4 +242,3 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked(
 }
 
 } // namespace deepgemm
-

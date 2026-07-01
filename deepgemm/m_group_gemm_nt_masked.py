@@ -184,7 +184,7 @@ def m_grouped_w8a8_gemm_nt_masked_gfx936(
     block_wise: bool = False,
     cu: int = 128,
 ) -> torch.Tensor:
-    """gfx936/gfx928 INT8 masked low-latency path using pack-time B N16 permutation."""
+    """gfx936/gfx92a/gfx928 INT8 masked low-latency path using pack-time B N16 permutation."""
     input, a_scale = a
     b_qweight, b_scale = b
     if masked_m.dtype != torch.int32:
@@ -214,7 +214,7 @@ def m_grouped_w8a8_gemm_nt_masked_gfx936(
     )
     return d
 
-# Backward-compatible alias for earlier gfx936 experiments.
+# Backward-compatible alias for earlier gfx936/gfx92a experiments.
 m_grouped_w8a8_gemm_nt_masked_gfx936_pack_permute = m_grouped_w8a8_gemm_nt_masked_gfx936
 
 def m_grouped_bf16_gemm_nt_masked(a: torch.Tensor,

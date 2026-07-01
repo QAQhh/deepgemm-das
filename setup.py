@@ -32,28 +32,78 @@ def _find_rocm_home() -> Optional[str]:
         print(f"No ROCm runtime is found, using ROCM_HOME='{rocm_home}'")
     return rocm_home
 
+def _default_rocm_archs() -> List[str]:
+    dtk_ver = int(str(dtk_version)[:4])
+    archs = ['gfx936']
+    if dtk_ver >= 2604:  # dtk>=2604 can support gfx938
+        archs.append('gfx938')
+    archs.append('gfx92a')
+    return archs
+
+
+def _arch_probe_compiler() -> Optional[str]:
+    rocm_home = ROCM_HOME or _find_rocm_home()
+    candidates = []
+    if rocm_home:
+        candidates.append(os.path.join(rocm_home, 'bin', 'aicc'))
+        candidates.append(os.path.join(rocm_home, 'bin', 'hipcc'))
+    candidates += ['aicc', 'hipcc']
+    for compiler in candidates:
+        resolved = compiler if os.path.isabs(compiler) else shutil.which(compiler)
+        if resolved and os.path.exists(resolved):
+            return resolved
+    return None
+
+
+_SUPPORTED_ROCM_ARCH_CACHE = {}
+
+
+def _can_compile_rocm_arch(arch: str) -> bool:
+    if arch in _SUPPORTED_ROCM_ARCH_CACHE:
+        return _SUPPORTED_ROCM_ARCH_CACHE[arch]
+    compiler = _arch_probe_compiler()
+    if compiler is None:
+        return True
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = os.path.join(tmpdir, 'probe.hip')
+        obj = os.path.join(tmpdir, 'probe.o')
+        with open(src, 'w', encoding='utf-8') as f:
+            f.write('#include <hip/hip_runtime.h>\n__global__ void probe() {}\n')
+        cmd = [compiler, f'--offload-arch={arch}', '-x', 'hip', '-c', src, '-o', obj]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if proc.returncode != 0:
+        print(f"Skipping default ROCm arch {arch}: current toolchain cannot compile it.")
+        _SUPPORTED_ROCM_ARCH_CACHE[arch] = False
+        return False
+    _SUPPORTED_ROCM_ARCH_CACHE[arch] = True
+    return True
+
+
+def _resolve_rocm_archs() -> List[str]:
+    env_archs = os.environ.get('PYTORCH_ROCM_ARCH')
+    if env_archs:
+        return [arch for arch in env_archs.split(';') if arch]
+
+    archs = [arch for arch in _default_rocm_archs() if _can_compile_rocm_arch(arch)]
+    if not archs:
+        archs = ['gfx936']
+    return archs
+
+
 def _get_rocm_arch_flags(cflags: Optional[List[str]] = None) -> List[str]:
     if cflags is not None:
         for flag in cflags:
             if 'amdgpu-target' in flag:
                 return ['-fno-gpu-rdc']
-    dtk_ver = int(str(dtk_version)[:4])
-    if dtk_ver >= 2604:  # dtk>=26042 can support gfx938
-        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx936;gfx938')
-    else:
-        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx936')
-    flags = ['--offload-arch=%s' % arch for arch in archs.split(';')]
+    flags = ['--offload-arch=%s' % arch for arch in _resolve_rocm_archs()]
     flags += ['-fno-gpu-rdc']
     flags +=['--gpu-max-threads-per-block=1024']
     return flags
 
 def _get_rocm_arch_flags_marlin(cflags: Optional[List[str]] = None) -> List[str]:
-    dtk_ver = int(str(dtk_version)[:4])
-    if dtk_ver >= 2604:  # dtk>=26042 can support gfx938
-        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx936;gfx938')
-    else:
-        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx936')
-    flags = ['--offload-arch=%s' % arch for arch in archs.split(';')]
+    flags = ['--offload-arch=%s' % arch for arch in _resolve_rocm_archs()]
     flags +=['--gpu-max-threads-per-block=512']
     flags +=['-mllvm']
     flags +=['-enable-num-vgprs-512=true']

@@ -7,7 +7,7 @@
 #include <hip/hip_hcc.h>
 #include <vector>
 
-#include "aiter_hip_common.h"
+#include "hip_common.h"
 #include "m_grouped_gemm_nt_masked.h"
 #include "intrinsic.h"
 #include "m_grouped_gemm_config.h"
@@ -138,7 +138,7 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   memset(w8a8_groupgemm_co_file, 0x0, sizeof(w8a8_groupgemm_co_file));
   
   if (output.scalar_type() == at::ScalarType::BFloat16) {
-    // Primary: gfx936-class hsaco naming; fallback: newer-arch / legacy asm export name.
+    // Primary: gfx936/gfx92a-class hsaco naming; fallback: newer-arch / legacy asm export name.
     sprintf(funcName, "DEEPGEMM_W8A8_I8_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
     sprintf(funcName_alt, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
     sprintf(w8a8_groupgemm_co_file, "deepgemm_groupgemm_masked_w8a8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
