@@ -11,66 +11,78 @@ DeepGEMM是一个专为简洁高效的通用矩阵相乘（GEMM）而设计的�
 安装脚本：
     python3 setup.py bdist_wheel
 
-若为 gfx92a 架构：
-    PYTORCH_ROCM_ARCH=gfx92a python3 setup.py bdist_wheel
-
 ## 算子介绍
 ### 核心算子
 
-说明：下表列出推荐使用的 Python 对外接口。`deepgemm.op.*` 中保留了部分历史底层接口，主要用于兼容、ASM/HIP 路径对比和内部测试，不作为稳定公开接口承诺。框架侧集成建议优先调用下表中的 wrapper 接口。
+说明：下表列出推荐使用的 Python 对外接口。`deepgemm.op.*` 中保留了部分底层接口，主要用于兼容、ASM/HIP 路径对比和内部调试；框架侧集成建议优先调用下表接口。
 
-INT8/FP8 group GEMM 的权重布局按算子路径区分：masked 历史路径使用 marlin/marlin2 layout；contiguous 和 low-latency 路径推荐使用 W6 packed layout，由 `pack_int8_weight_enk_to_w6_low_latency` 生成。
+INT8/FP8 group GEMM 的权重布局按算子路径区分：masked marlin 路径使用 marlin/marlin2 layout；contiguous 和 low-latency 路径推荐使用 W6 packed layout。
 
 <table>
-    <th>算子接口</th><th>算子介绍</th>
-        <tr>
-            <td> m_grouped_w4a8_gemm_nt_masked </td><td>input类型int8，权重为int4类型的group_gemm_mask，权重需提前转换为对应marlin/marlin2 layout</td>
-        </tr>
-        <tr>
-            <td> m_grouped_w8a8_gemm_nt_masked </td><td>input类型int8，权重为int8类型的group_gemm_mask，权重需提前转换为对应marlin/marlin2 layout</td>
-        </tr>
-        <tr>
-            <td> m_grouped_bf16_gemm_nt_masked </td><td>input类型bf16，权重为bf16类型的group_gemm_mask，不涉及量化权重重排</td>
-        </tr>
-        <tr>
-            <td> m_grouped_fp8_gemm_nt_masked </td><td>input类型fp8，权重为fp8类型的group_gemm_mask，权重需提前转换为对应marlin layout，仅支持ARCH>=GFX938</td>
-        </tr>
-        <tr>
-            <td> m_grouped_w8a8_gemm_nt_masked_ll </td><td>low-latency masked W8A8接口，input类型int8，权重为int8类型，推荐使用W6 packed layout，由pack_int8_weight_enk_to_w6_low_latency生成</td>
-        </tr>
-        <tr>
-            <td> m_grouped_fp8_gemm_nt_masked_ll </td><td>low-latency masked FP8接口，input类型fp8，权重为fp8类型，推荐使用W6 packed layout，由pack_int8_weight_enk_to_w6_low_latency生成，仅支持low-latency kernel配置覆盖的N/K shape</td>
-        </tr>
-        <tr>
-            <td> m_grouped_fp8_gemm_nt_masked_ll_tensor_wise </td><td>low-latency masked FP8 tensor-wise scale接口，权重使用W6 packed layout，由pack_int8_weight_enk_to_w6_low_latency生成</td>
-        </tr>
-        <tr>
-            <td> m_grouped_i8_gemm_nt_contiguous </td><td>input类型int8，权重为int8类型的group_gemm_contiguous，推荐使用W6 packed layout，由pack_int8_weight_enk_to_w6_low_latency生成</td>
-        </tr>
-        <tr>
-            <td> m_grouped_i8_gemm_nt_contiguous_nopad </td><td>input类型int8，权重为int8类型的group_gemm_contiguous，nopad不对input进行填充；该接口属于兼容/特殊路径，weight需按底层op要求进行额外permute或重排</td>
-        </tr>
-        <tr>
-            <td> m_grouped_bf16_gemm_nt_contiguous </td><td>input类型bf16，权重为bf16类型的group_gemm_contiguous，不涉及量化权重重排</td>
-        </tr>
-        <tr>
-            <td> m_grouped_fp8_gemm_nt_contiguous </td><td>input类型fp8，权重为fp8类型的group_gemm_contiguous，推荐使用W6 packed layout，由pack_int8_weight_enk_to_w6_low_latency生成，仅支持ARCH>=GFX938</td>
-        </tr>
-        <tr>
-            <td> mqa_logits </td><td>在不使用KV分页的情况下，为单个序列计算MQA logits</td>
-        </tr>
-        <tr>
-            <td> paged_mqa_logits </td><td>使用分页键值缓存计算MQA logits</td>
-        </tr>
-        <tr>
-            <td> get_paged_mqa_logits_metadata </td><td>为分页MQA logit构建调度元数据</td>
-        </tr>
-        <tr>
-            <td> fp8_gemm_nt </td> <td> fp8 gemm nt布局， 参数(list[Tenosr(a), Tenosr(ascale)], list[Tenosr(b), Tenosr(bscale)], out)</td>
-        </tr>
+    <th>算子接口</th><th>算子介绍</th><th>架构路径</th>
+    <tr>
+        <td>m_grouped_w4a8_gemm_nt_masked</td>
+        <td>input 为 int8，weight 为 int4，输出 bf16，masked group GEMM，weight 使用 marlin/marlin2 layout</td>
+        <td>gfx936 / gfx938</td>
+    </tr>
+    <tr>
+        <td>m_grouped_w8a8_gemm_nt_masked</td>
+        <td>input 为 int8，weight 为 int8，输出 bf16，masked group GEMM，weight 使用 marlin layout</td>
+        <td>gfx938 marlin 路径</td>
+    </tr>
+    <tr>
+        <td>m_grouped_w8a8_gemm_nt_masked_gfx936</td>
+        <td>input 为 int8，weight 为 int8，输出 bf16，masked group GEMM，weight 使用 W6 packed layout，由 pack_w8a8_gfx936_weight_to_w6 生成</td>
+        <td>gfx936 HIPC 路径</td>
+    </tr>
+    <tr>
+        <td>m_grouped_bf16_gemm_nt_masked</td>
+        <td>input 为 bf16，weight 为 bf16，输出 bf16，masked group GEMM，不涉及量化权重重排</td>
+        <td>gfx936 / gfx938</td>
+    </tr>
+    <tr>
+        <td>m_grouped_fp8_gemm_nt_masked_ll</td>
+        <td>input 为 fp8，weight 为 fp8，输出 bf16，low-latency masked group GEMM，weight 使用 W6 packed layout</td>
+        <td>gfx938 low-latency 路径</td>
+    </tr>
+    <tr>
+        <td>m_grouped_fp8_gemm_nt_masked_ll_tensor_wise</td>
+        <td>FP8 low-latency masked group GEMM，tensor-wise scale 版本，weight 使用 W6 packed layout</td>
+        <td>gfx938 low-latency 路径</td>
+    </tr>
+    <tr>
+        <td>m_grouped_i8_gemm_nt_contiguous</td>
+        <td>input 为 int8，weight 为 int8，输出 bf16，contiguous group GEMM，weight 使用 W6 packed layout</td>
+        <td>gfx938 contiguous 路径</td>
+    </tr>
+    <tr>
+        <td>m_grouped_w8a8_gemm_nt_contiguous_gfx936</td>
+        <td>input 为 int8，weight 为 int8，输出 bf16，contiguous group GEMM，weight 使用 W6 packed layout，由 pack_w8a8_gfx936_weight_to_w6 生成</td>
+        <td>gfx936 HIPC 路径</td>
+    </tr>
+    <tr>
+        <td>m_grouped_fp8_gemm_nt_contiguous</td>
+        <td>input 为 fp8，weight 为 fp8，输出 bf16，contiguous group GEMM，weight 使用 W6 packed layout</td>
+        <td>gfx938 contiguous 路径</td>
+    </tr>
+    <tr>
+        <td>m_grouped_fp8_gemm_nt_contiguous_tensor_wise</td>
+        <td>FP8 contiguous group GEMM，tensor-wise scale 版本，weight 使用 W6 packed layout</td>
+        <td>gfx938 contiguous 路径</td>
+    </tr>
+    <tr>
+        <td>fp8_gemm</td>
+        <td>普通 FP8 GEMM，NT layout，输出 bf16</td>
+        <td>gfx938 hipBLASLt 路径</td>
+    </tr>
+    <tr>
+        <td>einsum / fp8_einsum</td>
+        <td>常用 einsum 表达式封装；BF16 走 einsum/bmm 路径，FP8 走 fp8_gemm 路径</td>
+        <td>gfx938 路径</td>
+    </tr>
 </table>
 
-历史底层接口说明：`deepgemm.op.*` 下部分旧接口仍保留，例如旧的contiguous ASM对比路径。这些接口可能使用不同的权重layout，例如marlin layout，主要服务于历史兼容和测试验证；不建议框架侧直接依赖。
+历史底层接口说明：`deepgemm.op.*` 下部分旧接口仍保留，例如旧的 contiguous ASM 对比路径。这些接口可能使用不同的权重 layout，主要服务于历史兼容和测试验证；不建议框架侧直接依赖。
 
 ## 差异
 与官方DeepGemm仓库中的相比：
