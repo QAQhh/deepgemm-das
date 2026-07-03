@@ -345,15 +345,27 @@ def grouped_gemm_w4a16_nt_masked_entry(
     matrix_a: torch.Tensor,
     matrix_b: torch.Tensor,
     matrix_b_scale: torch.Tensor,
-    actual_tokens: torch.Tensor,
     matrix_c: torch.Tensor,
+    actual_tokens: torch.Tensor,
     max_tokens: int,
-    experts: int,
-    over_lap: bool = False,
-    signal: torch.Tensor = None
-
 ):
-    # 加入口校验
+    experts = int(actual_tokens.numel())
+    if int(matrix_b.shape[0]) != experts:
+        raise ValueError(
+            f"matrix_b.shape[0] ({matrix_b.shape[0]}) != actual_tokens.numel() ({experts})"
+        )
+    if int(matrix_b_scale.shape[0]) != experts:
+        raise ValueError(
+            f"matrix_b_scale.shape[0] ({matrix_b_scale.shape[0]}) != actual_tokens.numel() ({experts})"
+        )
+    if int(matrix_c.shape[0]) != experts:
+        raise ValueError(
+            f"matrix_c.shape[0] ({matrix_c.shape[0]}) != actual_tokens.numel() ({experts})"
+        )
+    if int(matrix_a.shape[0]) < experts:
+        raise ValueError(
+            f"matrix_a.shape[0] ({matrix_a.shape[0]}) must be >= actual_tokens.numel() ({experts})"
+        )
     if PRINT_SIZE_ENABLED:
         print_low_latency_masked_size(
             "low_latency_w4a16_gemm",
@@ -365,13 +377,33 @@ def grouped_gemm_w4a16_nt_masked_entry(
             matrix_c,
             max_tokens,
             experts,
-            over_lap=over_lap,
-            signal=signal,
         )
     return torch.ops.deep_gemm.low_latency_w4a16_gemm(
-        matrix_a, matrix_b, matrix_b_scale, 
-        actual_tokens, matrix_c, max_tokens, experts, over_lap,signal
+        matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens, experts
     )
+
+
+def w4a16_marlin_weight(weight_input: torch.Tensor) -> torch.Tensor:
+    """Pack [E,N,K//2] uint8 W4 weights into the low-latency W4A16 layout."""
+    if weight_input.dim() != 3:
+        raise ValueError(
+            f"weight_input must be [E,N,K//2], got dim {weight_input.dim()} shape {tuple(weight_input.shape)}"
+        )
+    if weight_input.dtype != torch.uint8:
+        raise ValueError(f"weight_input must be torch.uint8, got {weight_input.dtype}")
+    if not weight_input.is_contiguous():
+        weight_input = weight_input.contiguous()
+
+    e, n, packed_k = (int(v) for v in weight_input.shape)
+    k = packed_k * 2
+    if n % 16 != 0 or k % 128 != 0:
+        raise ValueError(f"N={n}, K={k} must satisfy N%16==0 and K%128==0")
+
+    qweight_u32 = weight_input.view(-1).view(torch.uint32)
+    reshaped = qweight_u32.view(e, n // 16, 16, k // 32, 4)
+    transposed = reshaped.transpose(2, 3).contiguous()
+    marlin = transposed.view(e, n // 16, k // 128, 4, 16, 4)
+    return marlin.transpose(1, 2).contiguous()
 
 _CUSTOMER_N_TILE = 16
 _CUSTOMER_K_TILE = 16
@@ -409,5 +441,4 @@ def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Te
     return _logical_int8_weight_2d_to_w6(
         weight_enk.contiguous(), num_experts, n, k
     )
-
 
