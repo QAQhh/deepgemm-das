@@ -13,6 +13,8 @@ from pkg_resources import packaging  # type: ignore[attr-defined]
 from get_version import get_version, get_dtk_version
 
 dtk_version = get_dtk_version(ROCM_HOME)
+GFX936_CONTIG_SOURCE = './csrc/py_itfs_cu/m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu'
+GFX936_CONTIG_ARCHS = {'gfx936', 'gfx92a', 'gfx928'}
 
 def _find_rocm_home() -> Optional[str]:
     rocm_home = os.environ.get('ROCM_HOME') or os.environ.get('ROCM_PATH')
@@ -32,8 +34,28 @@ def _find_rocm_home() -> Optional[str]:
         print(f"No ROCm runtime is found, using ROCM_HOME='{rocm_home}'")
     return rocm_home
 
+def _normalize_rocm_arch(arch: Optional[str]) -> Optional[str]:
+    if not arch:
+        return None
+    arch = arch.split(':', 1)[0]
+    return arch if arch.startswith('gfx') else None
+
+
+def _current_rocm_arch() -> Optional[str]:
+    try:
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            return _normalize_rocm_arch(getattr(props, 'gcnArchName', None))
+    except Exception:
+        pass
+    return None
+
+
 def _default_rocm_archs() -> List[str]:
     dtk_ver = int(str(dtk_version)[:4])
+    current_arch = _current_rocm_arch()
+    if current_arch:
+        return [current_arch]
     archs = ['gfx936']
     if dtk_ver >= 2604:  # dtk>=2604 can support gfx938
         archs.append('gfx938')
@@ -84,12 +106,16 @@ def _can_compile_rocm_arch(arch: str) -> bool:
 def _resolve_rocm_archs() -> List[str]:
     env_archs = os.environ.get('PYTORCH_ROCM_ARCH')
     if env_archs:
-        return [arch for arch in env_archs.split(';') if arch]
+        return [arch for arch in (_normalize_rocm_arch(arch) for arch in env_archs.split(';')) if arch]
 
     archs = [arch for arch in _default_rocm_archs() if _can_compile_rocm_arch(arch)]
     if not archs:
         archs = ['gfx936']
     return archs
+
+
+def _builds_gfx936_contiguous(archs: List[str]) -> bool:
+    return any(arch in GFX936_CONTIG_ARCHS for arch in archs)
 
 
 def _get_rocm_arch_flags(cflags: Optional[List[str]] = None) -> List[str]:
@@ -407,6 +433,7 @@ def get_extensions():
     if build_only_w8a16:
         define_macros.append(("DEEPGEMM_BUILD_ONLY_W8A16", "1"))
 
+    target_archs = _resolve_rocm_archs()
     # 全局默认编译选项（移除链接选项，链接选项应该在 extra_link_args 中）
     extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w', '-mllvm', '-enable-num-vgprs-512=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
     if torch_version_over110():
@@ -422,6 +449,9 @@ def get_extensions():
         ]
     else:
         op_files = glob.glob('./csrc/py_itfs_cu/*.cu') + glob.glob('./csrc/*.cpp')
+        if not _builds_gfx936_contiguous(target_archs):
+            print(f"Skipping {GFX936_CONTIG_SOURCE}: target archs {target_archs} do not need the gfx936 contiguous kernel.")
+            op_files = [path for path in op_files if path != GFX936_CONTIG_SOURCE]
     extension = CUDAExtension
     rocm_home=_find_rocm_home()
     include_dirs.append(rocm_home+'/hiprand/include')
