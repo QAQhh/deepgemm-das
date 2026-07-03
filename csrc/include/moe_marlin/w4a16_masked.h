@@ -1279,337 +1279,69 @@ void launch_w4a16_masked(
     torch::Tensor& matrix_c,
     int64_t max_tokens,
     int64_t experts) {
-  constexpr int BLOCK_M = 64;
-  constexpr int BLOCK_N = 128;
   constexpr int NUM_SM = 360;
-  constexpr int THREADS = 256;
   constexpr int NUM_WARPS = 16;
   constexpr int NUM_WARPS8 = 8;
-  constexpr int M_REUSE2 = 2;
-  constexpr int M_REUSE4 = 4;
+  constexpr int TILE_N = 16;
 
   const int size_m = matrix_a.size(1);
   const int size_n = matrix_c.size(2);
   const int size_k = matrix_a.size(2);
-  const bool use_tiled_scale = matrix_b_scale.dim() == 5;
-  const bool full_n_groups = ((size_n / 16) % NUM_WARPS) == 0;
+  const int n_tiles = size_n / TILE_N;
   const int expected_m = static_cast<int>(max_tokens);
-  const bool use_scalar = std::getenv("DEEPGEMM_W4A16_SCALAR") != nullptr;
-  const bool use_dense_m16 =
-      std::getenv("DEEPGEMM_W4A16_DENSE_M16") != nullptr;
-  const bool use_exact_m16 =
-      std::getenv("DEEPGEMM_W4A16_EXACT_M16") != nullptr;
-  const bool force_dense_direct_opt =
-      std::getenv("DEEPGEMM_W4A16_DENSE_DIRECT_OPT") != nullptr ||
-      std::getenv("DEEPGEMM_W4A16_DENSE_GEMM2_OPT") != nullptr;
-  const bool disable_dense_direct_opt =
-      std::getenv("DEEPGEMM_W4A16_NO_DENSE_DIRECT_OPT") != nullptr ||
-      std::getenv("DEEPGEMM_W4A16_NO_DENSE_GEMM2_OPT") != nullptr;
-  const bool force_pk_dequant =
-      std::getenv("DEEPGEMM_W4A16_PK_DEQUANT") != nullptr;
-  const bool disable_pk_dequant =
-      std::getenv("DEEPGEMM_W4A16_NO_PK_DEQUANT") != nullptr;
-  const bool use_pack_bf16_store =
-      std::getenv("DEEPGEMM_W4A16_PACK_BF16_STORE") != nullptr;
-  const bool force_b_reg_buffer_load =
-      std::getenv("DEEPGEMM_W4A16_B_REG_BUFFER_LOAD") != nullptr;
-  const bool disable_b_reg_buffer_load =
-      std::getenv("DEEPGEMM_W4A16_NO_B_REG_BUFFER_LOAD") != nullptr;
-  const bool force_direct_a = std::getenv("DEEPGEMM_W4A16_DIRECT_A") != nullptr;
-  const bool disable_direct_a = std::getenv("DEEPGEMM_W4A16_NO_DIRECT_A") != nullptr;
-  const char* mreuse_env = std::getenv("DEEPGEMM_W4A16_MREUSE");
-  const int mreuse_value = mreuse_env != nullptr ? std::atoi(mreuse_env) : 0;
-  const bool use_mreuse2 = mreuse_value == 2;
-  const bool use_mreuse4 = mreuse_env != nullptr && !use_mreuse2;
-  const bool use_direct_a = force_direct_a ||
-      (mreuse_env == nullptr && !use_mreuse2 && !use_mreuse4 && !disable_direct_a);
-  const bool use_pk_dequant =
-      !disable_pk_dequant && (force_pk_dequant || use_exact_m16 || use_direct_a);
+
+  TORCH_CHECK(
+      matrix_b_scale.dim() == 3,
+      "default W4A16 masked path expects plain scale layout [E,N,K//32]");
+
   const int dense_switch_m = size_k <= 2048 ? 8 : 5;
-  const bool single_m16_storage = size_m == 16;
-  const bool dense_m_storage = size_m >= 16;
-  const bool prefer_dense_m16 =
-      dense_m_storage && (use_exact_m16 || (use_direct_a && expected_m >= dense_switch_m));
-  const char* warps_env = std::getenv("DEEPGEMM_W4A16_WARPS");
-  const int default_warps_value = prefer_dense_m16 ? NUM_WARPS : NUM_WARPS8;
-  const int num_warps_value =
-      warps_env != nullptr ? std::atoi(warps_env) : default_warps_value;
-  TORCH_CHECK(
-      num_warps_value == NUM_WARPS || num_warps_value == NUM_WARPS8,
-      "DEEPGEMM_W4A16_WARPS must be 16 or 8, got ",
-      num_warps_value);
-  const bool use_warps8 = num_warps_value == NUM_WARPS8;
-  const char* nreuse_env = std::getenv("DEEPGEMM_W4A16_NREUSE");
-  const int default_nreuse_value = prefer_dense_m16 ? 4 : 2;
-  const int nreuse_value = nreuse_env != nullptr ? std::atoi(nreuse_env) : default_nreuse_value;
-  TORCH_CHECK(
-      nreuse_value == 1 || nreuse_value == 2 || nreuse_value == 4,
-      "DEEPGEMM_W4A16_NREUSE must be 1, 2, or 4, got ",
-      nreuse_value);
-  const bool dense_direct_opt_shape = dense_m_storage && expected_m >= dense_switch_m;
-  const bool use_dense_direct_opt =
-      dense_m_storage &&
-      !disable_dense_direct_opt &&
-      (force_dense_direct_opt || dense_direct_opt_shape) &&
-      std::is_same_v<T, __hip_bfloat16> &&
-      use_direct_a && use_pk_dequant && !use_tiled_scale && !use_warps8 && nreuse_value == 4 &&
-      !use_scalar && !use_dense_m16 && !use_exact_m16 &&
-      !use_mreuse2 && !use_mreuse4;
-  const bool effective_pack_bf16_store =
-      use_pack_bf16_store || use_dense_direct_opt;
-  const bool use_b_reg_buffer_load =
-      !disable_b_reg_buffer_load &&
-      (force_b_reg_buffer_load || !prefer_dense_m16) &&
-      !use_dense_direct_opt;
-  TORCH_CHECK(
-      !use_tiled_scale || !(use_dense_m16 || use_exact_m16 || use_mreuse2 || use_mreuse4),
-      "tiled W4A16 scale layout currently supports the default direct-A path only");
-  TORCH_CHECK(
-      !use_warps8 || !(use_scalar || use_dense_m16 || use_mreuse2 || use_mreuse4),
-      "DEEPGEMM_W4A16_WARPS=8 currently supports the default direct-A path only");
-  TORCH_CHECK(
-      !use_exact_m16 || single_m16_storage,
-      "DEEPGEMM_W4A16_EXACT_M16 requires size_m == 16, got ",
-      size_m);
-  TORCH_CHECK(
-      !use_dense_m16 || single_m16_storage,
-      "DEEPGEMM_W4A16_DENSE_M16 requires size_m == 16, got ",
-      size_m);
-  TORCH_CHECK(
-      !use_exact_m16 || !use_warps8,
-      "DEEPGEMM_W4A16_EXACT_M16 currently uses the tuned 16-warp path");
-  TORCH_CHECK(
-      !use_pk_dequant || !(use_scalar || use_dense_m16 || use_mreuse2 || use_mreuse4),
-      "DEEPGEMM_W4A16_PK_DEQUANT currently supports direct-A paths only");
-  TORCH_CHECK(
-      !effective_pack_bf16_store ||
-          !(use_scalar || use_dense_m16 || use_mreuse2 || use_mreuse4),
-      "DEEPGEMM_W4A16_PACK_BF16_STORE currently supports direct-A paths only");
-  TORCH_CHECK(
-      !use_b_reg_buffer_load ||
-          !(use_scalar || use_dense_m16 || use_mreuse2 || use_mreuse4 || use_tiled_scale),
-      "DEEPGEMM_W4A16_B_REG_BUFFER_LOAD currently supports plain-scale direct-A paths only");
+  const bool use_dense_path = size_m >= 16 && expected_m >= dense_switch_m;
   const char* grid_env = std::getenv("DEEPGEMM_W4A16_GRID");
   const int grid_x = grid_env != nullptr ? std::atoi(grid_env) : NUM_SM;
   TORCH_CHECK(grid_x > 0, "DEEPGEMM_W4A16_GRID must be positive, got ", grid_x);
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
 
-  if (use_scalar) {
-    if (use_tiled_scale) {
-      w4a16_masked_scalar_kernel<T, BLOCK_M, BLOCK_N, NUM_SM, true>
-          <<<dim3(grid_x), dim3(THREADS), 0, stream>>>(
-              reinterpret_cast<const T*>(matrix_a.data_ptr()),
-              reinterpret_cast<const uint32_t*>(matrix_b.data_ptr()),
-              matrix_b_scale.data_ptr(),
-              reinterpret_cast<const int32_t*>(actual_tokens.data_ptr()),
-              reinterpret_cast<T*>(matrix_c.data_ptr()),
-              size_m,
-              size_n,
-              size_k,
-              static_cast<int>(experts));
+  // Keep only the production default instantiations. The older experimental
+  // launch fanout (scalar, LDS, m-reuse, tiled scale, PK off, etc.) triggered
+  // gfx936 compiler register-allocation crashes while compiling unused paths.
+  if (use_dense_path) {
+    const bool full_n_groups4 = (n_tiles % (NUM_WARPS * 4)) == 0;
+    if (size_m == 16) {
+      if (full_n_groups4) {
+        launch_w4a16_direct_a_kernel<
+            T, NUM_WARPS, NUM_SM, 4, false, false, false, false, false, false, true, true, true, false>(
+            matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
+            size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
+      } else {
+        launch_w4a16_direct_a_kernel<
+            T, NUM_WARPS, NUM_SM, 4, true, false, false, false, false, false, true, true, true, false>(
+            matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
+            size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
+      }
+    } else if (full_n_groups4) {
+      launch_w4a16_direct_a_kernel<
+          T, NUM_WARPS, NUM_SM, 4, false, false, false, false, false, false, false, true, true, false>(
+          matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
+          size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
     } else {
-      w4a16_masked_scalar_kernel<T, BLOCK_M, BLOCK_N, NUM_SM>
-          <<<dim3(grid_x), dim3(THREADS), 0, stream>>>(
-              reinterpret_cast<const T*>(matrix_a.data_ptr()),
-              reinterpret_cast<const uint32_t*>(matrix_b.data_ptr()),
-              matrix_b_scale.data_ptr(),
-              reinterpret_cast<const int32_t*>(actual_tokens.data_ptr()),
-              reinterpret_cast<T*>(matrix_c.data_ptr()),
-              size_m,
-              size_n,
-              size_k,
-              static_cast<int>(experts));
+      launch_w4a16_direct_a_kernel<
+          T, NUM_WARPS, NUM_SM, 4, true, false, false, false, false, false, false, true, true, false>(
+          matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
+          size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
     }
-  } else if (use_exact_m16) {
-    launch_w4a16_direct_a_dispatch<T, NUM_WARPS, NUM_SM, false, false, false, true, true>(
-        matrix_a,
-        matrix_b,
-        matrix_b_scale,
-        actual_tokens,
-        matrix_c,
-        size_m,
-        size_n,
-        size_k,
-        static_cast<int>(experts),
-        grid_x,
-        stream,
-        nreuse_value,
-        false,
-        use_pk_dequant,
-        use_pack_bf16_store);
-  } else if (use_dense_m16 && full_n_groups) {
-    w4a16_masked_mfma_kernel<T, NUM_WARPS, NUM_SM, 1, false, true, false>
-        <<<dim3(grid_x), dim3(NUM_WARPS * 64), 0, stream>>>(
-            reinterpret_cast<const T*>(matrix_a.data_ptr()),
-            reinterpret_cast<const uint32_t*>(matrix_b.data_ptr()),
-            matrix_b_scale.data_ptr(),
-            reinterpret_cast<const int32_t*>(actual_tokens.data_ptr()),
-            reinterpret_cast<T*>(matrix_c.data_ptr()),
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts));
-  } else if (use_dense_m16) {
-    w4a16_masked_mfma_kernel<T, NUM_WARPS, NUM_SM, 1, false, true, true>
-        <<<dim3(grid_x), dim3(NUM_WARPS * 64), 0, stream>>>(
-            reinterpret_cast<const T*>(matrix_a.data_ptr()),
-            reinterpret_cast<const uint32_t*>(matrix_b.data_ptr()),
-            matrix_b_scale.data_ptr(),
-            reinterpret_cast<const int32_t*>(actual_tokens.data_ptr()),
-            reinterpret_cast<T*>(matrix_c.data_ptr()),
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts));
-  } else if (use_direct_a) {
-    if (use_dense_direct_opt) {
-      if (single_m16_storage) {
-        launch_w4a16_direct_a_dispatch<T, NUM_WARPS, NUM_SM, false, false, false, false, true>(
-            matrix_a,
-            matrix_b,
-            matrix_b_scale,
-            actual_tokens,
-            matrix_c,
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts),
-            grid_x,
-            stream,
-            nreuse_value,
-            use_tiled_scale,
-            use_pk_dequant,
-            effective_pack_bf16_store);
-      } else {
-        launch_w4a16_direct_a_dispatch<T, NUM_WARPS, NUM_SM, false, false, false, false, false>(
-            matrix_a,
-            matrix_b,
-            matrix_b_scale,
-            actual_tokens,
-            matrix_c,
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts),
-            grid_x,
-            stream,
-            nreuse_value,
-            use_tiled_scale,
-            use_pk_dequant,
-            effective_pack_bf16_store);
-      }
-    } else if (use_warps8) {
-      if (use_b_reg_buffer_load) {
-        launch_w4a16_direct_a_dispatch<T, NUM_WARPS8, NUM_SM, false, true, true>(
-            matrix_a,
-            matrix_b,
-            matrix_b_scale,
-            actual_tokens,
-            matrix_c,
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts),
-            grid_x,
-            stream,
-            nreuse_value,
-            use_tiled_scale,
-            use_pk_dequant,
-            effective_pack_bf16_store);
-      } else {
-        launch_w4a16_direct_a_dispatch<T, NUM_WARPS8, NUM_SM, false, false, true>(
-            matrix_a,
-            matrix_b,
-            matrix_b_scale,
-            actual_tokens,
-            matrix_c,
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts),
-            grid_x,
-            stream,
-            nreuse_value,
-            use_tiled_scale,
-            use_pk_dequant,
-            effective_pack_bf16_store);
-      }
-    } else {
-      if (use_b_reg_buffer_load) {
-        launch_w4a16_direct_a_dispatch<T, NUM_WARPS, NUM_SM, false, true, true>(
-            matrix_a,
-            matrix_b,
-            matrix_b_scale,
-            actual_tokens,
-            matrix_c,
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts),
-            grid_x,
-            stream,
-            nreuse_value,
-            use_tiled_scale,
-            use_pk_dequant,
-            effective_pack_bf16_store);
-      } else {
-        launch_w4a16_direct_a_dispatch<T, NUM_WARPS, NUM_SM, false, false, true>(
-            matrix_a,
-            matrix_b,
-            matrix_b_scale,
-            actual_tokens,
-            matrix_c,
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts),
-            grid_x,
-            stream,
-            nreuse_value,
-            use_tiled_scale,
-            use_pk_dequant,
-            effective_pack_bf16_store);
-      }
-    }
-  } else if (use_mreuse2) {
-    const size_t shared_bytes = M_REUSE2 * 16 * 128 * sizeof(T);
-    w4a16_masked_mfma_mreuse_kernel<T, M_REUSE2, NUM_WARPS, NUM_SM>
-        <<<dim3(grid_x), dim3(NUM_WARPS * 64), shared_bytes, stream>>>(
-            reinterpret_cast<const T*>(matrix_a.data_ptr()),
-            reinterpret_cast<const uint32_t*>(matrix_b.data_ptr()),
-            matrix_b_scale.data_ptr(),
-            reinterpret_cast<const int32_t*>(actual_tokens.data_ptr()),
-            reinterpret_cast<T*>(matrix_c.data_ptr()),
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts));
-  } else if (use_mreuse4) {
-    const size_t shared_bytes = M_REUSE4 * 16 * 128 * sizeof(T);
-    w4a16_masked_mfma_mreuse_kernel<T, M_REUSE4, NUM_WARPS, NUM_SM>
-        <<<dim3(grid_x), dim3(NUM_WARPS * 64), shared_bytes, stream>>>(
-            reinterpret_cast<const T*>(matrix_a.data_ptr()),
-            reinterpret_cast<const uint32_t*>(matrix_b.data_ptr()),
-            matrix_b_scale.data_ptr(),
-            reinterpret_cast<const int32_t*>(actual_tokens.data_ptr()),
-            reinterpret_cast<T*>(matrix_c.data_ptr()),
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts));
   } else {
-    const size_t shared_bytes = 16 * 128 * sizeof(T);
-    w4a16_masked_mfma_kernel<T, NUM_WARPS, NUM_SM, 1, true>
-        <<<dim3(grid_x), dim3(NUM_WARPS * 64), shared_bytes, stream>>>(
-            reinterpret_cast<const T*>(matrix_a.data_ptr()),
-            reinterpret_cast<const uint32_t*>(matrix_b.data_ptr()),
-            matrix_b_scale.data_ptr(),
-            reinterpret_cast<const int32_t*>(actual_tokens.data_ptr()),
-            reinterpret_cast<T*>(matrix_c.data_ptr()),
-            size_m,
-            size_n,
-            size_k,
-            static_cast<int>(experts));
+    const bool full_n_groups2 = (n_tiles % (NUM_WARPS8 * 2)) == 0;
+    if (full_n_groups2) {
+      launch_w4a16_direct_a_kernel<
+          T, NUM_WARPS8, NUM_SM, 2, false, false, false, true, true, false, false, true, false, false>(
+          matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
+          size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
+    } else {
+      launch_w4a16_direct_a_kernel<
+          T, NUM_WARPS8, NUM_SM, 2, true, false, false, true, true, false, false, true, false, false>(
+          matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
+          size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
+    }
   }
 }
 
@@ -1638,8 +1370,8 @@ inline void masked_w4a16_gemm(
   TORCH_CHECK(matrix_a.dim() == 3 && matrix_c.dim() == 3);
   TORCH_CHECK(matrix_b.dim() == 6);
   TORCH_CHECK(
-      matrix_b_scale.dim() == 3 || matrix_b_scale.dim() == 5,
-      "matrix_b_scale must be [E,N,K//32] or tiled [E,K//128,N//16,4,16], got dim ",
+      matrix_b_scale.dim() == 3,
+      "matrix_b_scale must be [E,N,K//32], got dim ",
       matrix_b_scale.dim());
   TORCH_CHECK(matrix_a.size(0) >= experts);
   TORCH_CHECK(matrix_b.size(0) == experts);
@@ -1648,15 +1380,8 @@ inline void masked_w4a16_gemm(
   TORCH_CHECK(matrix_a.size(1) == matrix_c.size(1));
   TORCH_CHECK(matrix_a.size(2) % 128 == 0);
   TORCH_CHECK(matrix_c.size(2) % 16 == 0);
-  if (matrix_b_scale.dim() == 3) {
-    TORCH_CHECK(matrix_b_scale.size(1) == matrix_c.size(2));
-    TORCH_CHECK(matrix_b_scale.size(2) == matrix_a.size(2) / 32);
-  } else {
-    TORCH_CHECK(matrix_b_scale.size(1) == matrix_a.size(2) / 128);
-    TORCH_CHECK(matrix_b_scale.size(2) == matrix_c.size(2) / 16);
-    TORCH_CHECK(matrix_b_scale.size(3) == 4);
-    TORCH_CHECK(matrix_b_scale.size(4) == 16);
-  }
+  TORCH_CHECK(matrix_b_scale.size(1) == matrix_c.size(2));
+  TORCH_CHECK(matrix_b_scale.size(2) == matrix_a.size(2) / 32);
 
   if (matrix_a.scalar_type() == at::ScalarType::Half) {
     launch_w4a16_masked<__half>(
