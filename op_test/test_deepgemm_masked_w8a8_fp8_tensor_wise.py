@@ -45,10 +45,10 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
             "csrc/include/low_latency_fp8_masked_utils.h; "
             f"got N={n_ll}, K={k_ll}, E={e_ll}"
         )
+    inter_out_gemm1 = native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale, output_dtype=out_dtype)
     weight_ll = pack_int8_weight_enk_to_w6_low_latency(weight)
     print("weight shape:", weight.shape)
     print("weight_ll shape:", weight_ll.shape)
-    inter_out_gemm1 = native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale, output_dtype=out_dtype)
 
     if len(inter_out_gemm1) > 0:
         gemm1_out_cuda = torch.zeros_like(inter_out_gemm1)

@@ -104,8 +104,8 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
                 print("m:{} n:{} k:{} (fp8)".format(m, n, k))
                 a_f8, a_scale = a
                 b_f8, b_scale = b
-                b_packed = [pack_int8_weight_enk_to_w6_low_latency(b_f8), b_scale]
                 w_asm = weight8bit_nt_kpack2_marlin(b_f8)
+                b_packed = [pack_int8_weight_enk_to_w6_low_latency(b_f8), b_scale]
                 block_m, block_n, n_loop_num = select_fp8_contig_hipc_config(m)
                 print(
                     f"selected HIP config: BLOCK_M={block_m} BLOCK_N={block_n} "
