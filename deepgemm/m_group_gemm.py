@@ -426,7 +426,7 @@ def _logical_int8_weight_2d_to_w6(
 
 
 def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Tensor:
-    """Reshape [E, N, K] int8 weights into the 6-D layout expected by low_latency_grouped_gemm."""
+    """In-place pack [E, N, K] 8-bit weights into the low-latency W6 layout."""
     if weight_enk.dim() != 3:
         raise ValueError(
             f"weight_enk must be [E,N,K], got dim {weight_enk.dim()} shape {tuple(weight_enk.shape)}"
@@ -438,7 +438,40 @@ def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Te
         raise ValueError(
             f"N={n}, K={k} must satisfy N%{_CUSTOMER_N_TILE}==0 and K%{_CUSTOMER_K_PACK}==0"
         )
-    return _logical_int8_weight_2d_to_w6(
-        weight_enk.contiguous(), num_experts, n, k
+    if not weight_enk.is_contiguous():
+        weight_enk = weight_enk.contiguous()
+
+    stride_n, stride_k = weight_enk.stride()[1:]
+    w7_shape = (
+        num_experts,
+        k // _CUSTOMER_K_PACK,
+        n // _CUSTOMER_N_TILE,
+        1,
+        _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
+        _CUSTOMER_N_TILE,
+        _CUSTOMER_K_TILE,
+    )
+    for expert_idx in range(num_experts):
+        weight = torch.as_strided(
+            weight_enk[expert_idx],
+            size=w7_shape[1:],
+            stride=(
+                _CUSTOMER_K_PACK * stride_k,
+                _CUSTOMER_N_TILE * stride_n,
+                0,
+                _CUSTOMER_K_TILE * stride_k,
+                stride_n,
+                stride_k,
+            ),
+        ).contiguous()
+        weight_enk[expert_idx].view(-1).copy_(weight.view(-1))
+
+    return weight_enk.view(
+        num_experts,
+        k // _CUSTOMER_K_PACK,
+        n // _CUSTOMER_N_TILE,
+        _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
+        _CUSTOMER_N_TILE,
+        _CUSTOMER_K_TILE,
     )
 

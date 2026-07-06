@@ -125,6 +125,11 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
             print("m:{} n:{} k:{}".format(m, n, k))
             a_int8, a_scale = a
             b_int8, b_scale = b
+            if acc_check:
+                ref_d = torch_gemm(
+                    a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices
+                )
+
             w = pack_int8_weight_enk_to_w6_low_latency(b_int8)
             b = [w, b_scale]
 
@@ -133,9 +138,6 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
             torch.cuda.synchronize()
 
             if acc_check:
-                ref_d = torch_gemm(
-                    a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices
-                )
                 ok = check_w8a8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
                 if not ok:
                     print("精度检查不合格！！！")
@@ -162,6 +164,9 @@ def deepgemm_contiguous_w8a8_benchmark(
     )
     a_int8, a_scale = a
     b_int8, b_scale = b
+    if verify_precision:
+        ref_d = torch_gemm(a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices)
+
     w = pack_int8_weight_enk_to_w6_low_latency(b_int8)
     b = [w, b_scale]
 
@@ -180,7 +185,6 @@ def deepgemm_contiguous_w8a8_benchmark(
     )
 
     if verify_precision:
-        ref_d = torch_gemm(a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices)
         ok = check_w8a8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
         if not ok:
             print('精度检查不合格！！！')

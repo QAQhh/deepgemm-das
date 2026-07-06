@@ -114,6 +114,11 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
                 print("m:{} n:{} k:{} (prefill-down fp8)".format(m, n, k))
                 a_f8, a_scale = a
                 b_f8, b_scale = b
+                if acc_check:
+                    ref_d = torch_gemm(
+                        a_f8, b_f8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices
+                    )
+
                 w = pack_int8_weight_enk_to_w6_low_latency(b_f8)
                 b = [w, b_scale]
 
@@ -122,9 +127,6 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
                 torch.cuda.synchronize()
 
                 if acc_check:
-                    ref_d = torch_gemm(
-                        a_f8, b_f8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices
-                    )
                     ok = check_fp8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
                     print("FP8 精度检查合格！！！" if ok else "FP8 精度检查不合格！！！")
 
