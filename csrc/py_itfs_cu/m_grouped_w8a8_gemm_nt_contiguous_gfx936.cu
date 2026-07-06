@@ -110,7 +110,8 @@ __device__ __forceinline__ void load_a_m128_k64_buffer_to_rowmajor_lds(
   constexpr int kWarpNum = 4;
   constexpr int kMmacRows = 16;
   constexpr int kWarpK = 64;
-  const int warp_id = thread_id >> 6;
+  const int warp_id_v = thread_id >> 6;
+  const int warp_id = __builtin_amdgcn_readfirstlane(warp_id_v);
   const int lane_id = thread_id & 63;
   const int row_id = lane_id & 15;
   const int col_id = lane_id >> 4;
