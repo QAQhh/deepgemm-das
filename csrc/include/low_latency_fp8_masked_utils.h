@@ -176,11 +176,26 @@ namespace DEEP_GEMM
     if (cu == 64) {                                                         \
       constexpr static int CUs = 64;                                        \
       return __VA_ARGS__();                                                 \
+    } else if (cu == 72) {                                                  \
+      constexpr static int CUs = 72;                                        \
+      return __VA_ARGS__();                                                 \
     } else if (cu == 128) {                                                 \
       constexpr static int CUs = 128;                                       \
       return __VA_ARGS__();                                                 \
+    } else if (cu == 144) {                                                 \
+      constexpr static int CUs = 144;                                       \
+      return __VA_ARGS__();                                                 \
+    } else if (cu == 192) {                                                 \
+      constexpr static int CUs = 192;                                       \
+      return __VA_ARGS__();                                                 \
+    } else if (cu == 216) {                                                 \
+      constexpr static int CUs = 216;                                       \
+      return __VA_ARGS__();                                                 \
     } else if (cu == 256) {                                                 \
       constexpr static int CUs = 256;                                       \
+      return __VA_ARGS__();                                                 \
+    } else if (cu == 288) {                                                 \
+      constexpr static int CUs = 288;                                       \
       return __VA_ARGS__();                                                 \
     } else {                                                                \
       std::cout << "unsupported low latency cu " << cu << std::endl;        \
