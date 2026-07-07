@@ -38,6 +38,31 @@ try:
 except Exception as e:
     print(f"Warning: Failed to load DeepGEMM native library: {e}")
 
+_MASKED_LL_DEFAULT_CU_BY_DEVICE: Dict[int, int] = {}
+
+
+def _get_default_masked_ll_cu() -> int:
+    device = torch.cuda.current_device()
+    cached = _MASKED_LL_DEFAULT_CU_BY_DEVICE.get(device)
+    if cached is not None:
+        return cached
+
+    physical_cu = torch.cuda.get_device_properties(device).multi_processor_count
+    if physical_cu == 64:
+        cu = 256
+    elif physical_cu == 72:
+        cu = 288
+    else:
+        cu = 128
+
+    _MASKED_LL_DEFAULT_CU_BY_DEVICE[device] = cu
+    return cu
+
+
+def _resolve_masked_ll_cu(cu: Optional[int]) -> int:
+    return _get_default_masked_ll_cu() if cu is None else int(cu)
+
+
 
 def m_grouped_gemm_fp8_fp8_bf16_nt_masked(
     lhs: tuple[torch.Tensor, torch.Tensor],
@@ -48,10 +73,11 @@ def m_grouped_gemm_fp8_fp8_bf16_nt_masked(
     experts: int,
     *,
     block_wise: bool = True,
-    cu: int = 128,
+    cu: Optional[int] = None,
     enable_overlap: bool = False,
     signal: Optional[torch.Tensor] = None,
 ) -> Tuple[int, int]:
+    cu = _resolve_masked_ll_cu(cu)
     matrix_a, matrix_a_scale = lhs
     matrix_b, matrix_b_scale = rhs
     grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
@@ -82,7 +108,7 @@ def m_grouped_w8a8_gemm_nt_masked_ll(
     config: Optional[Dict[str, Any]] = None,
     *,
     block_wise: bool = False,
-    cu: int = 128,
+    cu: Optional[int] = None,
 ) -> torch.Tensor:
     """W8A8 entry point for low-latency masked GEMM.
 
@@ -90,6 +116,8 @@ def m_grouped_w8a8_gemm_nt_masked_ll(
     The default scale layout is 2-D per-token / per-channel; set
     block_wise=True for block-wise scales. config is reserved.
     """
+    cu = _resolve_masked_ll_cu(cu)
+
     experts = int(a[0].shape[0])
     if int(masked_m.numel()) != experts:
         raise ValueError(
@@ -144,10 +172,11 @@ def m_grouped_fp8_gemm_nt_masked_ll(
     config: Optional[Dict[str, Any]] = None,
     *,
     block_wise: bool = False,
-    cu: int = 128,
+    cu: Optional[int] = None,
 ) -> torch.Tensor:
     
     del config
+    cu = _resolve_masked_ll_cu(cu)
 
     experts = int(a[0].shape[0])
     if int(masked_m.numel()) != experts:
@@ -200,9 +229,10 @@ def m_grouped_fp8_gemm_nt_masked_ll_tensor_wise(
     signal: Optional[torch.Tensor] = None,
     config: Optional[Dict[str, Any]] = None,
     *,
-    cu: int = 128,
+    cu: Optional[int] = None,
 ) -> torch.Tensor:
     del config
+    cu = _resolve_masked_ll_cu(cu)
 
     experts = int(a[0].shape[0])
     if int(masked_m.numel()) != experts:
