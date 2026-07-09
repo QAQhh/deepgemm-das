@@ -2,27 +2,52 @@
 
 ## gfx936
 
-### `m_grouped_w8a8_gemm_nt_contiguous_gfx936`
+### `m_grouped_i8_gemm_nt_contiguous`
 
 来源：`test_deepgemm_contiguous_w8a8_int8_gfx936.py`
 
 ```python
-def m_grouped_w8a8_gemm_nt_contiguous_gfx936(
+def m_grouped_i8_gemm_nt_contiguous(
     a: tuple[torch.Tensor, torch.Tensor],       # (q_a, a_scale)，q_a [M, K] int8，a_scale [M] 或 [M, 1]
     b: tuple[torch.Tensor, torch.Tensor],       # (packed_weight, b_scale)
     output: torch.Tensor,                       # bf16/fp16 输出 [M, N]
     m_indices: torch.Tensor,                    # 行到 expert 的映射 [M]，padding 行为 -1，dtype int32
     config: Optional[Dict[str, Any]] = None,
-    ifb: Optional[bool] = None,
+    *,
+    shuffle_unique: int = 1,
 ) -> torch.Tensor:
     """
-    gfx936/gfx92a contiguous grouped W8A8 GEMM。
+    统一 contiguous grouped W8A8/INT8 GEMM 接口。
 
-    默认走 ASM 算子；ifb=True 走 HIPC 算子。
+    内部自动获取当前 GPU 架构并分派：
+    - gfx936/gfx92a/gfx928：shuffle_unique=1 走 HIPC 算子，shuffle_unique=0 走 ASM 算子。
+    - gfx938：shuffle_unique=0/1 都走 gfx938 W6 packed 算子。
+
+    packed_weight 建议由 pack_i8_contiguous_weight(weight, shuffle_unique=shuffle_unique) 生成。
 
     语义：对 m_indices[i] >= 0 的行，
     output[i] = q_a[i] @ weight[e].T * a_scale[i] * b_scale[e]。
     m_indices[i] == -1 的 padding 行不保证有效。
+    """
+```
+
+### `pack_i8_contiguous_weight`
+
+来源：`deepgemm/contiguous_weight_pack.py`
+
+```python
+def pack_i8_contiguous_weight(
+    weight: torch.Tensor,                  # 原始权重 [E, N, K] int8
+    *,
+    shuffle_unique: int = 1,
+    arch: Optional[str] = None,
+) -> torch.Tensor:
+    """
+    contiguous INT8/W8A8 权重统一重排入口。
+
+    arch=None 时内部自动获取当前 GPU 架构；也可以显式传入 "gfx936"/"gfx938"。
+    - gfx936/gfx92a/gfx928：shuffle_unique=1 生成 HIPC W6 layout，shuffle_unique=0 生成 ASM layout。
+    - gfx938：shuffle_unique=0/1 都生成 gfx938 W6 layout。
     """
 ```
 
@@ -111,24 +136,6 @@ def m_grouped_bf16_gemm_nt_contiguous(
 
 ## gfx938
 
-### `m_grouped_i8_gemm_nt_contiguous`
-
-来源：`test_deepgemm_contiguous_w8a8_int8.py`
-
-```python
-def m_grouped_i8_gemm_nt_contiguous(
-    a: tuple[torch.Tensor, torch.Tensor],   # (a_int8, a_scale)，a_int8 [M, K]，a_scale [M]
-    b: tuple[torch.Tensor, torch.Tensor],   # (weight_w6, b_scale)，b_scale [E, N]
-    output: torch.Tensor,                   # bf16 输出 [M, N]
-    m_indices: torch.Tensor,                # [M] int32，行到 expert 的映射，padding 行为 -1
-    config: Optional[Dict[str, Any]] = None,
-) -> torch.Tensor:
-    """
-    contiguous grouped W8A8 GEMM。
-    weight_w6 由 pack_int8_weight_enk_to_w6_low_latency(weight) 生成。
-    """
-```
-
 ### `m_grouped_w8a8_gemm_nt_masked_ll`
 
 来源：`test_deepgemm_masked_w8a8_int8.py`
@@ -165,7 +172,7 @@ def m_grouped_fp8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     """
     contiguous grouped FP8 GEMM，per-channel weight scale。
-    weight_w6 由 pack_int8_weight_enk_to_w6_low_latency(weight_fp8) 生成。
+    weight_w6 由 pack_fp8_contiguous_weight(weight_fp8) 生成。
     """
 ```
 

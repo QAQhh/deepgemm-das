@@ -3,9 +3,8 @@ import random
 import torch
 import triton
 
-from deepgemm import m_grouped_fp8_gemm_nt_contiguous, op
+from deepgemm import m_grouped_fp8_gemm_nt_contiguous, op, pack_fp8_contiguous_weight
 from deepgemm.configs.w8a8_fp8_contiguous import select_fp8_contig_hipc_config
-from deepgemm.m_group_gemm import pack_int8_weight_enk_to_w6_low_latency
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
 
 
@@ -105,7 +104,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
                 a_f8, a_scale = a
                 b_f8, b_scale = b
                 w_asm = weight8bit_nt_kpack2_marlin(b_f8)
-                b_packed = [pack_int8_weight_enk_to_w6_low_latency(b_f8), b_scale]
+                b_packed = [pack_fp8_contiguous_weight(b_f8), b_scale]
                 block_m, block_n, n_loop_num = select_fp8_contig_hipc_config(m)
                 print(
                     f"selected HIP config: BLOCK_M={block_m} BLOCK_N={block_n} "

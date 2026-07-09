@@ -2,9 +2,7 @@ import torch
 from typing import Type
 import pandas as pd
 import triton
-from deepgemm import m_grouped_w8a8_gemm_nt_contiguous_gfx936
-from deepgemm import pack_w8a8_gfx936_weight_to_w6
-from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
+from deepgemm import m_grouped_i8_gemm_nt_contiguous, pack_i8_contiguous_weight
 
 seed = 0
 torch.manual_seed(seed)
@@ -125,9 +123,9 @@ def check_w8a8_precision(
     )
     return torch.allclose(ref_valid, d_valid, rtol=rtol, atol=atol)
 
-def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=True, ifb=None) -> None:
+def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=True, shuffle_unique=1) -> None:
     _require_gfx936_or_gfx92a()
-    path = "hipc" if ifb is True else "asm"
+    path = "hipc" if int(shuffle_unique) == 1 else "asm"
     num_groups = 16
     expected_m_per_group_list = [128, 256, 512]
     n_k_list = [(2048, 2048)]
@@ -141,11 +139,11 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
             print("m:{} n:{} k:{}".format(m, n, k))
             a_int8, a_scale = a
             b_int8, b_scale = b
-            w = pack_w8a8_gfx936_weight_to_w6(b_int8) if ifb is True else weight8bit_nt_kpack2_marlin(b_int8)
+            w = pack_i8_contiguous_weight(b_int8, shuffle_unique=shuffle_unique)
             b = [w, b_scale]
 
             for _ in range(warmup_iters):
-                m_grouped_w8a8_gemm_nt_contiguous_gfx936(a, b, d, m_indices, ifb=ifb)
+                m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices, shuffle_unique=shuffle_unique)
             torch.cuda.synchronize()
 
             if acc_check:
@@ -172,26 +170,26 @@ def deepgemm_contiguous_w8a8_benchmark(
     k: int,
     out_dtype: Type[torch.dtype] = torch.bfloat16,
     verify_precision: bool = False,
-    ifb=None,
+    shuffle_unique=1,
 ):
     _require_gfx936_or_gfx92a()
-    path = "hipc" if ifb is True else "asm"
+    path = "hipc" if int(shuffle_unique) == 1 else "asm"
     m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
         num_groups, expected_m_per_group, n, k
     )
     a_int8, a_scale = a
     b_int8, b_scale = b
-    w = pack_w8a8_gfx936_weight_to_w6(b_int8) if ifb is True else weight8bit_nt_kpack2_marlin(b_int8)
+    w = pack_i8_contiguous_weight(b_int8, shuffle_unique=shuffle_unique)
     b = [w, b_scale]
 
     # warm up
     for _ in range(5):
-        m_grouped_w8a8_gemm_nt_contiguous_gfx936(a, b, d, m_indices, ifb=ifb)
+        m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices, shuffle_unique=shuffle_unique)
     torch.cuda.synchronize()
 
     asm_cost_us = (
         triton.testing.do_bench(
-            lambda: m_grouped_w8a8_gemm_nt_contiguous_gfx936(a, b, d, m_indices, ifb=ifb),
+            lambda: m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices, shuffle_unique=shuffle_unique),
             quantiles=None,
             return_mode="mean",
         )
@@ -249,7 +247,7 @@ def main_perf():
                 k=k,
                 out_dtype=out_dtype,
                 verify_precision=True,
-                ifb=None,
+                shuffle_unique=1,
             )
 
             asm_costs.append(asm_cost_us)

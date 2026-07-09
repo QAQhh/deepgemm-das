@@ -2,86 +2,26 @@ import torch
 from typing import Optional, Dict, Any
 from . import op
 from .print_size import PRINT_SIZE_ENABLED, print_contiguous_size
-from .configs.w8a8_fp8_contiguous import (
+from .contiguous_weight_pack import (
+    _get_current_gfx_arch,
+    _is_gfx936_contiguous_arch,
+    _resolve_shuffle_unique,
+)
+from .configs.contiguous import (
     DEFAULT_FP8_CONTIG_CONFIG,
-    FP8_CONTIG_NLOOP4_M_THRESHOLD,
-    LARGE_M_FP8_CONTIG_CONFIG,
-    MARLIN_CONTIG_BLOCK_N,
-    VALID_FP8_CONTIG_BLOCK_M,
+    get_m_grouped_fp8_contiguous_config,
+    resolve_contiguous_hipc_config,
+    resolve_fp8_contiguous_block_m,
+    resolve_fp8_contiguous_n_loop_num,
     select_fp8_contig_hipc_config,
 )
 
 
-def _resolve_n_loop_num(size_n: int, requested: int) -> int:
-    """Resolve n_loop_num for marlin contig FP8 GEMM.
+# ---------------------------------------------------------------------------
+# INT8 contiguous grouped GEMM
+# ---------------------------------------------------------------------------
 
-    ``N_LOOP_NUM=0`` picks the largest valid value in {4,2,1}. Otherwise use
-    ``requested`` when ``N % (128 * requested) == 0``; if not, fall back to the
-    largest valid value not exceeding ``requested``, then any valid value
-    (e.g. default 2 -> 1 when N=128).
-    """
-    if requested not in (1, 2, 4):
-        if requested != 0:
-            raise ValueError(f"N_LOOP_NUM must be 0 (auto), 1, 2, or 4; got {requested}")
-    block_n = MARLIN_CONTIG_BLOCK_N
-    if requested == 0:
-        for candidate in (4, 2, 1):
-            if size_n % (block_n * candidate) == 0:
-                return candidate
-    elif size_n % (block_n * requested) == 0:
-        return requested
-    for candidate in (4, 2, 1):
-        if candidate <= requested and size_n % (block_n * candidate) == 0:
-            return candidate
-    for candidate in (1, 2, 4):
-        if size_n % (block_n * candidate) == 0:
-            return candidate
-    raise ValueError(
-        f"size_n={size_n} is not divisible by any of "
-        f"{block_n * 4}, {block_n * 2}, or {block_n}"
-    )
-
-
-def _normalize_fp8_contig_mode(mode: Any) -> int:
-    if isinstance(mode, str):
-        if mode.lower() != "auto":
-            raise ValueError(f"MODE must be 0/auto, 1000/32, 64, or 128; got {mode}")
-        return 0
-    return int(mode)
-
-
-def _resolve_block_m(size_m: int, requested: Any) -> int:
-    mode = _normalize_fp8_contig_mode(requested)
-    if mode == 0:
-        if size_m % 64 == 0:
-            return 64
-        if size_m % 32 == 0:
-            return 32
-        raise ValueError(f"size_m={size_m} is not divisible by 32/64/128")
-    if mode == 1000:
-        return 32
-    if mode in VALID_FP8_CONTIG_BLOCK_M:
-        return mode
-    raise ValueError(f"MODE must be 0/auto, 1000/32, 64, or 128; got {requested}")
-
-
-def get_m_grouped_fp8_contiguous_config(size_m: int, size_n: int) -> Dict[str, int]:
-    """Return the size-aware marlin contiguous FP8 config used by the wrapper."""
-    size_m = int(size_m)
-    size_n = int(size_n)
-    config = (
-        LARGE_M_FP8_CONTIG_CONFIG
-        if size_m > FP8_CONTIG_NLOOP4_M_THRESHOLD
-        else DEFAULT_FP8_CONTIG_CONFIG
-    )
-    block_m = _resolve_block_m(size_m, config.get("MODE", DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
-    n_loop_num = _resolve_n_loop_num(
-        size_n, int(config.get("N_LOOP_NUM", DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
-    )
-    return {"MODE": block_m, "N_LOOP_NUM": n_loop_num}
-
-
-def m_grouped_i8_gemm_nt_contiguous(
+def _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
     output: torch.Tensor,
@@ -90,16 +30,11 @@ def m_grouped_i8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     input, a_scale = a
     b_qweight, b_scale = b
-    if config is None:
-        block_m, block_n, n_loop_num = 128, 256, 4
-    else:
-        block_m = int(config.get("BLOCK_M", config.get("MODE", 128)))
-        block_n = int(config.get("BLOCK_N", 256))
-        n_loop_num = int(config.get("N_LOOP_NUM", 4))
+    block_m, block_n, n_loop_num = resolve_contiguous_hipc_config(config)
     if b_qweight.dim() != 6:
         raise ValueError(
             "m_grouped_i8_gemm_nt_contiguous expects W6 packed weight "
-            "[E,K/64,N/16,4,16,16] from pack_int8_weight_enk_to_w6_low_latency"
+            "[E,K/64,N/16,4,16,16] from pack_i8_contiguous_weight"
         )
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
@@ -131,40 +66,64 @@ def m_grouped_i8_gemm_nt_contiguous(
     return output
 
 
-def m_grouped_w8a8_gemm_nt_contiguous_gfx936(
+def m_grouped_i8_gemm_nt_contiguous(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
     output: torch.Tensor,
     m_indices: torch.Tensor,
     config: Optional[Dict[str, Any]] = None,
-    ifb: Optional[bool] = None,
+    *,
+    shuffle_unique: int = 1,
+) -> torch.Tensor:
+    arch = _get_current_gfx_arch()
+    shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
+    if _is_gfx936_contiguous_arch(arch):
+        if shuffle_unique == 1:
+            return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
+        return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
+    if arch == "gfx938":
+        return _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(a, b, output, m_indices, config)
+    raise RuntimeError(
+        f"m_grouped_i8_gemm_nt_contiguous does not support GPU arch {arch}; "
+        "expected gfx936/gfx92a/gfx928 or gfx938"
+    )
+
+
+def _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
+    config: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
     input, a_scale = a
     b_qweight, b_scale = b
-    if ifb is not True:
-        mode = int(config.get("MODE", 1000)) if config is not None else 1000
-        if b_qweight.dim() != 3:
-            raise ValueError(
-                "ASM path expects packed weight [E,N/16,K*16]"
-            )
-        if m_indices.dtype != torch.int32:
-            m_indices = m_indices.to(torch.int32)
-        return op.m_grouped_w8a8_gemm_nt_contiguous(
-            input,
-            b_qweight,
-            output,
-            a_scale,
-            b_scale,
-            m_indices,
-            mode,
-        )
+    mode = int(config.get("MODE", 1000)) if config is not None else 1000
+    if b_qweight.dim() != 3:
+        raise ValueError("ASM path expects packed weight [E,N/16,K*16]")
+    if m_indices.dtype != torch.int32:
+        m_indices = m_indices.to(torch.int32)
+    return op.m_grouped_w8a8_gemm_nt_contiguous(
+        input,
+        b_qweight,
+        output,
+        a_scale,
+        b_scale,
+        m_indices,
+        mode,
+    )
 
-    if config is None:
-        block_m, block_n, n_loop_num = 128, 256, 4
-    else:
-        block_m = int(config.get("BLOCK_M", config.get("MODE", 128)))
-        block_n = int(config.get("BLOCK_N", 256))
-        n_loop_num = int(config.get("N_LOOP_NUM", 4))
+
+def _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
+    config: Optional[Dict[str, Any]] = None,
+) -> torch.Tensor:
+    input, a_scale = a
+    b_qweight, b_scale = b
+    block_m, block_n, n_loop_num = resolve_contiguous_hipc_config(config)
     if b_qweight.dim() != 6:
         raise ValueError(
             "HIPC path expects packed weight [E,K/64,N/16,4,16,16]"
@@ -184,9 +143,8 @@ def m_grouped_w8a8_gemm_nt_contiguous_gfx936(
     )
     return output
 
-# Backward-compatible alias for earlier gfx936/gfx92a experiments.
-m_grouped_i8_gemm_nt_contiguous_gfx936_pack_permute = m_grouped_w8a8_gemm_nt_contiguous_gfx936
 
+# Legacy contiguous INT8 no-padding entry point.
 def m_grouped_i8_gemm_nt_contiguous_nopad(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
@@ -200,6 +158,10 @@ def m_grouped_i8_gemm_nt_contiguous_nopad(
         input, b_qweight, output, a_scale, b_scale, m_indices, token_per_expert
     )
 
+
+# ---------------------------------------------------------------------------
+# FP8 contiguous grouped GEMM
+# ---------------------------------------------------------------------------
 
 def m_grouped_fp8_gemm_nt_contiguous(
     a: tuple[torch.Tensor, torch.Tensor],
@@ -251,7 +213,6 @@ def m_grouped_fp8_gemm_nt_contiguous(
     return output
 
 
-
 def m_grouped_fp8_gemm_nt_contiguous_tensor_wise(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
@@ -265,9 +226,9 @@ def m_grouped_fp8_gemm_nt_contiguous_tensor_wise(
     size_n = int(output.size(-1))
     if config is None:
         config = get_m_grouped_fp8_contiguous_config(size_m, size_n)
-    mode = _resolve_block_m(size_m, config.get("MODE", DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
+    mode = resolve_fp8_contiguous_block_m(size_m, config.get("MODE", DEFAULT_FP8_CONTIG_CONFIG["MODE"]))
     requested_n_loop = int(config.get("N_LOOP_NUM", DEFAULT_FP8_CONTIG_CONFIG["N_LOOP_NUM"]))
-    n_loop_num = _resolve_n_loop_num(size_n, requested_n_loop)
+    n_loop_num = resolve_fp8_contiguous_n_loop_num(size_n, requested_n_loop)
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
     if not (b_scale.dim() == 1 or (b_scale.dim() == 2 and b_scale.size(1) == 1)):
@@ -300,6 +261,10 @@ def m_grouped_fp8_gemm_nt_contiguous_tensor_wise(
     )
     return output
 
+
+# ---------------------------------------------------------------------------
+# BF16 contiguous grouped GEMM
+# ---------------------------------------------------------------------------
 
 def m_grouped_bf16_gemm_nt_contiguous(
     a: torch.Tensor,

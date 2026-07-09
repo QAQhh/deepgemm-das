@@ -2,8 +2,7 @@ import torch
 from typing import Type
 import pandas as pd
 import triton
-from deepgemm import m_grouped_i8_gemm_nt_contiguous
-from deepgemm.m_group_gemm import pack_int8_weight_enk_to_w6_low_latency
+from deepgemm import m_grouped_i8_gemm_nt_contiguous, pack_i8_contiguous_weight
 
 seed = 0
 torch.manual_seed(seed)
@@ -130,7 +129,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
                     a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices
                 )
 
-            w = pack_int8_weight_enk_to_w6_low_latency(b_int8)
+            w = pack_i8_contiguous_weight(b_int8, shuffle_unique=1)
             b = [w, b_scale]
 
             for _ in range(warmup_iters):
@@ -167,7 +166,7 @@ def deepgemm_contiguous_w8a8_benchmark(
     if verify_precision:
         ref_d = torch_gemm(a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices)
 
-    w = pack_int8_weight_enk_to_w6_low_latency(b_int8)
+    w = pack_i8_contiguous_weight(b_int8, shuffle_unique=1)
     b = [w, b_scale]
 
     # warm up
