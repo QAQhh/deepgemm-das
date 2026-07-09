@@ -9,16 +9,16 @@
 ```python
 def m_grouped_w8a8_gemm_nt_contiguous_gfx936(
     a: tuple[torch.Tensor, torch.Tensor],       # (q_a, a_scale)，q_a [M, K] int8，a_scale [M] 或 [M, 1]
-    b: tuple[torch.Tensor, torch.Tensor],       # (w6_weight, b_scale)，w6_weight [E, K/64, N/16, 4, 16, 16] int8，b_scale [E, N] 或 [E, N, 1]
+    b: tuple[torch.Tensor, torch.Tensor],       # (packed_weight, b_scale)
     output: torch.Tensor,                       # bf16/fp16 输出 [M, N]
     m_indices: torch.Tensor,                    # 行到 expert 的映射 [M]，padding 行为 -1，dtype int32
     config: Optional[Dict[str, Any]] = None,
+    ifb: Optional[bool] = None,
 ) -> torch.Tensor:
     """
     gfx936/gfx92a contiguous grouped W8A8 GEMM。
 
-    w6_weight 由 pack_w8a8_gfx936_weight_to_w6(weight) 生成，
-    原始 weight 形状为 [E, N, K]，要求 N % 16 == 0 且 K % 64 == 0。
+    默认走 ASM 算子；ifb=True 走 HIPC 算子。
 
     语义：对 m_indices[i] >= 0 的行，
     output[i] = q_a[i] @ weight[e].T * a_scale[i] * b_scale[e]。
@@ -33,19 +33,19 @@ def m_grouped_w8a8_gemm_nt_contiguous_gfx936(
 ```python
 def m_grouped_w8a8_gemm_nt_masked_gfx936(
     a: tuple[torch.Tensor, torch.Tensor],       # (q_a, a_scale)，q_a [E, M_pad, K] int8，a_scale [E, M_pad] 或 [E, M_pad, 1]
-    b: tuple[torch.Tensor, torch.Tensor],       # (w6_weight, w_scale)，w6_weight [E, K/64, N/16, 4, 16, 16] int8，w_scale [E, N] 或 [E, N, 1]
+    b: tuple[torch.Tensor, torch.Tensor],       # (packed_weight, w_scale)
     d: torch.Tensor,                            # bf16/fp16 输出 [E, M_pad, N]
     masked_m: torch.Tensor,                     # 每个 expert 有效行数 [E]，dtype int32
     expected_m_per_group: int,                  # kernel launch 使用的 max_tokens，测试中通常取 int(masked_m.max().item())
     *,
+    ifb: Optional[bool] = None,
     block_wise: bool = False,
     cu: int = 128,
 ) -> torch.Tensor:
     """
     gfx936/gfx92a masked grouped W8A8 GEMM。
 
-    w6_weight 由 pack_w8a8_gfx936_weight_to_w6(weight) 生成，
-    原始 weight 形状为 [E, N, K]，要求 N % 16 == 0 且 K % 64 == 0。
+    默认走 ASM 算子；ifb=True 走 HIPC 算子。
 
     语义：只保证 d[e, :masked_m[e], :] 有效，
     d[e, masked_m[e]:, :] 不保证有效。

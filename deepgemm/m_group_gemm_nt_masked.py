@@ -181,14 +181,28 @@ def m_grouped_w8a8_gemm_nt_masked_gfx936(
     masked_m: torch.Tensor,
     expected_m_per_group: int,
     *,
+    ifb: Optional[bool] = None,
     block_wise: bool = False,
     cu: int = 128,
 ) -> torch.Tensor:
-    """gfx936/gfx92a/gfx928 INT8 masked low-latency path using pack-time B N16 permutation."""
     input, a_scale = a
     b_qweight, b_scale = b
     if masked_m.dtype != torch.int32:
         masked_m = masked_m.to(torch.int32)
+    if ifb is not True:
+        if b_qweight.dim() != 3:
+            raise ValueError(
+                "ASM path expects packed weight [E,N/16,K*16]"
+            )
+        return m_grouped_w8a8_gemm_nt_masked(
+            a,
+            b,
+            d,
+            masked_m,
+            expected_m_per_group,
+            {"MODE": 1002},
+        )
+
     if not block_wise:
         if a_scale.dim() == 3:
             if a_scale.size(-1) != 1:
@@ -227,4 +241,3 @@ def m_grouped_bf16_gemm_nt_masked(a: torch.Tensor,
     mode = config['MODE']
     op.m_grouped_bf16_gemm_nt_masked(a, b, d, masked_m, expected_m_per_group, mode)
     return d   
-
