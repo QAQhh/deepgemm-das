@@ -1295,7 +1295,7 @@ void launch_w4a16_masked(
       "default W4A16 masked path expects plain scale layout [E,N,K//32]");
 
   const int dense_switch_m = size_k <= 2048 ? 8 : 5;
-  const bool use_dense_path = size_m >= 16 && expected_m >= dense_switch_m;
+  const bool use_dense_path = size_m > 16 && expected_m >= dense_switch_m;
   const char* grid_env = std::getenv("DEEPGEMM_W4A16_GRID");
   const int grid_x = grid_env != nullptr ? std::atoi(grid_env) : NUM_SM;
   TORCH_CHECK(grid_x > 0, "DEEPGEMM_W4A16_GRID must be positive, got ", grid_x);
