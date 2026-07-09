@@ -4,52 +4,77 @@
 
 ### `m_grouped_i8_gemm_nt_contiguous`
 
-来源：`test_deepgemm_contiguous_w8a8_int8_gfx936.py`
+来源：`test_deepgemm_contiguous_w8a8_int8_shuffle_unique.py`、`test_deepgemm_contiguous_w8a8_int8_non_shuffle_unique.py`
+
+contiguous grouped W8A8/INT8 GEMM 统一入口。
 
 ```python
 def m_grouped_i8_gemm_nt_contiguous(
-    a: tuple[torch.Tensor, torch.Tensor],       # (q_a, a_scale)，q_a [M, K] int8，a_scale [M] 或 [M, 1]
-    b: tuple[torch.Tensor, torch.Tensor],       # (packed_weight, b_scale)
-    output: torch.Tensor,                       # bf16/fp16 输出 [M, N]
-    m_indices: torch.Tensor,                    # 行到 expert 的映射 [M]，padding 行为 -1，dtype int32
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
     config: Optional[Dict[str, Any]] = None,
     *,
     shuffle_unique: int = 1,
 ) -> torch.Tensor:
-    """
-    统一 contiguous grouped W8A8/INT8 GEMM 接口。
-
-    内部自动获取当前 GPU 架构并分派：
-    - gfx936/gfx92a/gfx928：shuffle_unique=1 走 HIPC 算子，shuffle_unique=0 走 ASM 算子。
-    - gfx938：shuffle_unique=0/1 都走 gfx938 W6 packed 算子。
-
-    packed_weight 建议由 pack_i8_contiguous_weight(weight, shuffle_unique=shuffle_unique) 生成。
-
-    语义：对 m_indices[i] >= 0 的行，
-    output[i] = q_a[i] @ weight[e].T * a_scale[i] * b_scale[e]。
-    m_indices[i] == -1 的 padding 行不保证有效。
-    """
 ```
+
+参数：
+
+- `a`：`(q_a, a_scale)`，`q_a` 为 `[M, K]` int8，`a_scale` 为 `[M]` 或 `[M, 1]`。
+- `b`：`(packed_weight, b_scale)`，`packed_weight` 必须使用 `pack_i8_contiguous_weight` 生成，`b_scale` 为 `[E, N]` 或 `[E, N, 1]`。
+- `output`：输出 tensor，shape `[M, N]`，通常为 bf16/fp16。
+- `m_indices`：shape `[M]`，dtype int32。`m_indices[i]` 表示第 `i` 行属于哪个 expert，padding 行填 `-1`。
+- `shuffle_unique`：权重重排格式选择，默认 `1`。`1` 表示统一权重重排格式，`0` 表示非统一权重重排格式。
+
+调用顺序：先重排权重，再调用 GEMM。`pack_i8_contiguous_weight` 和 GEMM 的 `shuffle_unique` 必须保持一致。实际执行路径由内部根据当前 GPU 架构选择，调用方无需指定架构。
+
+```python
+packed_b = pack_i8_contiguous_weight(
+    b_int8,
+    shuffle_unique=shuffle_unique,
+)
+b = [packed_b, b_scale]
+
+m_grouped_i8_gemm_nt_contiguous(
+    a,
+    b,
+    output,
+    m_indices,
+    shuffle_unique=shuffle_unique,
+)
+```
+
+计算语义：
+
+```text
+output[i] = q_a[i] @ weight[e].T * a_scale[i] * b_scale[e]
+e = m_indices[i], m_indices[i] >= 0
+```
+
+`m_indices[i] == -1` 的 padding 行不保证输出有效。
 
 ### `pack_i8_contiguous_weight`
 
 来源：`deepgemm/contiguous_weight_pack.py`
 
+contiguous INT8/W8A8 权重重排入口。
+
 ```python
 def pack_i8_contiguous_weight(
-    weight: torch.Tensor,                  # 原始权重 [E, N, K] int8
+    weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
     arch: Optional[str] = None,
 ) -> torch.Tensor:
-    """
-    contiguous INT8/W8A8 权重统一重排入口。
-
-    arch=None 时内部自动获取当前 GPU 架构；也可以显式传入 "gfx936"/"gfx938"。
-    - gfx936/gfx92a/gfx928：shuffle_unique=1 生成 HIPC W6 layout，shuffle_unique=0 生成 ASM layout。
-    - gfx938：shuffle_unique=0/1 都生成 gfx938 W6 layout。
-    """
 ```
+
+参数：
+
+- `weight`：原始权重，shape `[E, N, K]`，dtype int8。
+- `shuffle_unique`：权重重排格式选择，需与 `m_grouped_i8_gemm_nt_contiguous` 的同名参数保持一致。`1` 表示统一权重重排格式，`0` 表示非统一权重重排格式。
+- `arch`：默认 `None`，内部使用当前 GPU 架构；一般不需要显式传入。
 
 ### `m_grouped_w8a8_gemm_nt_masked_gfx936`
 
@@ -160,7 +185,7 @@ def m_grouped_w8a8_gemm_nt_masked_ll(
 
 ### `m_grouped_fp8_gemm_nt_contiguous`
 
-来源：`test_deepgemm_contiguous_w8a8_fp8.py`、`test_deepgemm_contiguous_w8a8_fp8_real_scenario.py`
+来源：`test_deepgemm_contiguous_w8a8_fp8.py`
 
 ```python
 def m_grouped_fp8_gemm_nt_contiguous(

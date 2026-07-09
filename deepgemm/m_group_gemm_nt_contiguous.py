@@ -21,6 +21,21 @@ from .configs.contiguous import (
 # INT8 contiguous grouped GEMM
 # ---------------------------------------------------------------------------
 
+def _normalize_contiguous_i8_b_scale(b_scale: torch.Tensor) -> torch.Tensor:
+    if b_scale.dim() == 3:
+        if b_scale.size(-1) != 1:
+            raise ValueError(
+                "contiguous int8 b_scale must be [E,N] or [E,N,1], "
+                f"got {tuple(b_scale.shape)}"
+            )
+        b_scale = b_scale.squeeze(-1)
+    if b_scale.dim() != 2:
+        raise ValueError(
+            "contiguous int8 b_scale must be [E,N] or [E,N,1], "
+            f"got {tuple(b_scale.shape)}"
+        )
+    return b_scale
+
 def _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
@@ -30,6 +45,7 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(
 ) -> torch.Tensor:
     input, a_scale = a
     b_qweight, b_scale = b
+    b_scale = _normalize_contiguous_i8_b_scale(b_scale)
     block_m, block_n, n_loop_num = resolve_contiguous_hipc_config(config)
     if b_qweight.dim() != 6:
         raise ValueError(
@@ -98,6 +114,7 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(
 ) -> torch.Tensor:
     input, a_scale = a
     b_qweight, b_scale = b
+    b_scale = _normalize_contiguous_i8_b_scale(b_scale)
     mode = int(config.get("MODE", 1000)) if config is not None else 1000
     if b_qweight.dim() != 3:
         raise ValueError("ASM path expects packed weight [E,N/16,K*16]")
@@ -123,6 +140,7 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(
 ) -> torch.Tensor:
     input, a_scale = a
     b_qweight, b_scale = b
+    b_scale = _normalize_contiguous_i8_b_scale(b_scale)
     block_m, block_n, n_loop_num = resolve_contiguous_hipc_config(config)
     if b_qweight.dim() != 6:
         raise ValueError(
