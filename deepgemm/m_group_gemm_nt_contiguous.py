@@ -137,10 +137,28 @@ def m_grouped_w8a8_gemm_nt_contiguous_gfx936(
     output: torch.Tensor,
     m_indices: torch.Tensor,
     config: Optional[Dict[str, Any]] = None,
+    ifb: Optional[bool] = None,
 ) -> torch.Tensor:
-    """gfx936/gfx92a/gfx928 INT8 contiguous HIPC path using pack-time B N16 permutation."""
     input, a_scale = a
     b_qweight, b_scale = b
+    if ifb is not True:
+        mode = int(config.get("MODE", 1000)) if config is not None else 1000
+        if b_qweight.dim() != 3:
+            raise ValueError(
+                "ASM path expects packed weight [E,N/16,K*16]"
+            )
+        if m_indices.dtype != torch.int32:
+            m_indices = m_indices.to(torch.int32)
+        return op.m_grouped_w8a8_gemm_nt_contiguous(
+            input,
+            b_qweight,
+            output,
+            a_scale,
+            b_scale,
+            m_indices,
+            mode,
+        )
+
     if config is None:
         block_m, block_n, n_loop_num = 128, 256, 4
     else:
@@ -149,9 +167,7 @@ def m_grouped_w8a8_gemm_nt_contiguous_gfx936(
         n_loop_num = int(config.get("N_LOOP_NUM", 4))
     if b_qweight.dim() != 6:
         raise ValueError(
-            "m_grouped_w8a8_gemm_nt_contiguous_gfx936 expects "
-            "W6 packed weight [E,K/64,N/16,4,16,16] from "
-            "pack_w8a8_gfx936_weight_to_w6"
+            "HIPC path expects packed weight [E,K/64,N/16,4,16,16]"
         )
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
