@@ -6,6 +6,7 @@ import math
 from . import op
 from .config_deepgemm import gemm_deepgemm_masked_config
 from .config import get_deepgemm_groupgemm_w8a8_config
+from .group_gemm_weight_pack import _get_current_gfx_arch, _is_gfx936_contiguous_arch, _resolve_shuffle_unique
 
 
 def round_up_to_next_power_of_2(x):
@@ -106,7 +107,7 @@ def m_grouped_w4a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
     return output
 
 
-def m_grouped_fp8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
+def m_grouped_fp8_gemm_nt_masked_asm(a: tuple[torch.Tensor, torch.Tensor],
                                   b: tuple[torch.Tensor, torch.Tensor],
                                   d: torch.Tensor,
                                   masked_m: torch.Tensor,
@@ -174,14 +175,77 @@ def m_grouped_w8a8_gemm_nt_masked_impl(a: tuple[torch.Tensor, torch.Tensor],
     return output
 
 
-def m_grouped_w8a8_gemm_nt_masked_gfx936(
+def m_grouped_i8_gemm_nt_masked(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    shuffle_unique: int = 1,
+    block_wise: bool = False,
+    cu: Optional[int] = None,
+) -> torch.Tensor:
+    from .m_group_gemm import m_grouped_w8a8_gemm_nt_masked_ll
+
+    arch = _get_current_gfx_arch()
+    shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
+    if masked_m.dtype != torch.int32:
+        masked_m = masked_m.to(torch.int32)
+    if arch == "gfx938":
+        return m_grouped_w8a8_gemm_nt_masked_ll(
+            a,
+            b,
+            d,
+            masked_m,
+            expected_m_per_group,
+            config,
+            block_wise=block_wise,
+            cu=cu,
+        )
+    if _is_gfx936_contiguous_arch(arch):
+        if shuffle_unique == 1:
+            return _m_grouped_i8_gemm_nt_masked_gfx936_w6_impl(
+                a, b, d, masked_m, expected_m_per_group, block_wise=block_wise, cu=128 if cu is None else cu
+            )
+        return _m_grouped_i8_gemm_nt_masked_gfx936_marlin_impl(
+            a, b, d, masked_m, expected_m_per_group, config
+        )
+    raise RuntimeError(
+        f"m_grouped_i8_gemm_nt_masked does not support GPU arch {arch}; "
+        "expected gfx936/gfx92a/gfx928 or gfx938"
+    )
+
+
+def _m_grouped_i8_gemm_nt_masked_gfx936_marlin_impl(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    config: Optional[Dict[str, Any]] = None,
+) -> torch.Tensor:
+    b_qweight, _ = b
+    if b_qweight.dim() != 3:
+        raise ValueError("non-unified masked int8 weight expects packed weight [E,N/16,K*16]")
+    return m_grouped_w8a8_gemm_nt_masked(
+        a,
+        b,
+        d,
+        masked_m,
+        expected_m_per_group,
+        {"MODE": 1002} if config is None else config,
+    )
+
+
+def _m_grouped_i8_gemm_nt_masked_gfx936_w6_impl(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
     d: torch.Tensor,
     masked_m: torch.Tensor,
     expected_m_per_group: int,
     *,
-    ifb: Optional[bool] = None,
     block_wise: bool = False,
     cu: int = 128,
 ) -> torch.Tensor:
@@ -189,19 +253,8 @@ def m_grouped_w8a8_gemm_nt_masked_gfx936(
     b_qweight, b_scale = b
     if masked_m.dtype != torch.int32:
         masked_m = masked_m.to(torch.int32)
-    if ifb is not True:
-        if b_qweight.dim() != 3:
-            raise ValueError(
-                "ASM path expects packed weight [E,N/16,K*16]"
-            )
-        return m_grouped_w8a8_gemm_nt_masked(
-            a,
-            b,
-            d,
-            masked_m,
-            expected_m_per_group,
-            {"MODE": 1002},
-        )
+    if b_qweight.dim() != 6:
+        raise ValueError("unified masked int8 weight expects packed weight [E,K/64,N/16,4,16,16]")
 
     if not block_wise:
         if a_scale.dim() == 3:
@@ -227,6 +280,29 @@ def m_grouped_w8a8_gemm_nt_masked_gfx936(
         None,
     )
     return d
+
+def m_grouped_w8a8_gemm_nt_masked_gfx936(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    *,
+    ifb: Optional[bool] = None,
+    block_wise: bool = False,
+    cu: int = 128,
+) -> torch.Tensor:
+    return m_grouped_i8_gemm_nt_masked(
+        a,
+        b,
+        d,
+        masked_m,
+        expected_m_per_group,
+        shuffle_unique=1 if ifb is True else 0,
+        block_wise=block_wise,
+        cu=cu,
+    )
+
 
 # Backward-compatible alias for earlier gfx936/gfx92a experiments.
 m_grouped_w8a8_gemm_nt_masked_gfx936_pack_permute = m_grouped_w8a8_gemm_nt_masked_gfx936

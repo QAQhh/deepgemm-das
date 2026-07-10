@@ -2,7 +2,7 @@ import torch
 from typing import Optional, Dict, Any
 from . import op
 from .print_size import PRINT_SIZE_ENABLED, print_contiguous_size
-from .contiguous_weight_pack import (
+from .group_gemm_weight_pack import (
     _get_current_gfx_arch,
     _is_gfx936_contiguous_arch,
     _resolve_shuffle_unique,

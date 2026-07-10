@@ -111,6 +111,37 @@ def pack_i8_contiguous_weight(
     )
 
 
+def pack_i8_masked_weight(
+    weight: torch.Tensor,
+    *,
+    shuffle_unique: int = 1,
+    arch: Optional[str] = None,
+) -> torch.Tensor:
+    arch = _resolve_arch(arch)
+    shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
+    if arch == "gfx938":
+        return pack_int8_weight_enk_to_w6_low_latency(weight)
+    if _is_gfx936_contiguous_arch(arch):
+        if shuffle_unique == 1:
+            return pack_i8_contiguous_weight_gfx936_w6(weight)
+        return pack_i8_contiguous_weight_gfx936_asm(weight)
+    raise RuntimeError(
+        f"pack_i8_masked_weight does not support GPU arch {arch}; "
+        "expected gfx936/gfx92a/gfx928 or gfx938"
+    )
+
+
+def pack_fp8_masked_weight(
+    weight: torch.Tensor,
+    *,
+    arch: Optional[str] = None,
+) -> torch.Tensor:
+    arch = _resolve_arch(arch)
+    if arch == "gfx938":
+        return pack_int8_weight_enk_to_w6_low_latency(weight)
+    raise RuntimeError(f"pack_fp8_masked_weight does not support GPU arch {arch}; expected gfx938")
+
+
 def pack_fp8_contiguous_weight(
     weight: torch.Tensor,
     *,
