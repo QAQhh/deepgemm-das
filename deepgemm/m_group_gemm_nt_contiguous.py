@@ -50,7 +50,7 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(
     if b_qweight.dim() != 6:
         raise ValueError(
             "m_grouped_i8_gemm_nt_contiguous expects W6 packed weight "
-            "[E,K/64,N/16,4,16,16] from pack_i8_contiguous_weight"
+            "[E,K/64,N/16,4,16,16] from marlin_i8_contiguous_weight"
         )
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)

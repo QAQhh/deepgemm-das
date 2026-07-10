@@ -120,7 +120,7 @@ def pack_i8_masked_weight_gfx936_asm(
     raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
 
 
-def pack_i8_contiguous_weight(
+def marlin_i8_contiguous_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
@@ -135,12 +135,12 @@ def pack_i8_contiguous_weight(
             return pack_i8_contiguous_weight_gfx936_w6(weight)
         return pack_i8_contiguous_weight_gfx936_asm(weight)
     raise RuntimeError(
-        f"pack_i8_contiguous_weight does not support GPU arch {arch}; "
+        f"marlin_i8_contiguous_weight does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
     )
 
 
-def pack_i8_masked_weight(
+def marlin_i8_masked_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
@@ -155,12 +155,12 @@ def pack_i8_masked_weight(
             return pack_i8_contiguous_weight_gfx936_w6(weight)
         return pack_i8_masked_weight_gfx936_asm(weight)
     raise RuntimeError(
-        f"pack_i8_masked_weight does not support GPU arch {arch}; "
+        f"marlin_i8_masked_weight does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
     )
 
 
-def pack_fp8_masked_weight(
+def marlin_fp8_masked_weight(
     weight: torch.Tensor,
     *,
     arch: Optional[str] = None,
@@ -168,10 +168,10 @@ def pack_fp8_masked_weight(
     arch = _resolve_arch(arch)
     if arch == "gfx938":
         return pack_int8_weight_enk_to_w6_low_latency(weight)
-    raise RuntimeError(f"pack_fp8_masked_weight does not support GPU arch {arch}; expected gfx938")
+    raise RuntimeError(f"marlin_fp8_masked_weight does not support GPU arch {arch}; expected gfx938")
 
 
-def pack_fp8_contiguous_weight(
+def marlin_fp8_contiguous_weight(
     weight: torch.Tensor,
     *,
     arch: Optional[str] = None,
@@ -179,7 +179,13 @@ def pack_fp8_contiguous_weight(
     arch = _resolve_arch(arch)
     if arch == "gfx938":
         return pack_int8_weight_enk_to_w6_low_latency(weight)
-    raise RuntimeError(f"pack_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx938")
+    raise RuntimeError(f"marlin_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx938")
+
+
+pack_i8_contiguous_weight = marlin_i8_contiguous_weight
+pack_i8_masked_weight = marlin_i8_masked_weight
+pack_fp8_contiguous_weight = marlin_fp8_contiguous_weight
+pack_fp8_masked_weight = marlin_fp8_masked_weight
 
 
 pack_w8a8_gfx936_weight_to_w6 = pack_i8_contiguous_weight_gfx936_w6

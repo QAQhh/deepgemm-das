@@ -1,6 +1,6 @@
 import torch
 
-from deepgemm import m_grouped_i8_gemm_nt_contiguous, pack_i8_contiguous_weight
+from deepgemm import m_grouped_i8_gemm_nt_contiguous, marlin_i8_contiguous_weight
 from contiguous_w8a8_int8_common import (
     check_w8a8_precision,
     generate_m_grouped_contiguous,
@@ -23,7 +23,7 @@ def run_contiguous_w8a8_int8_non_shuffle_unique():
             a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices
         )
 
-        packed_b = pack_i8_contiguous_weight(
+        packed_b = marlin_i8_contiguous_weight(
             b_int8,
             shuffle_unique=SHUFFLE_UNIQUE,
         )

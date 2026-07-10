@@ -1,7 +1,7 @@
 import random
 
 import torch
-from deepgemm import pack_fp8_contiguous_weight
+from deepgemm import marlin_fp8_contiguous_weight
 from deepgemm.m_group_gemm_nt_contiguous import m_grouped_fp8_gemm_nt_contiguous_tensor_wise
 
 
@@ -117,7 +117,7 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
                         a_f8, b_f8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices
                     )
 
-                w = pack_fp8_contiguous_weight(b_f8)
+                w = marlin_fp8_contiguous_weight(b_f8)
                 b = [w, b_scale]
 
                 for _ in range(warmup_iters):

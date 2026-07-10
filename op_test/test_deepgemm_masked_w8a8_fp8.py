@@ -5,7 +5,7 @@ import math
 import torch
 import triton
 from typing import Type, Optional
-from deepgemm import m_grouped_fp8_gemm_nt_masked, pack_fp8_masked_weight
+from deepgemm import m_grouped_fp8_gemm_nt_masked, marlin_fp8_masked_weight
 
 from vllm.platforms import current_platform
 device_name = current_platform.get_device_name().replace(" ", "_")
@@ -45,7 +45,7 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
             f"got N={n_ll}, K={k_ll}, E={e_ll}"
         )
     inter_out_gemm1 = native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale, output_dtype=out_dtype)
-    weight_ll = pack_fp8_masked_weight(weight)
+    weight_ll = marlin_fp8_masked_weight(weight)
     print("weight shape:", weight.shape)
     print("weight_ll shape:", weight_ll.shape)
 

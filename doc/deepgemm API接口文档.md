@@ -23,15 +23,15 @@ def m_grouped_i8_gemm_nt_contiguous(
 参数：
 
 - `a`：`(q_a, a_scale)`，`q_a` 为 `[M, K]` int8，`a_scale` 为 `[M]` 或 `[M, 1]`。
-- `b`：`(packed_weight, b_scale)`，`packed_weight` 必须使用 `pack_i8_contiguous_weight` 生成，`b_scale` 为 `[E, N]` 或 `[E, N, 1]`。
+- `b`：`(packed_weight, b_scale)`，`packed_weight` 必须使用 `marlin_i8_contiguous_weight` 生成，`b_scale` 为 `[E, N]` 或 `[E, N, 1]`。
 - `output`：输出 tensor，shape `[M, N]`，通常为 bf16/fp16。
 - `m_indices`：shape `[M]`，dtype int32。`m_indices[i]` 表示第 `i` 行属于哪个 expert，padding 行填 `-1`。
 - `shuffle_unique`：权重重排格式选择，默认 `1`。`1` 表示统一权重重排格式，`0` 表示非统一权重重排格式。
 
-调用顺序：先重排权重，再调用 GEMM。`pack_i8_contiguous_weight` 和 GEMM 的 `shuffle_unique` 必须保持一致。
+调用顺序：先重排权重，再调用 GEMM。`marlin_i8_contiguous_weight` 和 GEMM 的 `shuffle_unique` 必须保持一致。
 
 ```python
-packed_b = pack_i8_contiguous_weight(
+packed_b = marlin_i8_contiguous_weight(
     b_int8,
     shuffle_unique=shuffle_unique,
 )
@@ -55,14 +55,14 @@ e = m_indices[i], m_indices[i] >= 0
 
 `m_indices[i] == -1` 的 padding 行不保证输出有效。
 
-### `pack_i8_contiguous_weight`
+### `marlin_i8_contiguous_weight`
 
 来源：`deepgemm/group_gemm_weight_pack.py`
 
 contiguous INT8/W8A8 权重重排入口。
 
 ```python
-def pack_i8_contiguous_weight(
+def marlin_i8_contiguous_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
@@ -100,16 +100,16 @@ def m_grouped_i8_gemm_nt_masked(
 参数：
 
 - `a`：`(q_a, a_scale)`，`q_a` 为 `[E, M_pad, K]` int8，`a_scale` 为 `[E, M_pad]` 或 `[E, M_pad, 1]`。
-- `b`：`(packed_weight, b_scale)`，`packed_weight` 必须使用 `pack_i8_masked_weight` 生成，`b_scale` 为 `[E, N]` 或 `[E, N, 1]`。
+- `b`：`(packed_weight, b_scale)`，`packed_weight` 必须使用 `marlin_i8_masked_weight` 生成，`b_scale` 为 `[E, N]` 或 `[E, N, 1]`。
 - `d`：输出 tensor，shape `[E, M_pad, N]`，通常为 bf16/fp16。
 - `masked_m`：shape `[E]`，dtype int32，表示每个 expert 的有效行数。
 - `expected_m_per_group`：kernel launch 使用的 max tokens，通常取 `int(masked_m.max().item())`。
 - `shuffle_unique`：权重重排格式选择，默认 `1`。`1` 表示统一权重重排格式，`0` 表示非统一权重重排格式。
 
-调用顺序：先重排权重，再调用 GEMM。`pack_i8_masked_weight` 和 GEMM 的 `shuffle_unique` 必须保持一致。
+调用顺序：先重排权重，再调用 GEMM。`marlin_i8_masked_weight` 和 GEMM 的 `shuffle_unique` 必须保持一致。
 
 ```python
-packed_weight = pack_i8_masked_weight(
+packed_weight = marlin_i8_masked_weight(
     weight,
     shuffle_unique=shuffle_unique,
 )
@@ -133,14 +133,14 @@ d[e, :masked_m[e], :] = q_a[e, :masked_m[e], :] @ weight[e].T * a_scale * b_scal
 
 `d[e, masked_m[e]:, :]` 不保证输出有效。
 
-### `pack_i8_masked_weight`
+### `marlin_i8_masked_weight`
 
 来源：`deepgemm/group_gemm_weight_pack.py`
 
 masked INT8/W8A8 权重重排入口。
 
 ```python
-def pack_i8_masked_weight(
+def marlin_i8_masked_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
@@ -229,7 +229,7 @@ def m_grouped_fp8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     """
     contiguous grouped FP8 GEMM，per-channel weight scale。
-    weight_w6 由 pack_fp8_contiguous_weight(weight_fp8) 生成。
+    weight_w6 由 marlin_fp8_contiguous_weight(weight_fp8) 生成。
     """
 ```
 

@@ -1,6 +1,6 @@
 import torch
 
-from deepgemm import m_grouped_i8_gemm_nt_masked, pack_i8_masked_weight
+from deepgemm import m_grouped_i8_gemm_nt_masked, marlin_i8_masked_weight
 from masked_w8a8_int8_common import (
     check_w8a8_precision,
     generate_m_grouped_masked_w8a8,
@@ -26,7 +26,7 @@ def run_masked_w8a8_int8_shuffle_unique():
         q_a, a_scale = quantize_activation(hidden_states)
         ref_d = torch_gemm(q_a, weight.to(torch.int32), a_scale, w_scale, output_dtype=out_dtype)
 
-        packed_weight = pack_i8_masked_weight(
+        packed_weight = marlin_i8_masked_weight(
             weight,
             shuffle_unique=SHUFFLE_UNIQUE,
         )

@@ -26,6 +26,10 @@ from .utils import gfx, DEEPGEMM_ROOT_DIR, DEEPGEMM_ASM_DIR
 from .m_group_gemm_nt_contiguous import m_grouped_i8_gemm_nt_contiguous, m_grouped_i8_gemm_nt_contiguous_nopad, \
       m_grouped_bf16_gemm_nt_contiguous, m_grouped_fp8_gemm_nt_contiguous, m_grouped_fp8_gemm_nt_contiguous_tensor_wise, get_m_grouped_fp8_contiguous_config
 from .group_gemm_weight_pack import (
+    marlin_fp8_contiguous_weight,
+    marlin_fp8_masked_weight,
+    marlin_i8_contiguous_weight,
+    marlin_i8_masked_weight,
     pack_fp8_contiguous_weight,
     pack_fp8_masked_weight,
     pack_i8_contiguous_weight,
@@ -89,3 +93,5 @@ else:
     )
     from .op import einsum, fp8_einsum
     from .tf32_hc_pernorm_gemm import tf32_hc_pernorm_gemm
+
+from .legacy_compat import *
