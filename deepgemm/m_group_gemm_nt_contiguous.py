@@ -94,9 +94,17 @@ def m_grouped_i8_gemm_nt_contiguous(
     arch = _get_current_gfx_arch()
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
     if _is_gfx936_contiguous_arch(arch):
-        if shuffle_unique == 1:
-            return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
-        return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
+        b_qweight = b[0]
+        if b_qweight.dim() == 3:
+            return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
+        if b_qweight.dim() == 6:
+            if shuffle_unique == 1:
+                return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
+            return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
+        raise ValueError(
+            "m_grouped_i8_gemm_nt_contiguous expects packed weight "
+            "[E,N/16,K*16] or [E,K/64,N/16,4,16,16]"
+        )
     if arch == "gfx938":
         return _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(a, b, output, m_indices, config)
     raise RuntimeError(
