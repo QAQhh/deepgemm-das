@@ -91,6 +91,35 @@ def pack_i8_contiguous_weight_gfx936_asm(
     raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
 
 
+def pack_i8_masked_weight_gfx936_asm(
+    weight: torch.Tensor,
+    k_tile: int = 16,
+    k_tile1: int = 4,
+    n_tile: int = 16,
+) -> torch.Tensor:
+    if weight.element_size() != 1:
+        raise ValueError("weight must be an 8-bit tensor")
+    if weight.dim() == 2:
+        size_n, size_k = weight.shape
+        if size_n % n_tile != 0 or size_k % (k_tile * k_tile1) != 0:
+            raise ValueError(
+                f"N={size_n}, K={size_k} must satisfy N%{n_tile}==0 and K%{k_tile * k_tile1}==0"
+            )
+        q = weight.reshape((size_n // n_tile, n_tile, size_k // (k_tile * k_tile1), k_tile1, k_tile))
+        q = q.permute((2, 0, 3, 1, 4)).contiguous()
+        return q.view(size_n // n_tile, size_k * n_tile)
+    if weight.dim() == 3:
+        experts, size_n, size_k = weight.shape
+        if size_n % n_tile != 0 or size_k % (k_tile * k_tile1) != 0:
+            raise ValueError(
+                f"N={size_n}, K={size_k} must satisfy N%{n_tile}==0 and K%{k_tile * k_tile1}==0"
+            )
+        q = weight.reshape((experts, size_n // n_tile, n_tile, size_k // (k_tile * k_tile1), k_tile1, k_tile))
+        q = q.permute((0, 3, 1, 4, 2, 5)).contiguous()
+        return q.view(experts, size_n // n_tile, size_k * n_tile)
+    raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
+
+
 def pack_i8_contiguous_weight(
     weight: torch.Tensor,
     *,
@@ -124,7 +153,7 @@ def pack_i8_masked_weight(
     if _is_gfx936_contiguous_arch(arch):
         if shuffle_unique == 1:
             return pack_i8_contiguous_weight_gfx936_w6(weight)
-        return pack_i8_contiguous_weight_gfx936_asm(weight)
+        return pack_i8_masked_weight_gfx936_asm(weight)
     raise RuntimeError(
         f"pack_i8_masked_weight does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
