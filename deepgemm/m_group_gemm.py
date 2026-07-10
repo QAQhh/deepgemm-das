@@ -219,6 +219,33 @@ def m_grouped_fp8_gemm_nt_masked_ll(
 
 
 
+def m_grouped_fp8_gemm_nt_masked(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    block_wise: bool = False,
+    cu: Optional[int] = None,
+) -> torch.Tensor:
+    return m_grouped_fp8_gemm_nt_masked_ll(
+        a,
+        b,
+        d,
+        masked_m,
+        expected_m_per_group,
+        enable_overlap=enable_overlap,
+        signal=signal,
+        config=config,
+        block_wise=block_wise,
+        cu=cu,
+    )
+
+
 def m_grouped_fp8_gemm_nt_masked_ll_tensor_wise(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
@@ -455,8 +482,7 @@ def _logical_int8_weight_2d_to_w6(
     )
 
 
-def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Tensor:
-    """In-place pack [E, N, K] 8-bit weights into the low-latency W6 layout."""
+def _validate_int8_weight_enk_for_w6(weight_enk: torch.Tensor) -> tuple[int, int, int]:
     if weight_enk.dim() != 3:
         raise ValueError(
             f"weight_enk must be [E,N,K], got dim {weight_enk.dim()} shape {tuple(weight_enk.shape)}"
@@ -468,6 +494,20 @@ def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Te
         raise ValueError(
             f"N={n}, K={k} must satisfy N%{_CUSTOMER_N_TILE}==0 and K%{_CUSTOMER_K_PACK}==0"
         )
+    return num_experts, n, k
+
+
+def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Tensor:
+    """Pack [E, N, K] 8-bit weights into W6 layout without modifying input."""
+    num_experts, n, k = _validate_int8_weight_enk_for_w6(weight_enk)
+    return _logical_int8_weight_2d_to_w6(
+        weight_enk.contiguous(), num_experts, n, k
+    )
+
+
+def pack_int8_weight_enk_to_w6_low_latency_inplace(weight_enk: torch.Tensor) -> torch.Tensor:
+    """Pack [E, N, K] 8-bit weights into W6 layout by reusing input storage."""
+    num_experts, n, k = _validate_int8_weight_enk_for_w6(weight_enk)
     if not weight_enk.is_contiguous():
         weight_enk = weight_enk.contiguous()
 
@@ -505,3 +545,21 @@ def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Te
         _CUSTOMER_K_TILE,
     )
 
+
+
+def m_grouped_fp8_gemm_nt_masked_tensor_wise(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    cu: Optional[int] = None,
+) -> torch.Tensor:
+    return m_grouped_fp8_gemm_nt_masked_ll_tensor_wise(
+        a, b, d, masked_m, expected_m_per_group,
+        enable_overlap=enable_overlap, signal=signal, config=config, cu=cu
+    )

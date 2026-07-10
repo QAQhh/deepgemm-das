@@ -1,56 +1,160 @@
 # deepgemm API 接口文档
 
-## gfx936
+## 通用接口（gfx936/gfx938）
 
-### `m_grouped_w8a8_gemm_nt_contiguous_gfx936`
+### `m_grouped_i8_gemm_nt_contiguous`
 
-来源：`test_deepgemm_contiguous_w8a8_int8_gfx936.py`
+来源：`test_deepgemm_contiguous_w8a8_int8_shuffle_unique.py`、`test_deepgemm_contiguous_w8a8_int8_non_shuffle_unique.py`
+
+contiguous grouped W8A8/INT8 GEMM 统一入口。
 
 ```python
-def m_grouped_w8a8_gemm_nt_contiguous_gfx936(
-    a: tuple[torch.Tensor, torch.Tensor],       # (q_a, a_scale)，q_a [M, K] int8，a_scale [M] 或 [M, 1]
-    b: tuple[torch.Tensor, torch.Tensor],       # (packed_weight, b_scale)
-    output: torch.Tensor,                       # bf16/fp16 输出 [M, N]
-    m_indices: torch.Tensor,                    # 行到 expert 的映射 [M]，padding 行为 -1，dtype int32
+def m_grouped_i8_gemm_nt_contiguous(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
     config: Optional[Dict[str, Any]] = None,
-    ifb: Optional[bool] = None,
+    *,
+    shuffle_unique: int = 1,
 ) -> torch.Tensor:
-    """
-    gfx936/gfx92a contiguous grouped W8A8 GEMM。
-
-    默认走 ASM 算子；ifb=True 走 HIPC 算子。
-
-    语义：对 m_indices[i] >= 0 的行，
-    output[i] = q_a[i] @ weight[e].T * a_scale[i] * b_scale[e]。
-    m_indices[i] == -1 的 padding 行不保证有效。
-    """
 ```
 
-### `m_grouped_w8a8_gemm_nt_masked_gfx936`
+参数：
 
-来源：`test_deepgemm_masked_w8a8_int8_gfx936.py`
+- `a`：`(q_a, a_scale)`，`q_a` 为 `[M, K]` int8，`a_scale` 为 `[M]` 或 `[M, 1]`。
+- `b`：`(packed_weight, b_scale)`，`packed_weight` 必须使用 `marlin_i8_contiguous_weight` 生成，`b_scale` 为 `[E, N]` 或 `[E, N, 1]`。
+- `output`：输出 tensor，shape `[M, N]`，通常为 bf16/fp16。
+- `m_indices`：shape `[M]`，dtype int32。`m_indices[i]` 表示第 `i` 行属于哪个 expert，padding 行填 `-1`。
+- `shuffle_unique`：权重重排格式选择，默认 `1`。`1` 表示统一权重重排格式，`0` 表示非统一权重重排格式。
+
+调用顺序：先重排权重，再调用 GEMM。`marlin_i8_contiguous_weight` 和 GEMM 的 `shuffle_unique` 必须保持一致。
 
 ```python
-def m_grouped_w8a8_gemm_nt_masked_gfx936(
-    a: tuple[torch.Tensor, torch.Tensor],       # (q_a, a_scale)，q_a [E, M_pad, K] int8，a_scale [E, M_pad] 或 [E, M_pad, 1]
-    b: tuple[torch.Tensor, torch.Tensor],       # (packed_weight, w_scale)
-    d: torch.Tensor,                            # bf16/fp16 输出 [E, M_pad, N]
-    masked_m: torch.Tensor,                     # 每个 expert 有效行数 [E]，dtype int32
-    expected_m_per_group: int,                  # kernel launch 使用的 max_tokens，测试中通常取 int(masked_m.max().item())
-    *,
-    ifb: Optional[bool] = None,
-    block_wise: bool = False,
-    cu: int = 128,
-) -> torch.Tensor:
-    """
-    gfx936/gfx92a masked grouped W8A8 GEMM。
+packed_b = marlin_i8_contiguous_weight(
+    b_int8,
+    shuffle_unique=shuffle_unique,
+)
+b = [packed_b, b_scale]
 
-    默认走 ASM 算子；ifb=True 走 HIPC 算子。
-
-    语义：只保证 d[e, :masked_m[e], :] 有效，
-    d[e, masked_m[e]:, :] 不保证有效。
-    """
+m_grouped_i8_gemm_nt_contiguous(
+    a,
+    b,
+    output,
+    m_indices,
+    shuffle_unique=shuffle_unique,
+)
 ```
+
+计算语义：
+
+```text
+output[i] = q_a[i] @ weight[e].T * a_scale[i] * b_scale[e]
+e = m_indices[i], m_indices[i] >= 0
+```
+
+`m_indices[i] == -1` 的 padding 行不保证输出有效。
+
+### `marlin_i8_contiguous_weight`
+
+来源：`deepgemm/group_gemm_weight_pack.py`
+
+contiguous INT8/W8A8 权重重排入口。
+
+```python
+def marlin_i8_contiguous_weight(
+    weight: torch.Tensor,
+    *,
+    shuffle_unique: int = 1,
+    arch: Optional[str] = None,
+) -> torch.Tensor:
+```
+
+参数：
+
+- `weight`：原始权重，shape `[E, N, K]`，dtype int8。
+- `shuffle_unique`：权重重排格式选择，需与 `m_grouped_i8_gemm_nt_contiguous` 的同名参数保持一致。`1` 表示统一权重重排格式，`0` 表示非统一权重重排格式。
+- `arch`：默认 `None`，内部使用当前 GPU 架构；一般不需要显式传入。
+
+### `m_grouped_i8_gemm_nt_masked`
+
+来源：`test_deepgemm_masked_w8a8_int8_shuffle_unique.py`、`test_deepgemm_masked_w8a8_int8_non_shuffle_unique.py`
+
+masked grouped W8A8/INT8 GEMM 统一入口。
+
+```python
+def m_grouped_i8_gemm_nt_masked(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    shuffle_unique: int = 1,
+    block_wise: bool = False,
+    cu: Optional[int] = None,
+) -> torch.Tensor:
+```
+
+参数：
+
+- `a`：`(q_a, a_scale)`，`q_a` 为 `[E, M_pad, K]` int8，`a_scale` 为 `[E, M_pad]` 或 `[E, M_pad, 1]`。
+- `b`：`(packed_weight, b_scale)`，`packed_weight` 必须使用 `marlin_i8_masked_weight` 生成，`b_scale` 为 `[E, N]` 或 `[E, N, 1]`。
+- `d`：输出 tensor，shape `[E, M_pad, N]`，通常为 bf16/fp16。
+- `masked_m`：shape `[E]`，dtype int32，表示每个 expert 的有效行数。
+- `expected_m_per_group`：kernel launch 使用的 max tokens，通常取 `int(masked_m.max().item())`。
+- `shuffle_unique`：权重重排格式选择，默认 `1`。`1` 表示统一权重重排格式，`0` 表示非统一权重重排格式。
+
+调用顺序：先重排权重，再调用 GEMM。`marlin_i8_masked_weight` 和 GEMM 的 `shuffle_unique` 必须保持一致。
+
+```python
+packed_weight = marlin_i8_masked_weight(
+    weight,
+    shuffle_unique=shuffle_unique,
+)
+b = [packed_weight, b_scale]
+
+m_grouped_i8_gemm_nt_masked(
+    a,
+    b,
+    d,
+    masked_m,
+    expected_m_per_group,
+    shuffle_unique=shuffle_unique,
+)
+```
+
+计算语义：
+
+```text
+d[e, :masked_m[e], :] = q_a[e, :masked_m[e], :] @ weight[e].T * a_scale * b_scale
+```
+
+`d[e, masked_m[e]:, :]` 不保证输出有效。
+
+### `marlin_i8_masked_weight`
+
+来源：`deepgemm/group_gemm_weight_pack.py`
+
+masked INT8/W8A8 权重重排入口。
+
+```python
+def marlin_i8_masked_weight(
+    weight: torch.Tensor,
+    *,
+    shuffle_unique: int = 1,
+    arch: Optional[str] = None,
+) -> torch.Tensor:
+```
+
+参数：
+
+- `weight`：原始权重，shape `[E, N, K]`，dtype int8。
+- `shuffle_unique`：权重重排格式选择，需与 `m_grouped_i8_gemm_nt_masked` 的同名参数保持一致。`1` 表示统一权重重排格式，`0` 表示非统一权重重排格式。
+- `arch`：默认 `None`，内部使用当前 GPU 架构；一般不需要显式传入。
+
+## gfx936
 
 ### `m_grouped_w4a8_gemm_nt_masked`
 
@@ -111,49 +215,9 @@ def m_grouped_bf16_gemm_nt_contiguous(
 
 ## gfx938
 
-### `m_grouped_i8_gemm_nt_contiguous`
-
-来源：`test_deepgemm_contiguous_w8a8_int8.py`
-
-```python
-def m_grouped_i8_gemm_nt_contiguous(
-    a: tuple[torch.Tensor, torch.Tensor],   # (a_int8, a_scale)，a_int8 [M, K]，a_scale [M]
-    b: tuple[torch.Tensor, torch.Tensor],   # (weight_w6, b_scale)，b_scale [E, N]
-    output: torch.Tensor,                   # bf16 输出 [M, N]
-    m_indices: torch.Tensor,                # [M] int32，行到 expert 的映射，padding 行为 -1
-    config: Optional[Dict[str, Any]] = None,
-) -> torch.Tensor:
-    """
-    contiguous grouped W8A8 GEMM。
-    weight_w6 由 pack_int8_weight_enk_to_w6_low_latency(weight) 生成。
-    """
-```
-
-### `m_grouped_w8a8_gemm_nt_masked_ll`
-
-来源：`test_deepgemm_masked_w8a8_int8.py`
-
-```python
-def m_grouped_w8a8_gemm_nt_masked_ll(
-    a: tuple[torch.Tensor, torch.Tensor],   # (q_a, a_scale)，q_a [E, M_pad, K] int8
-    b: tuple[torch.Tensor, torch.Tensor],   # (weight_w6, b_scale)，b_scale [E, N] 或 [E, N, 1]
-    d: torch.Tensor,                        # bf16 输出 [E, M_pad, N]
-    masked_m: torch.Tensor,                 # [E] int32
-    expected_m_per_group: int,
-    config: Optional[Dict[str, Any]] = None,
-    *,
-    block_wise: bool = False,
-    cu: int = 128,
-) -> torch.Tensor:
-    """
-    low-latency masked grouped W8A8 GEMM。
-    weight_w6 由 pack_int8_weight_enk_to_w6_low_latency(weight) 生成。
-    """
-```
-
 ### `m_grouped_fp8_gemm_nt_contiguous`
 
-来源：`test_deepgemm_contiguous_w8a8_fp8.py`、`test_deepgemm_contiguous_w8a8_fp8_real_scenario.py`
+来源：`test_deepgemm_contiguous_w8a8_fp8.py`
 
 ```python
 def m_grouped_fp8_gemm_nt_contiguous(
@@ -165,7 +229,7 @@ def m_grouped_fp8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     """
     contiguous grouped FP8 GEMM，per-channel weight scale。
-    weight_w6 由 pack_int8_weight_enk_to_w6_low_latency(weight_fp8) 生成。
+    weight_w6 由 marlin_fp8_contiguous_weight(weight_fp8) 生成。
     """
 ```
 
@@ -205,12 +269,12 @@ def m_grouped_bf16_gemm_nt_contiguous(
     """
 ```
 
-### `m_grouped_fp8_gemm_nt_masked_ll`
+### `m_grouped_fp8_gemm_nt_masked`
 
 来源：`test_deepgemm_masked_w8a8_fp8.py`
 
 ```python
-def m_grouped_fp8_gemm_nt_masked_ll(
+def m_grouped_fp8_gemm_nt_masked(
     a: tuple[torch.Tensor, torch.Tensor],   # (input_fp8, input_scale)，input_fp8 [E, M_pad, K]
     b: tuple[torch.Tensor, torch.Tensor],   # (weight_w6, weight_scale)，weight_scale [E, N, 1]
     d: torch.Tensor,                        # bf16 输出 [E, M_pad, N]
@@ -224,16 +288,16 @@ def m_grouped_fp8_gemm_nt_masked_ll(
     cu: int = 128,
 ) -> torch.Tensor:
     """
-    low-latency masked grouped FP8 GEMM，per-channel weight scale。
+    masked grouped FP8 GEMM，per-channel weight scale。
     """
 ```
 
-### `m_grouped_fp8_gemm_nt_masked_ll_tensor_wise`
+### `m_grouped_fp8_gemm_nt_masked_tensor_wise`
 
 来源：`test_deepgemm_masked_w8a8_fp8_tensor_wise.py`
 
 ```python
-def m_grouped_fp8_gemm_nt_masked_ll_tensor_wise(
+def m_grouped_fp8_gemm_nt_masked_tensor_wise(
     a: tuple[torch.Tensor, torch.Tensor],   # (input_fp8, input_scale)，input_fp8 [E, M_pad, K]
     b: tuple[torch.Tensor, torch.Tensor],   # (weight_w6, weight_scale)，weight_scale [E] 或 [E, 1]
     d: torch.Tensor,                        # bf16 输出 [E, M_pad, N]
@@ -246,7 +310,7 @@ def m_grouped_fp8_gemm_nt_masked_ll_tensor_wise(
     cu: int = 128,
 ) -> torch.Tensor:
     """
-    low-latency masked grouped FP8 GEMM，tensor-wise weight scale。
+    masked grouped FP8 GEMM，tensor-wise weight scale。
     """
 ```
 
@@ -366,3 +430,8 @@ def tf32_hc_pernorm_gemm(
     num_splits 不为 None 时，测试中使用分片输出后再 sum(0) 得到最终结果。
     """
 ```
+
+## 兼容说明
+
+当前版本保留部分旧接口名称，用于兼容已有框架侧调用；兼容入口集中在 `legacy_compat.py`，不作为新代码推荐用法。新代码建议使用本文档中的统一 GEMM 接口和 `marlin_*_weight` 权重重排接口。旧接口名称仅作兼容保留，后续版本会逐步移除，新增调用不要继续依赖旧名称。
+

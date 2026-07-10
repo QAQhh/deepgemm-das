@@ -3,8 +3,7 @@ import random
 import torch
 import triton
 
-from deepgemm import m_grouped_fp8_gemm_nt_contiguous
-from deepgemm.m_group_gemm import pack_int8_weight_enk_to_w6_low_latency
+from deepgemm import m_grouped_fp8_gemm_nt_contiguous, marlin_fp8_contiguous_weight
 
 
 def align(x, y):
@@ -119,7 +118,7 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
                         a_f8, b_f8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices
                     )
 
-                w = pack_int8_weight_enk_to_w6_low_latency(b_f8)
+                w = marlin_fp8_contiguous_weight(b_f8)
                 b = [w, b_scale]
 
                 for _ in range(warmup_iters):

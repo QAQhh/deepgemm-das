@@ -52,13 +52,8 @@ INT8/FP8 group GEMM 的权重布局按算子路径区分：masked marlin 路径�
     </tr>
     <tr>
         <td>m_grouped_i8_gemm_nt_contiguous</td>
-        <td>input 为 int8，weight 为 int8，输出 bf16，contiguous group GEMM，weight 使用 W6 packed layout</td>
-        <td>gfx938 contiguous 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_w8a8_gemm_nt_contiguous_gfx936</td>
-        <td>input 为 int8，weight 为 int8，输出 bf16，contiguous group GEMM，weight 使用 W6 packed layout，由 pack_w8a8_gfx936_weight_to_w6 生成</td>
-        <td>gfx936 HIPC 路径</td>
+        <td>input 为 int8，weight 为 int8，输出 bf16，contiguous group GEMM；weight 使用 pack_i8_contiguous_weight 预处理，shuffle_unique=1 默认走 shuffle-unique/HIPC 路径，shuffle_unique=0 在 gfx936/gfx92a 上走 ASM 路径；gfx938 不区分 0/1</td>
+        <td>gfx936 / gfx92a / gfx938 contiguous 路径</td>
     </tr>
     <tr>
         <td>m_grouped_fp8_gemm_nt_contiguous</td>
@@ -119,4 +114,3 @@ masked场景如需打印masked_m的sum/min/max：
 
 详细说明见：
     docs/算子Size打印使用说明.md
-

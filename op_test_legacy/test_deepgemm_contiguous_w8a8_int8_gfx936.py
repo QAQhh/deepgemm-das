@@ -2,13 +2,21 @@ import torch
 from typing import Type
 import pandas as pd
 import triton
-from deepgemm import m_grouped_i8_gemm_nt_contiguous
-from deepgemm.m_group_gemm import pack_int8_weight_enk_to_w6_low_latency
+from deepgemm import op
+from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
 
 seed = 0
 torch.manual_seed(seed)
 torch.cuda.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)
+
+
+def m_grouped_i8_gemm_nt_contiguous_asm(a, b, output, m_indices, mode=1000):
+    input, a_scale = a
+    b_qweight, b_scale = b
+    return op.m_grouped_w8a8_gemm_nt_contiguous(
+        input, b_qweight, output, a_scale, b_scale, m_indices, mode
+    )
 
 
 def align(x, y):
@@ -125,19 +133,17 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
             print("m:{} n:{} k:{}".format(m, n, k))
             a_int8, a_scale = a
             b_int8, b_scale = b
+            w = weight8bit_nt_kpack2_marlin(b_int8)
+            b = [w, b_scale]
+
+            for _ in range(warmup_iters):
+                m_grouped_i8_gemm_nt_contiguous_asm(a, b, d, m_indices)
+            torch.cuda.synchronize()
+
             if acc_check:
                 ref_d = torch_gemm(
                     a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices
                 )
-
-            w = pack_int8_weight_enk_to_w6_low_latency(b_int8)
-            b = [w, b_scale]
-
-            for _ in range(warmup_iters):
-                m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices)
-            torch.cuda.synchronize()
-
-            if acc_check:
                 ok = check_w8a8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
                 if not ok:
                     print("精度检查不合格！！！")
@@ -164,20 +170,17 @@ def deepgemm_contiguous_w8a8_benchmark(
     )
     a_int8, a_scale = a
     b_int8, b_scale = b
-    if verify_precision:
-        ref_d = torch_gemm(a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices)
-
-    w = pack_int8_weight_enk_to_w6_low_latency(b_int8)
+    w = weight8bit_nt_kpack2_marlin(b_int8)
     b = [w, b_scale]
 
     # warm up
     for _ in range(5):
-        m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices)
+        m_grouped_i8_gemm_nt_contiguous_asm(a, b, d, m_indices)
     torch.cuda.synchronize()
 
     asm_cost_us = (
         triton.testing.do_bench(
-            lambda: m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices),
+            lambda: m_grouped_i8_gemm_nt_contiguous_asm(a, b, d, m_indices),
             quantiles=None,
             return_mode="mean",
         )
@@ -185,6 +188,7 @@ def deepgemm_contiguous_w8a8_benchmark(
     )
 
     if verify_precision:
+        ref_d = torch_gemm(a_int8, b_int8, ref_d, a_scale, b_scale, 1.0, 0.0, m_index_h=m_indices)
         ok = check_w8a8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
         if not ok:
             print('精度检查不合格！！！')

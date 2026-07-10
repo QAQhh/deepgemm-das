@@ -2,9 +2,8 @@ import torch
 from typing import Type
 import pandas as pd
 import triton
-from deepgemm import m_grouped_w8a8_gemm_nt_contiguous_gfx936
-from deepgemm import pack_w8a8_gfx936_weight_to_w6
-from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
+from deepgemm import m_grouped_i8_gemm_nt_contiguous
+from deepgemm.m_group_gemm import pack_int8_weight_enk_to_w6_low_latency
 
 seed = 0
 torch.manual_seed(seed)
@@ -12,24 +11,11 @@ torch.cuda.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)
 
 
-def _get_gfx_arch() -> str:
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    arch = getattr(props, "gcnArchName", props.name)
-    return arch.split(":")[0].lower()
-
-
-def _require_gfx936_or_gfx92a() -> None:
-    arch = _get_gfx_arch()
-    if arch not in ("gfx936", "gfx92a"):
-        raise RuntimeError(f"This test is for gfx936/gfx92a contiguous W8A8 only, got {arch}")
-
-
 def align(x, y):
     return ((x + y - 1) // y) * y
 
 def to_int8(tensor: torch.Tensor):
     return torch.round(tensor.clamp(min=-128, max=127)).to(dtype=torch.int8)
-
 
 def generate_m_grouped_contiguous(num_groups: int, expected_m_per_group: int, n: int, k: int):
     #每个group实际的M
@@ -125,9 +111,7 @@ def check_w8a8_precision(
     )
     return torch.allclose(ref_valid, d_valid, rtol=rtol, atol=atol)
 
-def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=True, ifb=None) -> None:
-    _require_gfx936_or_gfx92a()
-    path = "hipc" if ifb is True else "asm"
+def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=True) -> None:
     num_groups = 16
     expected_m_per_group_list = [128, 256, 512]
     n_k_list = [(2048, 2048)]
@@ -141,11 +125,11 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
             print("m:{} n:{} k:{}".format(m, n, k))
             a_int8, a_scale = a
             b_int8, b_scale = b
-            w = pack_w8a8_gfx936_weight_to_w6(b_int8) if ifb is True else weight8bit_nt_kpack2_marlin(b_int8)
+            w = pack_int8_weight_enk_to_w6_low_latency(b_int8)
             b = [w, b_scale]
 
             for _ in range(warmup_iters):
-                m_grouped_w8a8_gemm_nt_contiguous_gfx936(a, b, d, m_indices, ifb=ifb)
+                m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices)
             torch.cuda.synchronize()
 
             if acc_check:
@@ -161,7 +145,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=1, test_iters=100, acc_check=Tru
                 print("精度检查合格！！！")
 
             print(
-                f"deepGemm contiguous W8A8 gfx936/gfx92a {path} 精度测试 ({out_dtype}) - M{m}xN{n}xK{k}"
+                f"deepGemm contiguous W8A8 精度测试 ({out_dtype}) - M{m}xN{n}xK{k}"
             )
 
 
@@ -172,26 +156,23 @@ def deepgemm_contiguous_w8a8_benchmark(
     k: int,
     out_dtype: Type[torch.dtype] = torch.bfloat16,
     verify_precision: bool = False,
-    ifb=None,
 ):
-    _require_gfx936_or_gfx92a()
-    path = "hipc" if ifb is True else "asm"
     m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
         num_groups, expected_m_per_group, n, k
     )
     a_int8, a_scale = a
     b_int8, b_scale = b
-    w = pack_w8a8_gfx936_weight_to_w6(b_int8) if ifb is True else weight8bit_nt_kpack2_marlin(b_int8)
+    w = pack_int8_weight_enk_to_w6_low_latency(b_int8)
     b = [w, b_scale]
 
     # warm up
     for _ in range(5):
-        m_grouped_w8a8_gemm_nt_contiguous_gfx936(a, b, d, m_indices, ifb=ifb)
+        m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices)
     torch.cuda.synchronize()
 
     asm_cost_us = (
         triton.testing.do_bench(
-            lambda: m_grouped_w8a8_gemm_nt_contiguous_gfx936(a, b, d, m_indices, ifb=ifb),
+            lambda: m_grouped_i8_gemm_nt_contiguous(a, b, d, m_indices),
             quantiles=None,
             return_mode="mean",
         )
@@ -249,7 +230,6 @@ def main_perf():
                 k=k,
                 out_dtype=out_dtype,
                 verify_precision=True,
-                ifb=None,
             )
 
             asm_costs.append(asm_cost_us)
@@ -264,11 +244,11 @@ def main_perf():
 
             print("------------------------------------------------------")
             print(
-                "deepgemm contiguous gfx936/gfx92a cost: {:.2f} us, {:.2f} TFlops".format(
+                "deepgemm contiguous asm cost: {:.2f} us, {:.2f} TFlops".format(
                     asm_cost_us, tflops
                 )
             )
-            print("deepgemm contiguous gfx936/gfx92a bandwidth: {:.2f} GB/s".format(bandwidth_gbs))
+            print("deepgemm contiguous asm bandwidth: {:.2f} GB/s".format(bandwidth_gbs))
             print("------------------------------------------------------")
 
     df = pd.DataFrame(
