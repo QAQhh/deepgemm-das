@@ -29,6 +29,7 @@ def run_masked_w8a8_int8_non_shuffle_unique():
         packed_weight = marlin_i8_masked_weight(
             weight,
             shuffle_unique=SHUFFLE_UNIQUE,
+            low_memory=True,
         )
         a = [q_a, a_scale]
         b = [packed_weight, w_scale]
