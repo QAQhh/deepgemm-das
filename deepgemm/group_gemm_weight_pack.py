@@ -91,6 +91,53 @@ def pack_i8_contiguous_weight_gfx936_asm(
     raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
 
 
+def pack_i8_contiguous_weight_gfx936_asm_inplace(
+    weight: torch.Tensor,
+    k_tile: int = 16,
+    n_tile: int = 16,
+) -> torch.Tensor:
+    """Pack gfx936 contiguous ASM weights expert-by-expert to reduce peak memory.
+
+    This rewrites ``weight`` storage in-place. Callers that still need the
+    original [E,N,K] values should pass a clone.
+    """
+    if weight.element_size() != 1:
+        raise ValueError("weight must be an 8-bit tensor")
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+
+    if weight.dim() == 2:
+        size_n, size_k = weight.shape
+        if size_n % n_tile != 0 or size_k % k_tile != 0:
+            raise ValueError(f"N={size_n}, K={size_k} must satisfy N%{n_tile}==0 and K%{k_tile}==0")
+        stride_n, stride_k = weight.stride()
+        packed = torch.as_strided(
+            weight,
+            size=(size_n // n_tile, size_k // k_tile, n_tile, k_tile),
+            stride=(n_tile * stride_n, k_tile * stride_k, stride_n, stride_k),
+        ).contiguous()
+        weight.view(-1).copy_(packed.view(-1))
+        return weight.view(size_n // n_tile, size_k * n_tile)
+
+    if weight.dim() == 3:
+        experts, size_n, size_k = weight.shape
+        if size_n % n_tile != 0 or size_k % k_tile != 0:
+            raise ValueError(f"N={size_n}, K={size_k} must satisfy N%{n_tile}==0 and K%{k_tile}==0")
+        stride_n, stride_k = weight.stride()[1:]
+        packed_shape = (size_n // n_tile, size_k // k_tile, n_tile, k_tile)
+        packed_stride = (n_tile * stride_n, k_tile * stride_k, stride_n, stride_k)
+        for expert_idx in range(experts):
+            packed = torch.as_strided(
+                weight[expert_idx],
+                size=packed_shape,
+                stride=packed_stride,
+            ).contiguous()
+            weight[expert_idx].view(-1).copy_(packed.view(-1))
+        return weight.view(experts, size_n // n_tile, size_k * n_tile)
+
+    raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
+
+
 def pack_i8_masked_weight_gfx936_asm(
     weight: torch.Tensor,
     k_tile: int = 16,
@@ -120,11 +167,71 @@ def pack_i8_masked_weight_gfx936_asm(
     raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
 
 
+def pack_i8_masked_weight_gfx936_asm_inplace(
+    weight: torch.Tensor,
+    k_tile: int = 16,
+    k_tile1: int = 4,
+    n_tile: int = 16,
+) -> torch.Tensor:
+    """Pack gfx936 masked ASM weights expert-by-expert to reduce peak memory.
+
+    This rewrites ``weight`` storage in-place. Callers that still need the
+    original [E,N,K] values should pass a clone.
+    """
+    if weight.element_size() != 1:
+        raise ValueError("weight must be an 8-bit tensor")
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+
+    k_pack = k_tile * k_tile1
+    if weight.dim() == 2:
+        size_n, size_k = weight.shape
+        if size_n % n_tile != 0 or size_k % k_pack != 0:
+            raise ValueError(
+                f"N={size_n}, K={size_k} must satisfy N%{n_tile}==0 and K%{k_pack}==0"
+            )
+        stride_n, stride_k = weight.stride()
+        packed = torch.as_strided(
+            weight,
+            size=(size_k // k_pack, size_n // n_tile, k_tile1, n_tile, k_tile),
+            stride=(k_pack * stride_k, n_tile * stride_n, k_tile * stride_k, stride_n, stride_k),
+        ).contiguous()
+        weight.view(-1).copy_(packed.view(-1))
+        return weight.view(size_n // n_tile, size_k * n_tile)
+
+    if weight.dim() == 3:
+        experts, size_n, size_k = weight.shape
+        if size_n % n_tile != 0 or size_k % k_pack != 0:
+            raise ValueError(
+                f"N={size_n}, K={size_k} must satisfy N%{n_tile}==0 and K%{k_pack}==0"
+            )
+        stride_n, stride_k = weight.stride()[1:]
+        packed_shape = (size_k // k_pack, size_n // n_tile, k_tile1, n_tile, k_tile)
+        packed_stride = (
+            k_pack * stride_k,
+            n_tile * stride_n,
+            k_tile * stride_k,
+            stride_n,
+            stride_k,
+        )
+        for expert_idx in range(experts):
+            packed = torch.as_strided(
+                weight[expert_idx],
+                size=packed_shape,
+                stride=packed_stride,
+            ).contiguous()
+            weight[expert_idx].view(-1).copy_(packed.view(-1))
+        return weight.view(experts, size_n // n_tile, size_k * n_tile)
+
+    raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
+
+
 def marlin_i8_contiguous_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
     arch: Optional[str] = None,
+    low_memory: bool = True,
 ) -> torch.Tensor:
     arch = _resolve_arch(arch)
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
@@ -133,6 +240,8 @@ def marlin_i8_contiguous_weight(
     if _is_gfx936_contiguous_arch(arch):
         if shuffle_unique == 1:
             return pack_i8_contiguous_weight_gfx936_w6(weight)
+        if low_memory:
+            return pack_i8_contiguous_weight_gfx936_asm_inplace(weight)
         return pack_i8_contiguous_weight_gfx936_asm(weight)
     raise RuntimeError(
         f"marlin_i8_contiguous_weight does not support GPU arch {arch}; "
@@ -145,6 +254,7 @@ def marlin_i8_masked_weight(
     *,
     shuffle_unique: int = 1,
     arch: Optional[str] = None,
+    low_memory: bool = True,
 ) -> torch.Tensor:
     arch = _resolve_arch(arch)
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
@@ -153,6 +263,8 @@ def marlin_i8_masked_weight(
     if _is_gfx936_contiguous_arch(arch):
         if shuffle_unique == 1:
             return pack_i8_contiguous_weight_gfx936_w6(weight)
+        if low_memory:
+            return pack_i8_masked_weight_gfx936_asm_inplace(weight)
         return pack_i8_masked_weight_gfx936_asm(weight)
     raise RuntimeError(
         f"marlin_i8_masked_weight does not support GPU arch {arch}; "

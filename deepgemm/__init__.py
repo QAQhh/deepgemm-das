@@ -30,6 +30,8 @@ from .group_gemm_weight_pack import (
     marlin_fp8_masked_weight,
     marlin_i8_contiguous_weight,
     marlin_i8_masked_weight,
+    pack_i8_contiguous_weight_gfx936_asm_inplace,
+    pack_i8_masked_weight_gfx936_asm_inplace,
     pack_fp8_contiguous_weight,
     pack_fp8_masked_weight,
     pack_i8_contiguous_weight,
