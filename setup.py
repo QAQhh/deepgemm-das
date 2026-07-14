@@ -132,7 +132,7 @@ def _get_rocm_arch_flags_marlin(cflags: Optional[List[str]] = None) -> List[str]
     flags = ['--offload-arch=%s' % arch for arch in _resolve_rocm_archs()]
     flags +=['--gpu-max-threads-per-block=512']
     flags +=['-mllvm']
-    flags +=['-enable-num-vgprs-512=true']
+    flags +=['-support-768-vgprs=true']
     # flags +=['--save-temps']
     return flags
 
@@ -435,7 +435,7 @@ def get_extensions():
 
     target_archs = _resolve_rocm_archs()
     # 全局默认编译选项（移除链接选项，链接选项应该在 extra_link_args 中）
-    extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w', '-mllvm', '-enable-num-vgprs-512=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
+    extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w', '-mllvm', '-support-768-vgprs=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
     if torch_version_over110():
         extra_compile_args['nvcc'].append('-DTORCH_VERSION_OVER_110')
     
