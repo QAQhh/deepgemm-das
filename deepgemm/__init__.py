@@ -97,3 +97,10 @@ else:
     from .tf32_hc_pernorm_gemm import tf32_hc_pernorm_gemm
 
 from .legacy_compat import *
+from .gfx936_pack import pack_w8a8_gfx936_weight_to_w6, pack_int8_weight_enk_to_w6_gfx936_pack_permute
+from .m_group_gemm import (
+    grouped_gemm_w4a16_nt_masked_entry,
+    grouped_gemm_w4a16_nt_masked_triton_ref_entry,
+    moe_w4a16_groupwise_triton,
+    w4a16_marlin_weight,
+)

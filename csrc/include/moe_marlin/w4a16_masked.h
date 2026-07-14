@@ -145,11 +145,17 @@ __device__ __forceinline__ float cvt_f32_ubyte(uint32_t x, int byte_id) {
 }
 
 __device__ __forceinline__ uint32_t pack_bf16x2_from_f32(float lo, float hi) {
+#if defined(__gfx938__) && !defined(DEEPGEMM_W4A16_DISABLE_CVT_PK_BF16)
+  using bf16x2_t = __attribute__((__vector_size__(2 * sizeof(__bf16)))) __bf16;
+  const bf16x2_t packed = __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
+  return *reinterpret_cast<const uint32_t*>(&packed);
+#else
   const __hip_bfloat16 lo_bf16 = __float2bfloat16(lo);
   const __hip_bfloat16 hi_bf16 = __float2bfloat16(hi);
   const uint32_t lo_raw = *reinterpret_cast<const uint16_t*>(&lo_bf16);
   const uint32_t hi_raw = *reinterpret_cast<const uint16_t*>(&hi_bf16);
   return lo_raw | (hi_raw << 16);
+#endif
 }
 
 __device__ __forceinline__ uint64_t pack_bf16x4_from_f32(
@@ -170,6 +176,16 @@ __device__ __forceinline__ float bpermute_float(float x, int lane) {
 
 __device__ __forceinline__ uint32_t bf16_trunc_bits_from_f32(float x) {
   return (*reinterpret_cast<const uint32_t*>(&x)) >> 16;
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2_trunc_from_f32(float lo, float hi) {
+#if defined(__gfx938__) && !defined(DEEPGEMM_W4A16_DISABLE_CVT_PK_BF16)
+  uint32_t out;
+  asm volatile("v_cvt_pk_bf16_f32 %0, %1, %2" : "=v"(out) : "v"(lo), "v"(hi));
+  return out;
+#else
+  return bf16_trunc_bits_from_f32(lo) | (bf16_trunc_bits_from_f32(hi) << 16);
+#endif
 }
 
 template <typename scalar_t2>
@@ -201,14 +217,10 @@ __device__ __forceinline__ void dequant_w4_scaled_pk_f32<__hip_bfloat162>(
   q45 = inlineasm_fa_v_pk_fma_f32(q45, scale_pair, bias_pair);
   q67 = inlineasm_fa_v_pk_fma_f32(q67, scale_pair, bias_pair);
 
-  uint32_t packed0 =
-      bf16_trunc_bits_from_f32(q01.x) | (bf16_trunc_bits_from_f32(q45.x) << 16);
-  uint32_t packed1 =
-      bf16_trunc_bits_from_f32(q01.y) | (bf16_trunc_bits_from_f32(q45.y) << 16);
-  uint32_t packed2 =
-      bf16_trunc_bits_from_f32(q23.x) | (bf16_trunc_bits_from_f32(q67.x) << 16);
-  uint32_t packed3 =
-      bf16_trunc_bits_from_f32(q23.y) | (bf16_trunc_bits_from_f32(q67.y) << 16);
+  uint32_t packed0 = pack_bf16x2_trunc_from_f32(q01.x, q45.x);
+  uint32_t packed1 = pack_bf16x2_trunc_from_f32(q01.y, q45.y);
+  uint32_t packed2 = pack_bf16x2_trunc_from_f32(q23.x, q67.x);
+  uint32_t packed3 = pack_bf16x2_trunc_from_f32(q23.y, q67.y);
   res[0] = *reinterpret_cast<__hip_bfloat162*>(&packed0);
   res[1] = *reinterpret_cast<__hip_bfloat162*>(&packed1);
   res[2] = *reinterpret_cast<__hip_bfloat162*>(&packed2);
@@ -1295,7 +1307,7 @@ void launch_w4a16_masked(
       "default W4A16 masked path expects plain scale layout [E,N,K//32]");
 
   const int dense_switch_m = size_k <= 2048 ? 8 : 5;
-  const bool use_dense_path = size_m >= 16 && expected_m >= dense_switch_m;
+  const bool use_dense_path = size_m > 16 && expected_m >= dense_switch_m;
   const char* grid_env = std::getenv("DEEPGEMM_W4A16_GRID");
   const int grid_x = grid_env != nullptr ? std::atoi(grid_env) : NUM_SM;
   TORCH_CHECK(grid_x > 0, "DEEPGEMM_W4A16_GRID must be positive, got ", grid_x);

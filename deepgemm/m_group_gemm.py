@@ -3,6 +3,13 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 from .print_size import PRINT_SIZE_ENABLED, print_low_latency_masked_size
 
+try:
+    import triton
+    from triton import language as tl
+except Exception:  # Triton is only required by optional reference kernels.
+    triton = None
+    tl = None
+
 def load_deep_gemm_library():
     lib_path = os.environ.get("DEEP_GEMM_LIB_PATH")
 
@@ -437,6 +444,265 @@ def grouped_gemm_w4a16_nt_masked_entry(
         )
     return torch.ops.deep_gemm.low_latency_w4a16_gemm(
         matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens, experts
+    )
+
+
+if triton is not None:
+    @triton.jit
+    def _moe_w4a16_groupwise_triton_kernel(
+        matrix_a_ptr,
+        matrix_b_ptr,
+        matrix_c_ptr,
+        matrix_bs_ptr,
+        actual_m_ptr,
+        experts: tl.constexpr,
+        M: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        NUM_SM: tl.constexpr,
+        BLOCK_SIZE_M: tl.constexpr,
+        BLOCK_SIZE_N: tl.constexpr,
+        BLOCK_SIZE_K: tl.constexpr,
+        GROUP_WISE_K: tl.constexpr,
+    ):
+        compute_dtype = matrix_a_ptr.type.element_ty
+        tile_idx = tl.program_id(0)
+
+        stride_a_k = 1
+        stride_a_m = K
+        stride_a_e = M * K
+
+        # Raw packed W4 layout: [E, N, K//2] uint8.
+        stride_b_e = N * (K // 2)
+        stride_b_n = K // 2
+        stride_b_k2 = 1
+
+        stride_c_n = 1
+        stride_c_m = N
+        stride_c_e = M * N
+
+        # Plain scale layout: [E, N, K//GROUP_WISE_K].
+        stride_bs_e = N * (K // GROUP_WISE_K)
+        stride_bs_n = K // GROUP_WISE_K
+        stride_bs_g = 1
+
+        last_problem_end = 0
+        num_n_tiles = tl.cdiv(N, BLOCK_SIZE_N)
+
+        for e in range(experts):
+            m = tl.load(actual_m_ptr + e)
+            num_m_tiles = tl.cdiv(m, BLOCK_SIZE_M)
+            num_tiles = num_m_tiles * num_n_tiles
+
+            a_e_ptr = matrix_a_ptr + e * stride_a_e
+            b_e_ptr = matrix_b_ptr + e * stride_b_e
+            c_e_ptr = matrix_c_ptr + e * stride_c_e
+            bs_e_ptr = matrix_bs_ptr + e * stride_bs_e
+
+            while tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
+                local_tile = tile_idx - last_problem_end
+                tile_m_idx = local_tile // num_n_tiles
+                tile_n_idx = local_tile % num_n_tiles
+
+                offs_am = tile_m_idx * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+                offs_bn = tile_n_idx * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+                offs_k = tl.arange(0, BLOCK_SIZE_K)
+
+                mask_am = offs_am[:, None] < m
+                mask_bn = offs_bn[None, :] < N
+                accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+
+                for k_start in range(0, K, BLOCK_SIZE_K):
+                    k_abs = k_start + offs_k
+                    mask_k = k_abs < K
+
+                    a_ptr = a_e_ptr + offs_am[:, None] * stride_a_m + k_abs[None, :] * stride_a_k
+                    a = tl.load(a_ptr, mask_am & mask_k[None, :], 0.0)
+
+                    b_u8_ptr = (
+                        b_e_ptr
+                        + offs_bn[None, :] * stride_b_n
+                        + (k_abs[:, None] // 2) * stride_b_k2
+                    )
+                    b_u8 = tl.load(b_u8_ptr, mask_k[:, None] & mask_bn, 0)
+                    b_q = ((b_u8 >> ((k_abs[:, None] & 1) * 4)) & 0xF).to(tl.float32)
+
+                    scale_group = k_abs // GROUP_WISE_K
+                    b_s_ptr = (
+                        bs_e_ptr
+                        + offs_bn[None, :] * stride_bs_n
+                        + scale_group[:, None] * stride_bs_g
+                    )
+                    b_s = tl.load(b_s_ptr, mask_k[:, None] & mask_bn, 0.0).to(tl.float32)
+
+                    # AWQ zero point is 8.
+                    b = ((b_q - 8.0) * b_s).to(compute_dtype)
+                    accumulator += tl.dot(a, b)
+
+                c = accumulator.to(compute_dtype)
+                offs_cm = tile_m_idx * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+                offs_cn = tile_n_idx * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+                c_ptr = c_e_ptr + offs_cm[:, None] * stride_c_m + offs_cn[None, :] * stride_c_n
+                tl.store(c_ptr, c, mask_am & mask_bn)
+
+                tile_idx += NUM_SM
+
+            last_problem_end += num_tiles
+
+
+def _check_w4a16_triton_ref_inputs(
+    matrix_a: torch.Tensor,
+    matrix_b: torch.Tensor,
+    matrix_b_scale: torch.Tensor,
+    matrix_c: torch.Tensor,
+    actual_tokens: torch.Tensor,
+    group_wise_k: int,
+) -> tuple[int, int, int, int]:
+    if triton is None:
+        raise ImportError("Triton is required for moe_w4a16_groupwise_triton")
+    if matrix_a.dim() != 3 or matrix_c.dim() != 3:
+        raise ValueError(
+            f"matrix_a and matrix_c must be 3D, got {matrix_a.dim()} and {matrix_c.dim()}"
+        )
+    if matrix_b.dim() != 3:
+        raise ValueError(f"matrix_b must be raw packed [E,N,K//2], got {tuple(matrix_b.shape)}")
+    if matrix_b_scale.dim() != 3:
+        raise ValueError(f"matrix_b_scale must be plain [E,N,K//32], got {tuple(matrix_b_scale.shape)}")
+    if actual_tokens.dim() != 1:
+        raise ValueError(f"actual_tokens must be 1D, got {tuple(actual_tokens.shape)}")
+    if actual_tokens.dtype != torch.int32:
+        raise ValueError(f"actual_tokens must be torch.int32, got {actual_tokens.dtype}")
+    if matrix_a.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError(f"matrix_a must be float16 or bfloat16, got {matrix_a.dtype}")
+    if matrix_c.dtype != matrix_a.dtype:
+        raise ValueError(f"matrix_c dtype ({matrix_c.dtype}) must match matrix_a dtype ({matrix_a.dtype})")
+    if matrix_b_scale.dtype != matrix_a.dtype:
+        raise ValueError(
+            f"matrix_b_scale dtype ({matrix_b_scale.dtype}) must match matrix_a dtype ({matrix_a.dtype})"
+        )
+    if matrix_b.dtype != torch.uint8:
+        raise ValueError(f"matrix_b must be raw packed torch.uint8 weights, got {matrix_b.dtype}")
+    if not (
+        matrix_a.is_contiguous()
+        and matrix_b.is_contiguous()
+        and matrix_b_scale.is_contiguous()
+        and matrix_c.is_contiguous()
+        and actual_tokens.is_contiguous()
+    ):
+        raise ValueError("all W4A16 Triton reference inputs must be contiguous")
+    device = matrix_a.device
+    if not (
+        matrix_b.device == device
+        and matrix_b_scale.device == device
+        and matrix_c.device == device
+        and actual_tokens.device == device
+    ):
+        raise ValueError("all W4A16 Triton reference tensors must be on the same device")
+
+    experts = int(actual_tokens.numel())
+    M = int(matrix_a.shape[1])
+    K = int(matrix_a.shape[2])
+    N = int(matrix_c.shape[2])
+    if int(matrix_a.shape[0]) < experts:
+        raise ValueError(f"matrix_a.shape[0] ({matrix_a.shape[0]}) must be >= experts ({experts})")
+    if int(matrix_b.shape[0]) != experts:
+        raise ValueError(f"matrix_b.shape[0] ({matrix_b.shape[0]}) must equal experts ({experts})")
+    if int(matrix_b_scale.shape[0]) != experts:
+        raise ValueError(
+            f"matrix_b_scale.shape[0] ({matrix_b_scale.shape[0]}) must equal experts ({experts})"
+        )
+    if int(matrix_c.shape[0]) != experts:
+        raise ValueError(f"matrix_c.shape[0] ({matrix_c.shape[0]}) must equal experts ({experts})")
+    if int(matrix_c.shape[1]) != M:
+        raise ValueError(f"matrix_c.shape[1] ({matrix_c.shape[1]}) must equal matrix_a.shape[1] ({M})")
+    if K % 128 != 0 or N % 16 != 0 or K % group_wise_k != 0:
+        raise ValueError(f"K={K}, N={N}, group_wise_k={group_wise_k} must satisfy K%128==0, N%16==0")
+    expected_b_shape = (experts, N, K // 2)
+    if tuple(matrix_b.shape) != expected_b_shape:
+        raise ValueError(f"matrix_b shape must be {expected_b_shape}, got {tuple(matrix_b.shape)}")
+    expected_scale_shape = (experts, N, K // group_wise_k)
+    if tuple(matrix_b_scale.shape) != expected_scale_shape:
+        raise ValueError(
+            f"matrix_b_scale shape must be {expected_scale_shape}, got {tuple(matrix_b_scale.shape)}"
+        )
+    return experts, M, N, K
+
+
+def grouped_gemm_w4a16_nt_masked_triton_ref_entry(
+    matrix_a: torch.Tensor,
+    matrix_b: torch.Tensor,
+    matrix_b_scale: torch.Tensor,
+    matrix_c: torch.Tensor,
+    actual_tokens: torch.Tensor,
+    *,
+    num_sm: int = 64,
+    block_size_m: int = 64,
+    block_size_n: int = 128,
+    block_size_k: int = 128,
+    group_wise_k: int = 32,
+) -> torch.Tensor:
+    """Fill matrix_c with the Triton W4A16 grouped masked reference result."""
+    experts, M, N, K = _check_w4a16_triton_ref_inputs(
+        matrix_a, matrix_b, matrix_b_scale, matrix_c, actual_tokens, group_wise_k
+    )
+    _moe_w4a16_groupwise_triton_kernel[(num_sm,)](
+        matrix_a,
+        matrix_b,
+        matrix_c,
+        matrix_b_scale,
+        actual_tokens,
+        experts,
+        M,
+        N,
+        K,
+        num_sm,
+        block_size_m,
+        block_size_n,
+        block_size_k,
+        group_wise_k,
+    )
+    return matrix_c
+
+
+def moe_w4a16_groupwise_triton(
+    matrix_a: torch.Tensor,
+    matrix_b: torch.Tensor,
+    matrix_b_scale: torch.Tensor,
+    actual_tokens: torch.Tensor,
+    matrix_c: Optional[torch.Tensor] = None,
+    *,
+    num_sm: int = 64,
+    block_size_m: int = 64,
+    block_size_n: int = 128,
+    block_size_k: int = 128,
+    group_wise_k: int = 32,
+) -> torch.Tensor:
+    """Triton golden/reference path for low-latency grouped W4A16 masked GEMM.
+
+    Inputs use the raw packed W4 weight layout:
+    matrix_a [E,M,K], matrix_b [E,N,K//2],
+    matrix_b_scale [E,N,K//32], actual_tokens [E].
+    """
+    if matrix_c is None:
+        experts = int(actual_tokens.numel())
+        if matrix_b_scale.dim() != 3:
+            raise ValueError(f"matrix_b_scale must be [E,N,K//32], got {tuple(matrix_b_scale.shape)}")
+        matrix_c = torch.empty(
+            (experts, int(matrix_a.shape[1]), int(matrix_b_scale.shape[1])),
+            device=matrix_a.device,
+            dtype=matrix_a.dtype,
+        )
+    return grouped_gemm_w4a16_nt_masked_triton_ref_entry(
+        matrix_a,
+        matrix_b,
+        matrix_b_scale,
+        matrix_c,
+        actual_tokens,
+        num_sm=num_sm,
+        block_size_m=block_size_m,
+        block_size_n=block_size_n,
+        block_size_k=block_size_k,
+        group_wise_k=group_wise_k,
     )
 
 

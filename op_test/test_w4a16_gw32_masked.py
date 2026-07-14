@@ -135,7 +135,7 @@ def compare_tensors(
 @triton.jit
 def moe_w4a16_groupwise_triton(
     matrix_a_ptr,      # [E, M, K] bf16/fp16 激活张量（自动适配）
-    matrix_b_ptr,      # [E, K//128, N//16, 4, 16, 4] uint32, 与 HIP 输入一致
+    matrix_b_ptr,      # [E, N, K//2] uint8 raw packed W4 权重
     matrix_c_ptr,      # [E, M, N] bf16/fp16 输出张量（与输入类型一致）
     matrix_bs_ptr,     # [E, N, K//GROUP_WISE_K] bf16/fp16/f32 权重 scale, 与 HIP 输入一致
     actual_M,          # [E] int32 每个专家实际需要处理的 token 数
@@ -157,14 +157,10 @@ def moe_w4a16_groupwise_triton(
     stride_a_m = K
     stride_a_e = M * K
 
-    # matrix_b_ptr is w4a16_marlin_weight(weight):
-    # [E, K//128, N//16, 4, 16, 4] uint32.
-    stride_b_e = (K // 128) * (N // 16) * 4 * 16 * 4
-    stride_b_k128 = (N // 16) * 4 * 16 * 4
-    stride_b_n16 = 4 * 16 * 4
-    stride_b_k32 = 16 * 4
-    stride_b_n = 4
-    stride_b_pack = 1
+    # Raw packed W4 layout: [E, N, K//2] uint8.
+    stride_b_e = N * (K // 2)
+    stride_b_n = K // 2
+    stride_b_k2 = 1
 
     stride_c_n = 1
     stride_c_m = N
@@ -210,25 +206,15 @@ def moe_w4a16_groupwise_triton(
                 a_ptr = a_e_ptr + offs_am[:, None] * stride_a_m + k_abs[None, :] * stride_a_k
                 a = tl.load(a_ptr, mask_am & mask_k[None, :], 0.0)
 
-                # Unpack from [K//128, N//16, 4, 16, 4] uint32 layout.
-                # Each uint32 contains 8 consecutive int4 values on K.
-                k128 = k_abs // 128
-                k32_in_128 = (k_abs % 128) // 32
-                pack_in_32 = (k_abs % 32) // 8
-                nibble_in_pack = k_abs % 8
-                n16 = offs_bn // 16
-                n_in_16 = offs_bn % 16
-
-                b_u32_ptr = (
+                # Unpack from raw [E, N, K//2] uint8 layout.
+                # Each uint8 contains two consecutive int4 values on K.
+                b_u8_ptr = (
                     b_e_ptr
-                    + k128[:, None] * stride_b_k128
-                    + n16[None, :] * stride_b_n16
-                    + k32_in_128[:, None] * stride_b_k32
-                    + n_in_16[None, :] * stride_b_n
-                    + pack_in_32[:, None] * stride_b_pack
+                    + offs_bn[None, :] * stride_b_n
+                    + (k_abs[:, None] // 2) * stride_b_k2
                 )
-                b_u32 = tl.load(b_u32_ptr, mask_k[:, None] & mask_bn, 0)
-                b_q = ((b_u32 >> (nibble_in_pack[:, None] * 4)) & 0xF).to(tl.float32)
+                b_u8 = tl.load(b_u8_ptr, mask_k[:, None] & mask_bn, 0)
+                b_q = ((b_u8 >> ((k_abs[:, None] & 1) * 4)) & 0xF).to(tl.float32)
 
                 scale_group = k_abs // GROUP_WISE_K
                 b_s_ptr = bs_e_ptr + offs_bn[None, :] * stride_bs_n + scale_group[:, None] * stride_bs_g
@@ -446,7 +432,7 @@ def test_fp8_block_wise():
 
     grid = lambda META: (META["NUM_SM"],)
     input_tokens = tokens
-    input_weight = weight_shuffle
+    input_weight = weight
 
     moe_w4a16_groupwise_triton[grid](
         input_tokens,
