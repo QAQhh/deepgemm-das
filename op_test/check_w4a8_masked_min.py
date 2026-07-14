@@ -110,7 +110,6 @@ def run_case(
         out,
         masked_m,
         masked,
-        config={"MODE": 1002},
     )
     torch.cuda.synchronize()
 

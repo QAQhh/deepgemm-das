@@ -6,6 +6,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <hip/hip_hcc.h>
 #include <vector>
+#include <cstdlib>
 
 #include "hip_common.h"
 #include "m_grouped_gemm_nt_masked.h"
@@ -129,6 +130,9 @@ struct GemmParams_w4a8 {
 template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T,typename T_hidden>
 void launch_moe_w4a8_first_stage_prefill(const GemmParams_w4a8<T,T_hidden>& params);
 
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T,typename T_hidden>
+void launch_moe_w4a8_first_stage_prefill_masked_direct(const GemmParams_w4a8<T,T_hidden>& params);
+
 template<bool Is_store_A, 
     int A_prefetch_level, 
     int B_prefetch_level, 
@@ -227,8 +231,14 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
            
 
             int s_offset = bidx * BLOCK_M + m_tile * MFMA_M + A_index*4;
-            sorted_token_ids_element[m_tile] = sorted_token_ids_offset[std::min( s_offset +   col_id , int(sorted_token_lens - 1))];
-            g_row_A[m_tile] = (std::min(sorted_token_ids_element[m_tile] / top_k ,  max_n_len_offset - 1))  * size_k + row_id * 4 ;
+            if (sorted_token_ids_offset == nullptr) {
+                int row = std::min(s_offset + col_id, max_n_len_offset - 1);
+                sorted_token_ids_element[m_tile] = row;
+                g_row_A[m_tile] = (expert_id * max_n_len_offset + row) * size_k + row_id * 4;
+            } else {
+                sorted_token_ids_element[m_tile] = sorted_token_ids_offset[std::min( s_offset +   col_id , int(sorted_token_lens - 1))];
+                g_row_A[m_tile] = (std::min(sorted_token_ids_element[m_tile] / top_k ,  max_n_len_offset - 1))  * size_k + row_id * 4 ;
+            }
             
 
     }
@@ -752,17 +762,20 @@ __global__ void __launch_bounds__(512,1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PR
   const int bidx = blockIdx.z;
   const int bidy = blockIdx.y;
   const int bidz = blockIdx.x;
+  const bool direct_masked = sorted_token_ids == nullptr;
+  const int blocks_per_expert = direct_masked ? sorted_token_lens : 0;
+  const int expert_id = direct_masked ? (bidx / blocks_per_expert) : expert_ids[bidx];
+  const int block_in_expert = direct_masked ? (bidx - expert_id * blocks_per_expert) : bidx;
+  const int valid_m = direct_masked ? expert_ids[expert_id] : 0;
 
-  
-
-  
-
-  
-  if (sorted_token_ids[bidx * BLOCK_SIZE_M] >= size_m*top_k || bidx * BLOCK_SIZE_M >= num_tokens_post_pad[0]) return;
+  if (direct_masked) {
+    if (block_in_expert * BLOCK_SIZE_M >= valid_m) return;
+  } else {
+    if (sorted_token_ids[bidx * BLOCK_SIZE_M] >= size_m*top_k || bidx * BLOCK_SIZE_M >= num_tokens_post_pad[0]) return;
+  }
 
   const uint32_t input_offset = bidz * BLOCK_SIZE_K;
   const int32_t delta_bidx = bidx ;
-  const int32_t expert_id = expert_ids[delta_bidx];
 
    
 
@@ -804,10 +817,11 @@ __global__ void __launch_bounds__(512,1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PR
   #pragma unroll
   for(int idx = 0; idx < WARP_M / mfma_m; idx++){
     for(int i = 0 ;i< 4;i++){
-      int32_t sorted_token_ids_element = sorted_token_ids[std::min(bidx * BLOCK_SIZE_M+ idx * mfma_m + col_id + i * 4, int(sorted_token_lens - 1))];
+      int row = block_in_expert * BLOCK_SIZE_M + idx * mfma_m + col_id + i * 4;
+      int32_t sorted_token_ids_element = direct_masked ? row : sorted_token_ids[std::min(bidx * BLOCK_SIZE_M+ idx * mfma_m + col_id + i * 4, int(sorted_token_lens - 1))];
 
-      int token_index_safe = std::min((uint32_t)sorted_token_ids_element, (size_m  - 1) * top_k)  ;
-      float input_scale_value = *(input_scale + (token_index_safe / top_k) * stride_asm);
+      int token_index_safe = direct_masked ? std::min(row, valid_m - 1) : std::min((uint32_t)sorted_token_ids_element, (size_m  - 1) * top_k);
+      float input_scale_value = direct_masked ? *(input_scale + (expert_id * size_m + token_index_safe) * stride_asm) : *(input_scale + (token_index_safe / top_k) * stride_asm);
       weight_dot_a_scale[idx][i] =   input_scale_value;
   
     }
@@ -822,7 +836,7 @@ __global__ void __launch_bounds__(512,1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PR
 
   const uint64_t weight_scale_offset = stride_bse  * expert_id + bidy * BLOCK_SIZE_N * n_loop_num ;
   scalar_t* g_output;
-  g_output = output + output_offset;
+  g_output = direct_masked ? output + expert_id * size_m * size_n + output_offset : output + output_offset;
 
   if(expert_id == -1){
     const int tid = threadIdx.x;
@@ -861,7 +875,7 @@ constexpr int store_size = WARP_M  / 4;
     int m_idx = min_tile_m * 16 + i * 4 + col_id ;
     int it =  m_idx / 4;
 
-    sorted_token_ids_element_store[it] = sorted_token_ids[bidx * BLOCK_SIZE_M+m_idx];
+    sorted_token_ids_element_store[it] = direct_masked ? (block_in_expert * BLOCK_SIZE_M + m_idx) : sorted_token_ids[bidx * BLOCK_SIZE_M+m_idx];
 
   }
   }
@@ -908,18 +922,18 @@ constexpr int store_size = WARP_M  / 4;
       if(size_k == 7168){
         constexpr int SIZE_K = 7168;
         gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K,  Element , scalar_t>
-        (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, bidx, weight_dot_a_scale,b_scale, tmp , real_topk);
+        (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, block_in_expert, weight_dot_a_scale,b_scale, tmp , real_topk);
       }
       else if(size_k == 6144){
         constexpr int SIZE_K = 6144;
         gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K, Element , scalar_t>
-        (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, bidx, weight_dot_a_scale,b_scale, tmp , real_topk);
+        (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, block_in_expert, weight_dot_a_scale,b_scale, tmp , real_topk);
       
       }
       else if(size_k == 2048){
         constexpr int SIZE_K = 2048;
         gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K, Element , scalar_t>
-        (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, bidx, weight_dot_a_scale,b_scale, tmp , real_topk);
+        (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, block_in_expert, weight_dot_a_scale,b_scale, tmp , real_topk);
       
       }
     __builtin_amdgcn_sched_barrier(0);
@@ -970,7 +984,8 @@ constexpr int store_size = WARP_M  / 4;
                 #pragma unroll
                 for(int reg_id =0; reg_id < 4 ; reg_id ++){
                       int it = (min_tile_m * 16 + reg_id * 4 + col_id) / 4;
-                      if(sorted_token_ids_element_store[it] < size_m * top_k){
+                      bool valid_store = direct_masked ? (sorted_token_ids_element_store[it] < valid_m) : (sorted_token_ids_element_store[it] < size_m * top_k);
+                      if(valid_store){
                       
                         *( vec_element_2<scalar_t>*)(&g_output[  sorted_token_ids_element_store[it] * size_n + index  ] )= *( vec_element_2<scalar_t>*)(&value[n_loop][min_tile_m][reg_id][min_tile_n * 2 ]);
                       }
@@ -1037,6 +1052,42 @@ void launch_moe_w4a8_first_stage_prefill(const  GemmParams_w4a8<T,T_hidden>& par
 
 }
 
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden>
+void launch_moe_w4a8_first_stage_prefill_masked_direct(const GemmParams_w4a8<T,T_hidden>& params) {
+    const int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
+    const bool mul_topk_weight = true;
+    constexpr int GROUP_N = 1;
+    constexpr int GROUP_K = 1;
+    constexpr int n_loop_num = 4;
+    dim3 blockDim(WARP_NUM * 64, 1, 1);
+    dim3 gridDim(1, DIVIDE(params.size_n, BLOCK_SIZE_N * n_loop_num), params.num_tokens_post_pad * params.sorted_token_lens);
+    const int shared_mem_size = BLOCK_SIZE_M * WARP_K * 2;
+    const hipStream_t stream = at::cuda::getCurrentHIPStream();
+
+    MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PREFILL_UP<T_hidden,char, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
+    GROUP_N, GROUP_K, STAGES, mul_topk_weight><<<gridDim, blockDim, shared_mem_size, stream>>>(
+    params.ptr_A,
+    params.ptr_B0,
+    params.ptr_C,
+    params.ptr_A_scale,
+    params.ptr_B_scale,
+    params.topk_weights,
+    nullptr,
+    params.expert_ids,
+    nullptr,
+    params.size_m,
+    params.size_n,
+    params.size_k,
+    params.stride_asm,
+    params.stride_ask,
+    params.stride_bse,
+    params.stride_bsn,
+    params.stride_bsk,
+    params.sorted_token_lens,
+    params.top_k,
+    params.real_topk);
+}
+
 namespace deepgemm {
 
 constexpr int kAiterBlockM = 64;
@@ -1080,7 +1131,8 @@ void launch_aiter_prefill(
     const torch::Tensor& masked_m,
     const torch::Tensor& sorted_token_ids,
     const torch::Tensor& expert_ids,
-    const torch::Tensor& num_tokens_post_pad) {
+    const torch::Tensor& num_tokens_post_pad,
+    bool direct_masked) {
   const int experts = input.size(0);
   const int size_m = input.size(1);
   const int size_k = input.size(2);
@@ -1094,11 +1146,11 @@ void launch_aiter_prefill(
       a_scale.data_ptr<float>(),
       b_scale.data_ptr<float>(),
       nullptr,
-      sorted_token_ids.data_ptr<int32_t>(),
-      expert_ids.data_ptr<int32_t>(),
-      0,
-      num_tokens_post_pad.data_ptr<int32_t>(),
-      flat_m,
+      direct_masked ? nullptr : sorted_token_ids.data_ptr<int32_t>(),
+      direct_masked ? masked_m.data_ptr<int32_t>() : expert_ids.data_ptr<int32_t>(),
+      direct_masked ? experts : 0,
+      direct_masked ? nullptr : num_tokens_post_pad.data_ptr<int32_t>(),
+      direct_masked ? size_m : flat_m,
       size_n,
       size_k,
       1,
@@ -1106,12 +1158,16 @@ void launch_aiter_prefill(
       b_scale.stride(0),
       b_scale.stride(1),
       b_scale.stride(2),
-      sorted_token_ids.numel(),
+      direct_masked ? DIVIDE(size_m, kAiterBlockM) : sorted_token_ids.numel(),
       1,
       1,
       true);
 
-  launch_moe_w4a8_first_stage_prefill<64, 128, 64, 64, 32, 64, 2>(params);
+  if (direct_masked) {
+    launch_moe_w4a8_first_stage_prefill_masked_direct<64, 128, 64, 64, 32, 64, 2>(params);
+  } else {
+    launch_moe_w4a8_first_stage_prefill<64, 128, 64, 64, 32, 64, 2>(params);
+  }
 }
 
 void launch_m_grouped_w4a8_aiter_fastpath(
@@ -1125,23 +1181,28 @@ void launch_m_grouped_w4a8_aiter_fastpath(
   const int size_m = input.size(1);
   const int blocks_per_expert = DIVIDE(size_m, kAiterBlockM);
   const int total_blocks = experts * blocks_per_expert;
+  const bool direct_masked = std::getenv("DG_W4A8_COMPAT") == nullptr;
   auto int_opts = masked_m.options().dtype(torch::kInt32);
-  torch::Tensor sorted_token_ids =
-      torch::empty({total_blocks * kAiterBlockM}, int_opts);
-  torch::Tensor expert_ids = torch::empty({total_blocks}, int_opts);
-  torch::Tensor num_tokens_post_pad = torch::empty({1}, int_opts);
+  torch::Tensor sorted_token_ids;
+  torch::Tensor expert_ids;
+  torch::Tensor num_tokens_post_pad;
 
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
-  build_grouped_masked_topk1_metadata_kernel<<<
-      dim3(total_blocks), dim3(kAiterBlockM), 0, stream>>>(
-      masked_m.data_ptr<int32_t>(),
-      sorted_token_ids.data_ptr<int32_t>(),
-      expert_ids.data_ptr<int32_t>(),
-      num_tokens_post_pad.data_ptr<int32_t>(),
-      experts,
-      size_m,
-      blocks_per_expert);
-  DG_HIP_CHECK(hipGetLastError());
+  if (!direct_masked) {
+    sorted_token_ids = torch::empty({total_blocks * kAiterBlockM}, int_opts);
+    expert_ids = torch::empty({total_blocks}, int_opts);
+    num_tokens_post_pad = torch::empty({1}, int_opts);
+    build_grouped_masked_topk1_metadata_kernel<<<
+        dim3(total_blocks), dim3(kAiterBlockM), 0, stream>>>(
+        masked_m.data_ptr<int32_t>(),
+        sorted_token_ids.data_ptr<int32_t>(),
+        expert_ids.data_ptr<int32_t>(),
+        num_tokens_post_pad.data_ptr<int32_t>(),
+        experts,
+        size_m,
+        blocks_per_expert);
+    DG_HIP_CHECK(hipGetLastError());
+  }
 
   const size_t output_bytes = output.numel() * output.element_size();
   DG_HIP_CHECK(hipMemsetAsync(output.data_ptr(), 0, output_bytes, stream));
@@ -1149,11 +1210,11 @@ void launch_m_grouped_w4a8_aiter_fastpath(
   if (output.scalar_type() == at::ScalarType::BFloat16) {
     launch_aiter_prefill<bhalf_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        sorted_token_ids, expert_ids, num_tokens_post_pad);
+        sorted_token_ids, expert_ids, num_tokens_post_pad, direct_masked);
   } else if (output.scalar_type() == at::ScalarType::Half) {
     launch_aiter_prefill<half_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        sorted_token_ids, expert_ids, num_tokens_post_pad);
+        sorted_token_ids, expert_ids, num_tokens_post_pad, direct_masked);
   } else {
     TORCH_CHECK(false, "AITER W4A8 fastpath supports fp16/bf16 output only");
   }
