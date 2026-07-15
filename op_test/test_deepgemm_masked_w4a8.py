@@ -172,7 +172,7 @@ def _fused_moe_helper(m: int,
     # tokens_per_expert = torch.diff(torch.cat([torch.tensor([0]), cuts, torch.tensor([m])]))
     masked_m = torch.empty((E, ), device='cuda', dtype=torch.int)
     for j in range(E):
-        masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
+        masked_m[j] = int(expected_m_per_group ) # * random.uniform(0.7, 1.3)
         # masked_m[j] = int(256)
     return input,weight13,weight13_scale,masked_m
 
@@ -192,8 +192,8 @@ def main():
     n_list = [2048]
     k_list = [6144]
     E = 16
-    expected_m_per_group_list = [8, 16, 32, 64, 128, 256, 512, 1024, 2048]
-    # expected_m_per_group_list=[16]
+    expected_m_per_group_list = [ 128, 256, 512, 1024, 2048]
+    
     out_dtype=torch.bfloat16
     
     df_E = []

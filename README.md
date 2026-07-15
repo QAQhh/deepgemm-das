@@ -26,6 +26,11 @@ INT8/FP8 group GEMM 的权重布局按算子路径区分：masked marlin 路径�
         <td>gfx936 / gfx938</td>
     </tr>
     <tr>
+        <td>m_grouped_w4a8_gemm_nt_masked_hipc</td>
+        <td>input 为 int8，weight 为 int4，输出 bf16，masked group GEMM，weight 需要先使用 pack_w4a8_moe_hipc_weight 转成 HIPC 专用 layout</td>
+        <td>gfx936 HIPC 路径</td>
+    </tr>
+    <tr>
         <td>m_grouped_w8a8_gemm_nt_masked</td>
         <td>input 为 int8，weight 为 int8，输出 bf16，masked group GEMM，weight 使用 marlin layout</td>
         <td>gfx938 marlin 路径</td>
@@ -78,6 +83,66 @@ INT8/FP8 group GEMM 的权重布局按算子路径区分：masked marlin 路径�
 </table>
 
 历史底层接口说明：`deepgemm.op.*` 下部分旧接口仍保留，例如旧的 contiguous ASM 对比路径。这些接口可能使用不同的权重 layout，主要服务于历史兼容和测试验证；不建议框架侧直接依赖。
+
+### W4A8 HIPC weight shuffle 使用说明
+
+`m_grouped_w4a8_gemm_nt_masked_hipc` 是 W4A8 masked GEMM 的 HIPC 增量接口。该接口不改变原有 ASM 接口 `m_grouped_w4a8_gemm_nt_masked` 的行为，框架侧可以按需单独接入 HIPC 路径。
+
+HIPC 接口要求 weight 使用 HIPC 专用 layout。框架通常传入的是普通 K 连续 int4 打包权重：
+
+    packed_weight: int8, shape [E, N, K / 2]
+
+其中每个 int8 byte 存两个 int4 权重，顺序为正常 K 顺序：
+
+    byte0 = (w0, w1), byte1 = (w2, w3), ...
+
+调用 HIPC 算子前，需要先调用：
+
+    from deepgemm import pack_w4a8_moe_hipc_weight
+
+    hipc_weight = pack_w4a8_moe_hipc_weight(packed_weight)
+
+`pack_w4a8_moe_hipc_weight` 内部会完成两步：
+
+1. 将普通 K 连续 int4 packed weight 重新整理为 HIPC blocked layout；
+2. 对每个 expert 做 HIPC weight shuffle，得到 HIPC kernel 需要的物理 layout。
+
+算子调用示例：
+
+    from deepgemm import (
+        m_grouped_w4a8_gemm_nt_masked_hipc,
+        pack_w4a8_moe_hipc_weight,
+    )
+
+    # a_q:        [E, M, K], int8
+    # a_scale:    [E, M, 1], float32
+    # weight_raw: [E, N, K / 2], int8, normal K-contiguous int4 packed weight
+    # w_scale:    [E, N, 1], float32
+    # out:        [E, M, N], bf16/fp16
+    # masked_m:   [E], int32
+    # expected_m: int
+    
+    weight_hipc = pack_w4a8_moe_hipc_weight(weight_raw)
+    m_grouped_w4a8_gemm_nt_masked_hipc(
+        (a_q, a_scale),
+        (weight_hipc, w_scale),
+        out,
+        masked_m,
+        expected_m,
+    )
+
+
+
+shape 约束：
+
+1. `packed_weight` 必须是 3D int8 tensor，shape 为 `[E, N, K / 2]`；
+2. `N` 需要是 256 的倍数；
+3. `K / 2` 需要是 32 的倍数，即 `K` 需要是 64 的倍数；
+4. HIPC shuffle 由 `pack_w4a8_moe_hipc_weight` 统一处理，用户不需要选择内部 layout。
+
+性能测试脚本：
+
+    python3 op_test/test_deepgemm_masked_w4a8_hipc.py 
 
 ## 差异
 与官方DeepGemm仓库中的相比：

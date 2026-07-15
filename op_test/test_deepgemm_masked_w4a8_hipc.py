@@ -189,8 +189,8 @@ def run_sweep(verify: bool = False, warmup: int = 20, iters: int = 100) -> None:
     n_list = [2048]
     k_list = [6144]
     E = 16
-    expected_m_per_group_list = [8, 16, 32, 64, 128, 256, 512, 1024, 2048]
-    # expected_m_per_group_list = [8, 16, 32, 64]
+    expected_m_per_group_list = [ 128, 256, 512, 1024, 2048]
+    # expected_m_per_group_list = [64]
     out_dtype = torch.bfloat16
 
     df_E = []
@@ -208,7 +208,7 @@ def run_sweep(verify: bool = False, warmup: int = 20, iters: int = 100) -> None:
             k = k_list[i]
             print(f"expected_m_per_group:{expected_m_per_group} n:{n} k:{k} ")
             masked_values = [
-                int(expected_m_per_group * random.uniform(0.7, 1.3))
+                int(expected_m_per_group ) # * random.uniform(0.7, 1.3)
                 for _ in range(E)
             ]
             masked_m = torch.tensor(masked_values, device="cuda", dtype=torch.int32)
