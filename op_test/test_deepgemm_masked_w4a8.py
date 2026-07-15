@@ -188,12 +188,12 @@ def main():
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)  # 多GPU情况
     
-    m_list=2048
-    n_list=[4096, 6144]
-    k_list=[6144, 2048]
-    E=16
-    expected_m_per_group_list=[8,16,32,64,128,256,512,1024]
-    expected_m_per_group_list=[16]
+    m_list = 2048
+    n_list = [2048]
+    k_list = [6144]
+    E = 16
+    expected_m_per_group_list = [8, 16, 32, 64, 128, 256, 512, 1024, 2048]
+    # expected_m_per_group_list=[16]
     out_dtype=torch.bfloat16
     
     df_E = []
@@ -201,6 +201,8 @@ def main():
     df_n = []
     df_k = []
     df_expected_m = []
+    df_valid_m = []
+    df_per_expert_m_avg = []
     deepgemm_asm_costs = []
 
     df_tflops = []
@@ -222,6 +224,8 @@ def main():
             df_expected_m.append(expected_m_per_group)
 
             valid_m = masked_m.sum().item()
+            df_valid_m.append(valid_m)
+            df_per_expert_m_avg.append(valid_m / E)
             print("valid_m:", valid_m, "masked_m:", masked_m)
             computes = 2 * valid_m * n_list[i] * k_list[i]
             tflops_asm = computes / (asm_cost_gemm / 1e6) / 1e12
@@ -237,12 +241,24 @@ def main():
             df_tflops.append(tflops_asm)
             df_bandwidth.append(bandwidth_asm)
 
-    df = pd.DataFrame({'E':df_E, 'm':df_m,'n':df_n,'k':df_k,'expected_m':df_expected_m,'asm deepgemm 耗时(us)': deepgemm_asm_costs,'asm deepgemm TFlops':df_tflops,'asm deepgemm Bandwidth(GB/s)':df_bandwidth})
+    df = pd.DataFrame({
+        'E': df_E,
+        'capacity_m': df_m,
+        'n': df_n,
+        'k': df_k,
+        'expected_m': df_expected_m,
+        'valid_m': df_valid_m,
+        'per_expert_m_avg': df_per_expert_m_avg,
+        'asm deepgemm 耗时(us)': deepgemm_asm_costs,
+        'asm deepgemm TFlops': df_tflops,
+        'asm deepgemm Bandwidth(GB/s)': df_bandwidth,
+    })
     excel_name="DeepGEMM_masked_groupgemm_w4a8.xlsx"
 
     # df.to_excel(excel_name, index=False)
+    pd.set_option("display.max_columns", None)
+    pd.set_option("display.width", 200)
     print(df)
 
 if __name__ == "__main__":
     main()
-

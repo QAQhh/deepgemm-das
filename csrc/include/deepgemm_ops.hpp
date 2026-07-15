@@ -42,6 +42,15 @@
         py::arg("masked_m"), \
         py::arg("expected_m_per_group"), \
         py::arg("mode")); \
+    m.def("m_grouped_marlin_w4a8_gemm_nt_masked_hipc", &deepgemm::m_grouped_marlin_w4a8_gemm_nt_masked_hipc, "m_grouped_marlin_w4a8_gemm_nt_masked_hipc", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("masked_m"), \
+        py::arg("expected_m_per_group"), \
+        py::arg("mode")); \
     m.def("m_grouped_marlin_w8a8_gemm_nt_masked", &deepgemm::m_grouped_marlin_w8a8_gemm_nt_masked, "m_grouped_marlin_w8a8_gemm_nt_masked", \
         py::arg("input"), \
         py::arg("b_qweight"), \

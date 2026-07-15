@@ -15,7 +15,7 @@ if OP_TEST not in sys.path:
     sys.path.insert(0, OP_TEST)
 
 from deepgemm import (
-    m_grouped_w4a8_gemm_nt_masked,
+    m_grouped_w4a8_gemm_nt_masked_hipc,
     pack_w4a8_moe_hipc_weight,
 )
 from deepgemm.group_gemm_weight_pack import pack_w4a8_weight_k_contiguous
@@ -92,7 +92,7 @@ def run_case_impl(
     out = torch.empty((e, m, n), device=device, dtype=dtype)
     masked_m = masked_m.to(device=device, dtype=torch.int32).contiguous()
 
-    m_grouped_w4a8_gemm_nt_masked(
+    m_grouped_w4a8_gemm_nt_masked_hipc(
         (q_a, a_scale),
         (packed_w, w_scale),
         out,
@@ -118,7 +118,7 @@ def run_case_impl(
     cost_us = None
     if bench:
         for _ in range(warmup):
-            m_grouped_w4a8_gemm_nt_masked(
+            m_grouped_w4a8_gemm_nt_masked_hipc(
                 (q_a, a_scale),
                 (packed_w, w_scale),
                 out,
@@ -128,7 +128,7 @@ def run_case_impl(
         torch.cuda.synchronize()
         start = time.perf_counter()
         for _ in range(iters):
-            m_grouped_w4a8_gemm_nt_masked(
+            m_grouped_w4a8_gemm_nt_masked_hipc(
                 (q_a, a_scale),
                 (packed_w, w_scale),
                 out,
@@ -186,11 +186,11 @@ def run_sweep(verify: bool = False, warmup: int = 20, iters: int = 100) -> None:
     random.seed(seed)
 
     m_list = 2048
-    n_list = [4096, 6144]
-    k_list = [6144, 2048]
+    n_list = [2048]
+    k_list = [6144]
     E = 16
     expected_m_per_group_list = [8, 16, 32, 64, 128, 256, 512, 1024, 2048]
-    # expected_m_per_group_list = [256, 512, 1024]
+    # expected_m_per_group_list = [8, 16, 32, 64]
     out_dtype = torch.bfloat16
 
     df_E = []
