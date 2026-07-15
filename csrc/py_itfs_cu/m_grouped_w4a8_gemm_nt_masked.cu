@@ -130,7 +130,7 @@ struct GemmParams_w4a8 {
 template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T,typename T_hidden>
 void launch_moe_w4a8_first_stage_prefill(const GemmParams_w4a8<T,T_hidden>& params);
 
-template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T,typename T_hidden>
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T,typename T_hidden, int N_LOOP_NUM = 4>
 void launch_moe_w4a8_first_stage_prefill_masked_direct(const GemmParams_w4a8<T,T_hidden>& params);
 
 template<bool Is_store_A, 
@@ -148,7 +148,8 @@ template<bool Is_store_A,
     int GROUP_K,
     int SIZE_K,
     typename Element, 
-    typename ElementAccum = int32_t>                                                                                                            
+    typename ElementAccum = int32_t,
+    int N_LOOP_NUM = 4>                                                                                                            
 __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
     const Element* input_ptr, 
     const Element* weight_ptr, 
@@ -173,16 +174,14 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
     int sorted_token_lens,
     const int32_t expert_id,
     const int bidx,
-    float weight_dot_a_scale[WARP_M / 16][4],
-    float b_scale[4][(WARP_N / 16) ],
-    float tmp[4][WARP_M / 16][4][WARP_N / 16],
     uint32_t real_topk
 
     ) {
 
-        constexpr int n_loop_num = 4;
+        constexpr int n_loop_num = N_LOOP_NUM;
         
-    const int size_k = SIZE_K;
+    const int size_k = (SIZE_K == 0) ? seqlen_A_stride : SIZE_K;
+    const int k_loop_count = size_k / 128;
 
     int lane_id = threadIdx.x & 63;
     int row_id = lane_id % 16;
@@ -275,7 +274,7 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
         }
     }
 
-for(kloop  ;kloop < SIZE_K / 128 ;kloop++){
+for(kloop  ;kloop < k_loop_count ;kloop++){
 
     int k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (128 / 2) * size_n;
     
@@ -534,7 +533,7 @@ k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (WARP_K * 2 / 2) * siz
 }
 
     n_loop--;   
-    if(kloop <  (SIZE_K / 128)-1 ) {
+    if(kloop <  k_loop_count - 1 ) {
 
         kloop++;
         k_start = warp_k_id * (WARP_K ) + kloop * (128);
@@ -574,7 +573,7 @@ k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (WARP_K * 2 / 2) * siz
 
     vmcnt_only_wait(  ( WARP_N / 32 ) + (2 * (WARP_M / MFMA_M) * (WARP_K / READ_K)) );
 
-if(kloop == (SIZE_K / 128)-1 ){
+if(kloop == k_loop_count - 1 ){
     vmcnt_wait(  ( WARP_N / 32 ) );
 }
 
@@ -630,7 +629,7 @@ __builtin_amdgcn_sched_barrier(0);
 
     vmcnt_wait(2 * (WARP_M / MFMA_M) * (WARP_K / READ_K));
 
-    if(kloop == (SIZE_K / 128)-1 ){
+    if(kloop == k_loop_count - 1 ){
         vmcnt_wait(  0 );
     }
     
@@ -695,31 +694,6 @@ else if constexpr (STAGE == 1){
 }
 
 }
-
-            #pragma unroll
-            for(int n_loop = 0;n_loop < n_loop_num;n_loop++)
-            {
-                #pragma unroll
-                for(int min_tile_m =0 ; min_tile_m < (WARP_M / MFMA_M) ; min_tile_m ++){
-                    #pragma unroll
-                    for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
-                    #pragma unroll
-                    for(int it =0; it < 2 ;it++){
-                    
-                        const int tile_idx = min_tile_m * (WARP_N / MFMA_N) + min_tile_n * 2 + it;
-                        #pragma unroll
-                        for(int reg_id =0; reg_id < 4 ; reg_id ++){
-                            tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + it] = (C_reg[n_loop][tile_idx][reg_id] / 16) * weight_dot_a_scale[min_tile_m][reg_id] * b_scale[n_loop][min_tile_n * 2 + it];
-
-                        }
-                        
-                    }
-                    
-                    }
-                }
-            }
- 
-
     }
 
 template<
@@ -735,7 +709,8 @@ template<
   int GROUP_N,
   int GROUP_K,
   int STAGES,
-  bool mul_topk_weight>
+  bool mul_topk_weight,
+  int N_LOOP_NUM = 4>
 __global__ void __launch_bounds__(512,1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PREFILL_UP(
   const Element* __restrict__ input,
   const Element* __restrict__ qweight,
@@ -829,7 +804,7 @@ __global__ void __launch_bounds__(512,1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PR
 
   
 
-  constexpr  int  n_loop_num = 4;
+  constexpr  int  n_loop_num = N_LOOP_NUM;
 
   const uint64_t qweight_offset = expert_offset + bidy * 32 * BLOCK_SIZE_N * n_loop_num  ;
   const uint32_t output_offset = bidy * BLOCK_SIZE_N * n_loop_num ;
@@ -918,57 +893,13 @@ constexpr int store_size = WARP_M  / 4;
     __builtin_amdgcn_sched_barrier(0);
       
 
-      float tmp[n_loop_num][WARP_M / mfma_m][4][WARP_N / mfma_n];
-      if(size_k == 7168){
-        constexpr int SIZE_K = 7168;
-        gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K,  Element , scalar_t>
-        (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, block_in_expert, weight_dot_a_scale,b_scale, tmp , real_topk);
-      }
-      else if(size_k == 6144){
-        constexpr int SIZE_K = 6144;
-        gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K, Element , scalar_t>
-        (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, block_in_expert, weight_dot_a_scale,b_scale, tmp , real_topk);
-      
-      }
-      else if(size_k == 2048){
-        constexpr int SIZE_K = 2048;
-        gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K, Element , scalar_t>
-        (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, block_in_expert, weight_dot_a_scale,b_scale, tmp , real_topk);
-      
-      }
+      constexpr int SIZE_K = 0;
+      gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K, Element, scalar_t, N_LOOP_NUM>
+      (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, block_in_expert, real_topk);
     __builtin_amdgcn_sched_barrier(0);
     
 
     
-
-  
-
-    scalar_t value[n_loop_num][WARP_M / mfma_m][4][WARP_N / mfma_n];
-    #pragma unroll
-    for(int n_loop =0 ;n_loop < n_loop_num ; n_loop++){
-
-      #pragma unroll
-      for(int min_tile_m =0 ; min_tile_m < (WARP_M / mfma_m) ; min_tile_m ++){
-          #pragma unroll
-          for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
-            #pragma unroll
-            for(int i =0; i < 2 ;i++){
-            
-              const int tile_idx = min_tile_m * (WARP_N / mfma_n) + min_tile_n * 2 + i;
-              #pragma unroll
-              for(int reg_id =0; reg_id < 4 ; reg_id ++){
-
-                value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + i] =  b32_to_b16<scalar_t>(tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + i]);
-              }
-                
-            }
-            
-          }
-
-      }
-    }
-
-  
 
   
 
@@ -987,7 +918,18 @@ constexpr int store_size = WARP_M  / 4;
                       bool valid_store = direct_masked ? (sorted_token_ids_element_store[it] < valid_m) : (sorted_token_ids_element_store[it] < size_m * top_k);
                       if(valid_store){
                       
-                        *( vec_element_2<scalar_t>*)(&g_output[  sorted_token_ids_element_store[it] * size_n + index  ] )= *( vec_element_2<scalar_t>*)(&value[n_loop][min_tile_m][reg_id][min_tile_n * 2 ]);
+                        const int tile_idx = min_tile_m * (WARP_N / mfma_n) + min_tile_n * 2;
+                        scalar_t store_pair[2];
+                        #pragma unroll
+                        for (int pair_id = 0; pair_id < 2; pair_id++) {
+                          const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+                          const float scaled = static_cast<float>(acc) *
+                                               weight_dot_a_scale[min_tile_m][reg_id] *
+                                               b_scale[n_loop][min_tile_n * 2 + pair_id];
+                          store_pair[pair_id] = b32_to_b16<scalar_t>(scaled);
+                        }
+                        *(vec_element_2<scalar_t>*)(&g_output[sorted_token_ids_element_store[it] * size_n + index]) =
+                            *(vec_element_2<scalar_t>*)(&store_pair[0]);
                       }
                 }
           }
@@ -1052,20 +994,20 @@ void launch_moe_w4a8_first_stage_prefill(const  GemmParams_w4a8<T,T_hidden>& par
 
 }
 
-template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden>
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM>
 void launch_moe_w4a8_first_stage_prefill_masked_direct(const GemmParams_w4a8<T,T_hidden>& params) {
     const int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
     const bool mul_topk_weight = true;
     constexpr int GROUP_N = 1;
     constexpr int GROUP_K = 1;
-    constexpr int n_loop_num = 4;
+    constexpr int n_loop_num = N_LOOP_NUM;
     dim3 blockDim(WARP_NUM * 64, 1, 1);
     dim3 gridDim(1, DIVIDE(params.size_n, BLOCK_SIZE_N * n_loop_num), params.num_tokens_post_pad * params.sorted_token_lens);
     const int shared_mem_size = BLOCK_SIZE_M * WARP_K * 2;
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
 
     MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PREFILL_UP<T_hidden,char, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
-    GROUP_N, GROUP_K, STAGES, mul_topk_weight><<<gridDim, blockDim, shared_mem_size, stream>>>(
+    GROUP_N, GROUP_K, STAGES, mul_topk_weight, N_LOOP_NUM><<<gridDim, blockDim, shared_mem_size, stream>>>(
     params.ptr_A,
     params.ptr_B0,
     params.ptr_C,
@@ -1087,6 +1029,9 @@ void launch_moe_w4a8_first_stage_prefill_masked_direct(const GemmParams_w4a8<T,T
     params.top_k,
     params.real_topk);
 }
+
+#include "aiter_w4a8/w4a8_nwave_bm128_bn512.h"
+#include "aiter_w4a8/w4a8_bk64_prefill.h"
 
 namespace deepgemm {
 
@@ -1132,7 +1077,13 @@ void launch_aiter_prefill(
     const torch::Tensor& sorted_token_ids,
     const torch::Tensor& expert_ids,
     const torch::Tensor& num_tokens_post_pad,
-    bool direct_masked) {
+    bool direct_masked,
+    bool use_nwave_bm128_bn512,
+    bool use_bk64_n160,
+    bool use_bk64_pipe,
+    bool use_bk64_pipe_nloop1,
+    bool use_bk64_n160_nloop1,
+    bool use_bk64_n160_nloop2) {
   const int experts = input.size(0);
   const int size_m = input.size(1);
   const int size_k = input.size(2);
@@ -1158,13 +1109,27 @@ void launch_aiter_prefill(
       b_scale.stride(0),
       b_scale.stride(1),
       b_scale.stride(2),
-      direct_masked ? DIVIDE(size_m, kAiterBlockM) : sorted_token_ids.numel(),
+      direct_masked ? DIVIDE(size_m, (use_bk64_n160 || use_bk64_pipe || use_bk64_pipe_nloop1 || use_bk64_n160_nloop1 || use_bk64_n160_nloop2) ? 128 : kAiterBlockM) : sorted_token_ids.numel(),
       1,
       1,
       true);
 
   if (direct_masked) {
-    launch_moe_w4a8_first_stage_prefill_masked_direct<64, 128, 64, 64, 32, 64, 2>(params);
+    if (use_bk64_pipe) {
+      launch_moe_w4a8_bk64_prefill_masked_direct<128, 128, 64, 128, 32, 64, char, scalar_t, 2>(params);
+    } else if (use_bk64_pipe_nloop1) {
+      launch_moe_w4a8_bk64_prefill_masked_direct<128, 128, 64, 128, 32, 64, char, scalar_t, 1>(params);
+    } else if (use_bk64_n160_nloop1) {
+      launch_moe_w4a8_first_stage_prefill_masked_direct<128, 128, 64, 128, 32, 64, 2, char, scalar_t, 1>(params);
+    } else if (use_bk64_n160_nloop2) {
+      launch_moe_w4a8_first_stage_prefill_masked_direct<128, 128, 64, 128, 32, 64, 2, char, scalar_t, 2>(params);
+    } else if (use_bk64_n160) {
+      launch_moe_w4a8_first_stage_prefill_masked_direct<128, 128, 64, 128, 32, 64, 2>(params);
+    } else if (use_nwave_bm128_bn512) {
+      launch_moe_w4a8_nwave_bm128_bn512_masked_direct(params);
+    } else {
+      launch_moe_w4a8_first_stage_prefill_masked_direct<64, 128, 64, 64, 32, 64, 2>(params);
+    }
   } else {
     launch_moe_w4a8_first_stage_prefill<64, 128, 64, 64, 32, 64, 2>(params);
   }
@@ -1182,6 +1147,43 @@ void launch_m_grouped_w4a8_aiter_fastpath(
   const int blocks_per_expert = DIVIDE(size_m, kAiterBlockM);
   const int total_blocks = experts * blocks_per_expert;
   const bool direct_masked = std::getenv("DG_W4A8_COMPAT") == nullptr;
+  const bool use_nwave_bm128_bn512 =
+      direct_masked && std::getenv("DG_W4A8_NWAVE_FORCE") != nullptr &&
+      output.scalar_type() == at::ScalarType::BFloat16 &&
+      output.size(2) % 512 == 0 &&
+      (input.size(2) == 2048 || input.size(2) == 3072 ||
+       input.size(2) == 4096 || input.size(2) == 6144 ||
+       input.size(2) == 7168);
+  const bool use_bk64_n160 =
+      direct_masked && std::getenv("DG_W4A8_BK64_N160_FORCE") != nullptr &&
+      output.size(2) % 512 == 0 &&
+      (input.size(2) == 2048 || input.size(2) == 3072 ||
+       input.size(2) == 4096 || input.size(2) == 6144 ||
+       input.size(2) == 7168);
+  const bool use_bk64_pipe =
+      direct_masked && std::getenv("DG_W4A8_BK64_PIPE_FORCE") != nullptr &&
+      output.size(2) % 256 == 0 &&
+      (input.size(2) == 2048 || input.size(2) == 3072 ||
+       input.size(2) == 4096 || input.size(2) == 6144 ||
+       input.size(2) == 7168);
+  const bool use_bk64_pipe_nloop1 =
+      direct_masked && std::getenv("DG_W4A8_BK64_PIPE_NLOOP1_FORCE") != nullptr &&
+      output.size(2) % 128 == 0 &&
+      (input.size(2) == 2048 || input.size(2) == 3072 ||
+       input.size(2) == 4096 || input.size(2) == 6144 ||
+       input.size(2) == 7168);
+  const bool use_bk64_n160_nloop1 =
+      direct_masked && std::getenv("DG_W4A8_BK64_N160_NLOOP1_FORCE") != nullptr &&
+      output.size(2) % 512 == 0 &&
+      (input.size(2) == 2048 || input.size(2) == 3072 ||
+       input.size(2) == 4096 || input.size(2) == 6144 ||
+       input.size(2) == 7168);
+  const bool use_bk64_n160_nloop2 =
+      direct_masked && std::getenv("DG_W4A8_BK64_N160_NLOOP2_FORCE") != nullptr &&
+      output.size(2) % 512 == 0 &&
+      (input.size(2) == 2048 || input.size(2) == 3072 ||
+       input.size(2) == 4096 || input.size(2) == 6144 ||
+       input.size(2) == 7168);
   auto int_opts = masked_m.options().dtype(torch::kInt32);
   torch::Tensor sorted_token_ids;
   torch::Tensor expert_ids;
@@ -1210,11 +1212,15 @@ void launch_m_grouped_w4a8_aiter_fastpath(
   if (output.scalar_type() == at::ScalarType::BFloat16) {
     launch_aiter_prefill<bhalf_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        sorted_token_ids, expert_ids, num_tokens_post_pad, direct_masked);
+        sorted_token_ids, expert_ids, num_tokens_post_pad, direct_masked,
+        use_nwave_bm128_bn512, use_bk64_n160, use_bk64_pipe, use_bk64_pipe_nloop1, use_bk64_n160_nloop1,
+        use_bk64_n160_nloop2);
   } else if (output.scalar_type() == at::ScalarType::Half) {
     launch_aiter_prefill<half_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        sorted_token_ids, expert_ids, num_tokens_post_pad, direct_masked);
+        sorted_token_ids, expert_ids, num_tokens_post_pad, direct_masked,
+        use_nwave_bm128_bn512, use_bk64_n160, use_bk64_pipe, use_bk64_pipe_nloop1, use_bk64_n160_nloop1,
+        use_bk64_n160_nloop2);
   } else {
     TORCH_CHECK(false, "AITER W4A8 fastpath supports fp16/bf16 output only");
   }
