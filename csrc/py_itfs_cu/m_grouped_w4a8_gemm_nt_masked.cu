@@ -738,13 +738,16 @@ __global__ void __launch_bounds__(512,1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PR
   const int bidy = blockIdx.y;
   const int bidz = blockIdx.x;
   const bool direct_masked = sorted_token_ids == nullptr;
-  const int blocks_per_expert = direct_masked ? sorted_token_lens : 0;
+  const int32_t* masked_m = expert_ids;
+  const int direct_blocks_per_expert = sorted_token_lens;
+  const int blocks_per_expert = direct_masked ? direct_blocks_per_expert : 0;
   const int expert_id = direct_masked ? (bidx / blocks_per_expert) : expert_ids[bidx];
   const int block_in_expert = direct_masked ? (bidx - expert_id * blocks_per_expert) : bidx;
-  const int valid_m = direct_masked ? expert_ids[expert_id] : 0;
+  const int block_m_base = direct_masked ? block_in_expert * BLOCK_SIZE_M : 0;
+  const int valid_m = direct_masked ? masked_m[expert_id] : 0;
 
   if (direct_masked) {
-    if (block_in_expert * BLOCK_SIZE_M >= valid_m) return;
+    if (block_m_base >= valid_m) return;
   } else {
     if (sorted_token_ids[bidx * BLOCK_SIZE_M] >= size_m*top_k || bidx * BLOCK_SIZE_M >= num_tokens_post_pad[0]) return;
   }
@@ -792,7 +795,7 @@ __global__ void __launch_bounds__(512,1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PR
   #pragma unroll
   for(int idx = 0; idx < WARP_M / mfma_m; idx++){
     for(int i = 0 ;i< 4;i++){
-      int row = block_in_expert * BLOCK_SIZE_M + idx * mfma_m + col_id + i * 4;
+      int row = block_m_base + idx * mfma_m + col_id + i * 4;
       int32_t sorted_token_ids_element = direct_masked ? row : sorted_token_ids[std::min(bidx * BLOCK_SIZE_M+ idx * mfma_m + col_id + i * 4, int(sorted_token_lens - 1))];
 
       int token_index_safe = direct_masked ? std::min(row, valid_m - 1) : std::min((uint32_t)sorted_token_ids_element, (size_m  - 1) * top_k);
@@ -850,7 +853,7 @@ constexpr int store_size = WARP_M  / 4;
     int m_idx = min_tile_m * 16 + i * 4 + col_id ;
     int it =  m_idx / 4;
 
-    sorted_token_ids_element_store[it] = direct_masked ? (block_in_expert * BLOCK_SIZE_M + m_idx) : sorted_token_ids[bidx * BLOCK_SIZE_M+m_idx];
+    sorted_token_ids_element_store[it] = direct_masked ? (block_m_base + m_idx) : sorted_token_ids[bidx * BLOCK_SIZE_M+m_idx];
 
   }
   }
@@ -903,6 +906,8 @@ constexpr int store_size = WARP_M  / 4;
 
   
 
+    const bool full_direct_block = direct_masked && (block_m_base + BLOCK_SIZE_M <= valid_m);
+
     #pragma unroll
     for(int n_loop=0;n_loop < n_loop_num;n_loop++){
       #pragma unroll
@@ -912,26 +917,43 @@ constexpr int store_size = WARP_M  / 4;
           #pragma unroll
           for(int min_tile_n = 0; min_tile_n < (WARP_N / 32) ; min_tile_n ++ ){
               int index =  row_id * 2 + min_tile_n * 32   + warp_id * WARP_N + BLOCK_SIZE_N* n_loop;
+              const int tile_idx = min_tile_m * (WARP_N / mfma_n) + min_tile_n * 2;
+              if (full_direct_block) {
                 #pragma unroll
                 for(int reg_id =0; reg_id < 4 ; reg_id ++){
-                      int it = (min_tile_m * 16 + reg_id * 4 + col_id) / 4;
-                      bool valid_store = direct_masked ? (sorted_token_ids_element_store[it] < valid_m) : (sorted_token_ids_element_store[it] < size_m * top_k);
-                      if(valid_store){
-                      
-                        const int tile_idx = min_tile_m * (WARP_N / mfma_n) + min_tile_n * 2;
-                        scalar_t store_pair[2];
-                        #pragma unroll
-                        for (int pair_id = 0; pair_id < 2; pair_id++) {
-                          const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
-                          const float scaled = static_cast<float>(acc) *
-                                               weight_dot_a_scale[min_tile_m][reg_id] *
-                                               b_scale[n_loop][min_tile_n * 2 + pair_id];
-                          store_pair[pair_id] = b32_to_b16<scalar_t>(scaled);
-                        }
-                        *(vec_element_2<scalar_t>*)(&g_output[sorted_token_ids_element_store[it] * size_n + index]) =
-                            *(vec_element_2<scalar_t>*)(&store_pair[0]);
-                      }
+                  int it = (min_tile_m * 16 + reg_id * 4 + col_id) / 4;
+                  scalar_t store_pair[2];
+                  #pragma unroll
+                  for (int pair_id = 0; pair_id < 2; pair_id++) {
+                    const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+                    const float scaled = static_cast<float>(acc) *
+                                         weight_dot_a_scale[min_tile_m][reg_id] *
+                                         b_scale[n_loop][min_tile_n * 2 + pair_id];
+                    store_pair[pair_id] = b32_to_b16<scalar_t>(scaled);
+                  }
+                  *(vec_element_2<scalar_t>*)(&g_output[sorted_token_ids_element_store[it] * size_n + index]) =
+                      *(vec_element_2<scalar_t>*)(&store_pair[0]);
                 }
+              } else {
+                #pragma unroll
+                for(int reg_id =0; reg_id < 4 ; reg_id ++){
+                  int it = (min_tile_m * 16 + reg_id * 4 + col_id) / 4;
+                  bool valid_store = direct_masked ? (sorted_token_ids_element_store[it] < valid_m) : (sorted_token_ids_element_store[it] < size_m * top_k);
+                  if(valid_store){
+                    scalar_t store_pair[2];
+                    #pragma unroll
+                    for (int pair_id = 0; pair_id < 2; pair_id++) {
+                      const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+                      const float scaled = static_cast<float>(acc) *
+                                           weight_dot_a_scale[min_tile_m][reg_id] *
+                                           b_scale[n_loop][min_tile_n * 2 + pair_id];
+                      store_pair[pair_id] = b32_to_b16<scalar_t>(scaled);
+                    }
+                    *(vec_element_2<scalar_t>*)(&g_output[sorted_token_ids_element_store[it] * size_n + index]) =
+                        *(vec_element_2<scalar_t>*)(&store_pair[0]);
+                  }
+                }
+              }
           }
           
               
@@ -1144,9 +1166,9 @@ void launch_m_grouped_w4a8_aiter_fastpath(
     torch::Tensor masked_m) {
   const int experts = input.size(0);
   const int size_m = input.size(1);
+  const bool direct_masked = std::getenv("DG_W4A8_COMPAT") == nullptr;
   const int blocks_per_expert = DIVIDE(size_m, kAiterBlockM);
   const int total_blocks = experts * blocks_per_expert;
-  const bool direct_masked = std::getenv("DG_W4A8_COMPAT") == nullptr;
   const bool use_nwave_bm128_bn512 =
       direct_masked && std::getenv("DG_W4A8_NWAVE_FORCE") != nullptr &&
       output.scalar_type() == at::ScalarType::BFloat16 &&

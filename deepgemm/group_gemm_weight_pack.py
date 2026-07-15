@@ -302,3 +302,87 @@ pack_fp8_masked_weight = marlin_fp8_masked_weight
 
 pack_w8a8_gfx936_weight_to_w6 = pack_i8_contiguous_weight_gfx936_w6
 pack_int8_weight_enk_to_w6_gfx936_pack_permute = pack_i8_contiguous_weight_gfx936_w6
+
+
+def pack_w4a8_weight_k_contiguous(weight_u4: torch.Tensor) -> torch.Tensor:
+    if weight_u4.dim() != 3:
+        raise ValueError(f"weight_u4 must be [E,N,K], got shape {tuple(weight_u4.shape)}")
+    experts, n, k = weight_u4.shape
+    if k % 2 != 0:
+        raise ValueError(f"K must be divisible by 2 for W4 packing, got {k}")
+    weight_u4 = weight_u4.to(torch.uint8) & 0x0F
+    weight_u4 = weight_u4.view(experts, n, k // 2, 2)
+    return ((weight_u4[..., 0] << 4) | weight_u4[..., 1]).to(torch.int8)
+
+
+def repack_w4a8_weight_contiguous_to_blocked(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
+    if packed_k_contiguous.dim() != 3:
+        raise ValueError(
+            f"packed_k_contiguous must be [E,N,K/2], got shape {tuple(packed_k_contiguous.shape)}"
+        )
+    experts, n, k_half = packed_k_contiguous.shape
+    if k_half % 4 != 0:
+        raise ValueError(f"K/2 must be divisible by 4 for W4A8 blocked packing, got {k_half}")
+    weight_u8 = packed_k_contiguous.to(torch.uint8)
+    weight_0 = (weight_u8 >> 4) & 0x0F
+    weight_1 = weight_u8 & 0x0F
+    weight_unpacked = torch.stack([weight_0, weight_1], dim=-1).view(experts, n, -1)
+    tile_view = weight_unpacked.view(*weight_unpacked.shape[:-1], -1, 8)
+    weight_low = tile_view[..., :4].reshape(*weight_unpacked.shape[:-1], -1)
+    weight_high = tile_view[..., 4:].reshape(*weight_unpacked.shape[:-1], -1)
+    return ((weight_low << 4) | weight_high).to(torch.int8)
+
+
+def w4a8_moe_layout_shuffle_gemm1(weight: torch.Tensor) -> torch.Tensor:
+    return _w4a8_moe_layout_shuffle(weight)
+
+
+def _w4a8_moe_layout_shuffle(weight: torch.Tensor) -> torch.Tensor:
+    if weight.dim() != 2:
+        raise ValueError(f"weight must be [N,K/2] blocked W4 bytes, got shape {tuple(weight.shape)}")
+    full_weight = weight.T
+    k_tile = 32
+    n_tile = 256
+    size_k, size_n = full_weight.shape
+    if size_k % k_tile != 0 or size_n % n_tile != 0:
+        raise ValueError(
+            f"transposed weight shape [K/2,N]=[{size_k},{size_n}] must satisfy "
+            f"K/2%{k_tile}==0 and N%{n_tile}==0"
+        )
+    full_weight = full_weight.reshape(size_k // k_tile, k_tile, size_n // n_tile, n_tile)
+    full_weight = full_weight.permute(0, 2, 3, 1).contiguous()
+    full_weight = full_weight.reshape(
+        size_k // k_tile,
+        size_n // n_tile,
+        n_tile // 32,
+        32,
+        k_tile // 8,
+        8,
+    )
+    return full_weight.permute(0, 1, 2, 4, 3, 5).contiguous()
+
+
+def pack_w4a8_moe_hipc_weight_from_unpacked(weight_u4: torch.Tensor) -> torch.Tensor:
+    packed = pack_w4a8_weight_k_contiguous(weight_u4)
+    return pack_w4a8_moe_hipc_weight(packed)
+
+
+def pack_w4a8_moe_hipc_weight(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
+    """Pack framework W4A8 weights for the HIPC masked GEMM path.
+
+    Args:
+        packed_k_contiguous: int8 tensor shaped [E, N, K/2]. Each byte stores
+            two unsigned int4 values in normal K order: byte0=(w0,w1),
+            byte1=(w2,w3), ...
+    """
+    if packed_k_contiguous.element_size() != 1:
+        raise ValueError("packed_k_contiguous must be an 8-bit tensor")
+    if packed_k_contiguous.dim() != 3:
+        raise ValueError(
+            f"packed_k_contiguous must be [E,N,K/2], got shape {tuple(packed_k_contiguous.shape)}"
+        )
+    blocked = repack_w4a8_weight_contiguous_to_blocked(packed_k_contiguous)
+    return torch.stack(
+        [w4a8_moe_layout_shuffle_gemm1(blocked[i]) for i in range(packed_k_contiguous.size(0))],
+        dim=0,
+    ).contiguous()
