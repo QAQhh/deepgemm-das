@@ -38,6 +38,7 @@ from .group_gemm_weight_pack import (
     pack_i8_masked_weight,
     pack_int8_weight_enk_to_w6_gfx936_pack_permute,
     pack_w8a8_gfx936_weight_to_w6,
+    pack_w4a8_moe_hipc_weight,
 )
 from .moe_marlin_prefill import (
     assert_moe_prefill_down_fp8_shapes,
