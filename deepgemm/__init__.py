@@ -44,7 +44,7 @@ from .moe_marlin_prefill import (
     assert_moe_prefill_down_fp8_shapes,
     moe_w8a8_marlin_prefill_down_fp8,
 )
-from .m_group_gemm_nt_masked import m_grouped_w4a8_gemm_nt_masked, m_grouped_fp8_gemm_nt_masked_asm, \
+from .m_group_gemm_nt_masked import m_grouped_w4a8_gemm_nt_masked, m_grouped_w4a8_gemm_nt_masked_hipc, m_grouped_fp8_gemm_nt_masked_asm, \
       m_grouped_w8a8_gemm_nt_masked, m_grouped_i8_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_gfx936, m_grouped_w8a8_gemm_nt_masked_gfx936_pack_permute, m_grouped_bf16_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_impl, m_grouped_fp8_gemm_nt_masked_impl
 from .mqa_logits import mqa_logits, get_paged_mqa_logits_metadata, paged_mqa_logits
 from .gemm import fp8_gemm
@@ -62,6 +62,7 @@ if os.environ.get("DEEPGEMM_BUILD_ONLY_W8A16") == "1" or not hasattr(op, "fp8_ei
         m_grouped_fp8_gemm_nt_masked_asm,
         m_grouped_fp8_gemm_nt_masked_impl,
         m_grouped_w4a8_gemm_nt_masked,
+        m_grouped_w4a8_gemm_nt_masked_hipc,
         m_grouped_w8a8_gemm_nt_masked,
         m_grouped_i8_gemm_nt_masked,
         m_grouped_w8a8_gemm_nt_masked_impl,
@@ -83,7 +84,7 @@ else:
         assert_moe_prefill_down_fp8_shapes,
         moe_w8a8_marlin_prefill_down_fp8,
     )
-    from .m_group_gemm_nt_masked import m_grouped_w4a8_gemm_nt_masked, m_grouped_fp8_gemm_nt_masked_asm, \
+    from .m_group_gemm_nt_masked import m_grouped_w4a8_gemm_nt_masked, m_grouped_w4a8_gemm_nt_masked_hipc, m_grouped_fp8_gemm_nt_masked_asm, \
           m_grouped_w8a8_gemm_nt_masked, m_grouped_i8_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_gfx936, m_grouped_w8a8_gemm_nt_masked_gfx936_pack_permute, m_grouped_bf16_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_impl, m_grouped_fp8_gemm_nt_masked_impl
     from .mqa_logits import mqa_logits, get_paged_mqa_logits_metadata, paged_mqa_logits
     from .gemm import fp8_gemm

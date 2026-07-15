@@ -107,6 +107,22 @@ def m_grouped_w4a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
     return output
 
 
+def m_grouped_w4a8_gemm_nt_masked_hipc(a: tuple[torch.Tensor, torch.Tensor],
+                                       b: tuple[torch.Tensor, torch.Tensor],
+                                       d: torch.Tensor,
+                                       masked_m: torch.Tensor,
+                                       expected_m_per_group: int,
+                                       config: Optional[Dict[str, Any]] = {"MODE": 1002,}) -> torch.Tensor:
+
+    mode = config['MODE']
+    input, a_scale = a
+    b_qweight, b_scale = b
+    output = d
+    op.m_grouped_marlin_w4a8_gemm_nt_masked_hipc(input, b_qweight, output, a_scale, b_scale,
+                                             masked_m, expected_m_per_group, mode)
+    return output
+
+
 def m_grouped_fp8_gemm_nt_masked_asm(a: tuple[torch.Tensor, torch.Tensor],
                                   b: tuple[torch.Tensor, torch.Tensor],
                                   d: torch.Tensor,
