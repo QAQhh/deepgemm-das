@@ -75,9 +75,15 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   size_t localWorkSize[3] = {BLOCKDIM, 1, 1};
   size_t globalWorkSize[3] = {1, 1, 1};
   auto need_size_m = std::min(size_m, static_cast<int>(expected_m_per_group * 1.3));
-  globalWorkSize[0] = DIVIDE(need_size_m, BLOCKN);
-  globalWorkSize[1] = DIVIDE(size_n, BLOCKM);
-  globalWorkSize[2] = experts_num;
+  (void)need_size_m;
+
+  int device;
+  hipDeviceProp_t device_properties;
+  HIP_CALL(hipGetDevice(&device));
+  HIP_CALL(hipGetDeviceProperties(&device_properties, device));
+  globalWorkSize[0] = (BLOCKN == 64 ? 128 : device_properties.multiProcessorCount);
+  globalWorkSize[1] = 1;
+  globalWorkSize[2] = 1;
 
   unsigned int problemNumGroupTiles0 = globalWorkSize[0];
   unsigned int problemNumGroupTiles1 = globalWorkSize[1];
@@ -132,21 +138,18 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   size_t argsSize = sizeof(hipFunctionArgs);
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  char funcName[1024], funcName_alt[1024], w8a8_groupgemm_co_file[1024];
+  char funcName[1024], w8a8_groupgemm_co_file[1024];
   memset(funcName, 0x0, sizeof(funcName));
-  memset(funcName_alt, 0x0, sizeof(funcName_alt));
   memset(w8a8_groupgemm_co_file, 0x0, sizeof(w8a8_groupgemm_co_file));
   
   if (output.scalar_type() == at::ScalarType::BFloat16) {
-    // Primary: gfx936/gfx92a-class hsaco naming; fallback: newer-arch / legacy asm export name.
-    sprintf(funcName, "DEEPGEMM_W8A8_I8_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
-    sprintf(funcName_alt, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
+    sprintf(funcName, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
     sprintf(w8a8_groupgemm_co_file, "deepgemm_groupgemm_masked_w8a8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
   } else {
     TORCH_CHECK(false, "moe_groupgemm_w8a8 only supports outputType in [BFloat16]");
   }
 
-  static AiterAsmKernel moe_groupgemm_marlin_w8a8(funcName, w8a8_groupgemm_co_file, funcName_alt);
+  static AiterAsmKernel moe_groupgemm_marlin_w8a8(funcName, w8a8_groupgemm_co_file);
   moe_groupgemm_marlin_w8a8.launch_kernel_ext({
     &hipFunctionArgs,
     &argsSize,
