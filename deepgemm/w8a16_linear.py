@@ -8,7 +8,6 @@ from typing import Any, Dict, Optional
 import torch
 
 from . import op
-from .print_size import PRINT_SIZE_ENABLED, print_w8a16_linear_size
 
 
 _DEFAULT_CONFIG: Dict[str, int] = {
@@ -162,72 +161,12 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
         }
     )
     if size_n <= 2048 and size_k >= 4096 and 10 <= size_m <= 16:
-        config["SPLITK"] = 8
+        config["KERNEL_TYPE"] = 2
     elif size_n > 2048 and size_k <= 2048 and size_m == 1:
         config.update(
             {
                 "NUM_K_WARPS": 2,
                 "N_PER_WARP": 32,
-                "K_PER_WARP": 256,
-                "NUM_N_WARPS": 2,
-                "SPLITK": 1,
-                "BLOCK_M": 16,
-                "KERNEL_TYPE": 0,
-            }
-        )
-    elif size_n == 9216 and size_k == 2048 and 2 <= size_m <= 4:
-        config.update(
-            {
-                "NUM_K_WARPS": 2,
-                "N_PER_WARP": 32,
-                "K_PER_WARP": 256,
-                "NUM_N_WARPS": 2,
-                "SPLITK": 1,
-                "BLOCK_M": 16,
-                "KERNEL_TYPE": 0,
-            }
-        )
-    elif size_n == 9216 and size_k == 2048 and 5 <= size_m <= 11:
-        config.update(
-            {
-                "NUM_K_WARPS": 2,
-                "N_PER_WARP": 32,
-                "K_PER_WARP": 256,
-                "NUM_N_WARPS": 2,
-                "SPLITK": 1,
-                "BLOCK_M": 16,
-                "KERNEL_TYPE": 0,
-            }
-        )
-    elif size_n == 9216 and size_k == 2048 and 12 <= size_m <= 16:
-        config.update(
-            {
-                "NUM_K_WARPS": 2,
-                "N_PER_WARP": 32,
-                "K_PER_WARP": 128,
-                "NUM_N_WARPS": 2,
-                "SPLITK": 1,
-                "BLOCK_M": 16,
-                "KERNEL_TYPE": 0,
-            }
-        )
-    elif size_n == 5120 and size_k == 2048 and 12 <= size_m <= 16:
-        config.update(
-            {
-                "NUM_K_WARPS": 4,
-                "N_PER_WARP": 32,
-                "K_PER_WARP": 64,
-                "NUM_N_WARPS": 2,
-                "SPLITK": 1,
-                "BLOCK_M": 16,
-                "KERNEL_TYPE": 0,
-            }
-        )
-    elif size_n == 9216 and size_k == 2048 and 17 <= size_m <= 24:
-        config.update(
-            {
-                "NUM_K_WARPS": 2,
-                "N_PER_WARP": 64,
                 "K_PER_WARP": 256,
                 "NUM_N_WARPS": 2,
                 "SPLITK": 1,
@@ -264,7 +203,7 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
     elif size_n > 2048 and size_k <= 2048 and size_m == 32:
         config.update(
             {
-                "NUM_K_WARPS": 2 if size_n == 9216 and size_k == 2048 else 4,
+                "NUM_K_WARPS": 4,
                 "N_PER_WARP": 64,
                 "K_PER_WARP": 256,
                 "NUM_N_WARPS": 2,
@@ -286,9 +225,9 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
     elif size_n <= 2048 and size_k >= 4096 and size_m == 32:
         config.update(
             {
-                "NUM_K_WARPS": 4,
+                "NUM_K_WARPS": 2,
                 "N_PER_WARP": 32,
-                "K_PER_WARP": 64,
+                "K_PER_WARP": 128,
                 "NUM_N_WARPS": 2,
             }
         )
@@ -346,6 +285,20 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
                 "KERNEL_TYPE": 1,
             }
         )
+    if (
+        size_m >= 512
+        or (size_m >= 256 and size_n <= 2048 and size_k >= 4096)
+        or (size_m >= 256 and size_n > 2048 and size_k <= 2048)
+        or (
+            _w8a16_cache_can_hold_dequant(size_n, size_k)
+            and size_m >= 18
+            and (
+                (size_n <= 2048 and size_k >= 4096)
+                or (size_n > 2048 and size_k <= 2048)
+            )
+        )
+    ):
+        config["KERNEL_TYPE"] = 2
     return config
 
 
@@ -428,9 +381,6 @@ def w8a16_linear(
         config = {**config, "BLOCK_M": 16}
     elif kernel_type == 1 and int(config.get("BLOCK_M", 0)) <= 0:
         config = {**config, "BLOCK_M": 32}
-
-    if PRINT_SIZE_ENABLED:
-        print_w8a16_linear_size("w8a16_linear", x_2d, weight, scale_1d, bias, config)
 
     x_compute = x_2d
 
