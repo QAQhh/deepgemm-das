@@ -84,9 +84,53 @@ INT8/FP8 group GEMM 的权重布局按算子路径区分：masked marlin 路径�
 
 历史底层接口说明：`deepgemm.op.*` 下部分旧接口仍保留，例如旧的 contiguous ASM 对比路径。这些接口可能使用不同的权重 layout，主要服务于历史兼容和测试验证；不建议框架侧直接依赖。
 
-### W4A8 HIPC weight shuffle 使用说明
+### W4A8 masked GEMM 状态说明
 
-`m_grouped_w4a8_gemm_nt_masked_hipc` 是 W4A8 masked GEMM 的 HIPC 增量接口。该接口不改变原有 ASM 接口 `m_grouped_w4a8_gemm_nt_masked` 的行为，框架侧可以按需单独接入 HIPC 路径。
+当前 DeepGEMM 中 W4A8 masked GEMM 同时保留两条 Python 对外接口：
+
+1. `m_grouped_w4a8_gemm_nt_masked`
+   - 原有 ASM 路径接口，保持历史行为不变；
+   - weight 使用 ASM/marlin2 layout；
+   - 适合继续兼容已经接入 ASM 路径的框架代码。
+
+2. `m_grouped_w4a8_gemm_nt_masked_hipc`
+   - 新增 HIPC 路径接口；
+   - weight 必须使用 HIPC 专用 layout；
+   - 适合框架侧按需增量接入和做 ASM/HIPC A/B 对比。
+
+两个接口的算子参数形式一致：
+
+    m_grouped_w4a8_gemm_nt_masked_xxx(
+        (a_q, a_scale),
+        (weight, w_scale),
+        out,
+        masked_m,
+        expected_m,
+    )
+
+其中 `masked_m` 是 `[E]` 的 int32 tensor，表示每个 expert 当前有效 token 数；`expected_m` 是框架侧传入的预期每 expert token 数。HIPC 当前仍按 `input.size(1)` 计算容量 block，并在 kernel 内通过 `masked_m[expert]` 跳过无效 block / tail row。
+
+#### ASM 接口调用方式
+
+ASM 接口使用原有 marlin2 权重 layout。框架侧如果已经在使用 `m_grouped_w4a8_gemm_nt_masked`，调用方式无需改变：
+
+    from deepgemm import m_grouped_w4a8_gemm_nt_masked
+
+    m_grouped_w4a8_gemm_nt_masked(
+        (a_q, a_scale),
+        (weight_marlin2, w_scale),
+        out,
+        masked_m,
+        expected_m,
+    )
+
+注意：ASM 权重 layout 和 HIPC 权重 layout 不相同，二者不能混用。
+
+ASM 性能/正确性测试脚本：
+
+    python3 op_test/test_deepgemm_masked_w4a8.py
+
+#### HIPC 接口调用方式
 
 HIPC 接口要求 weight 使用 HIPC 专用 layout。框架通常传入的是普通 K 连续 int4 打包权重：
 
@@ -102,10 +146,13 @@ HIPC 接口要求 weight 使用 HIPC 专用 layout。框架通常传入的是普
 
     hipc_weight = pack_w4a8_moe_hipc_weight(packed_weight)
 
-`pack_w4a8_moe_hipc_weight` 内部会完成两步：
+`pack_w4a8_moe_hipc_weight` 内部会完成完整的 HIPC weight layout 转换：
 
 1. 将普通 K 连续 int4 packed weight 重新整理为 HIPC blocked layout；
-2. 对每个 expert 做 HIPC weight shuffle，得到 HIPC kernel 需要的物理 layout。
+2. 按 HIPC dwordx4 写回路径要求做 N 维 even/odd 列重排；
+3. 对每个 expert 做 HIPC weight shuffle，得到 kernel 需要的最终物理 layout。
+
+框架侧只需要调用 `pack_w4a8_moe_hipc_weight` 这一个 API，不需要也不应该自己拆分 blocked、列重排或 shuffle 步骤。
 
 算子调用示例：
 
@@ -138,11 +185,15 @@ shape 约束：
 1. `packed_weight` 必须是 3D int8 tensor，shape 为 `[E, N, K / 2]`；
 2. `N` 需要是 256 的倍数；
 3. `K / 2` 需要是 32 的倍数，即 `K` 需要是 64 的倍数；
-4. HIPC shuffle 由 `pack_w4a8_moe_hipc_weight` 统一处理，用户不需要选择内部 layout。
+4. HIPC blocked、even/odd 列重排和 shuffle 由 `pack_w4a8_moe_hipc_weight` 统一处理，用户不需要选择或感知内部 layout。
 
-性能测试脚本：
+HIPC 性能/正确性测试脚本：
 
     python3 op_test/test_deepgemm_masked_w4a8_hipc.py 
+
+常用单 case 性能测试命令：
+
+    python3 op_test/test_deepgemm_masked_w4a8_hipc.py --single --e 16 --m 2048 --n 4096 --k 7168 --masked 2048 --expected 2048 --bench --no-verify
 
 ## 差异
 与官方DeepGemm仓库中的相比：

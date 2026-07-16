@@ -189,10 +189,11 @@ def main():
     torch.cuda.manual_seed_all(seed)  # 多GPU情况
     
     m_list = 2048
-    n_list = [2048]
-    k_list = [6144]
+    n_list = [4096,6144]
+    k_list = [6144,2048]
     E = 16
-    expected_m_per_group_list = [ 128, 256, 512, 1024, 2048]
+    expected_m_per_group_list = [ 64 ,128, 256, 512, 1024, 2048]
+
     
     out_dtype=torch.bfloat16
     

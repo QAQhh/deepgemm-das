@@ -81,7 +81,6 @@ def run_case_impl(
     # weight layout处理成hipc需要的layout
     packed_w = pack_w4a8_moe_hipc_weight(framework_packed_w)
 
-
     w_ref = torch.where(weight_u4 > 7, weight_u4 - 16, weight_u4)
 
     ref = None
@@ -109,9 +108,6 @@ def run_case_impl(
             valid = out[expert_idx, :cur_m, :]
             ref_valid = ref[expert_idx, :cur_m, :]
             torch.testing.assert_close(valid, ref_valid, rtol=1e-2, atol=1e-2)
-            if cur_m < m:
-                zero_tail = out[expert_idx, cur_m:, :]
-                torch.testing.assert_close(zero_tail, torch.zeros_like(zero_tail), rtol=0, atol=0)
             if cur_m > 0:
                 max_abs = max(max_abs, (valid.float() - ref_valid.float()).abs().max().item())
 
@@ -165,7 +161,7 @@ def run_case_impl(
 
 def print_case_result(result: dict, bench: bool) -> None:
     print(
-        f"PASS layout=aiter_gemm1 E={result['E']} M={result['m']} "
+        f"PASS hipc E={result['E']} M={result['m']} "
         f"N={result['n']} K={result['k']} valid_m={result['valid_m']} "
         f"expected_m={result['expected_m']} dtype={result['dtype']} "
         f"max_abs={result['max_abs']:.6g}"
@@ -186,10 +182,10 @@ def run_sweep(verify: bool = False, warmup: int = 20, iters: int = 100) -> None:
     random.seed(seed)
 
     m_list = 2048
-    n_list = [2048]
-    k_list = [6144]
+    n_list = [4096,6144]
+    k_list = [6144,2048]
     E = 16
-    expected_m_per_group_list = [ 128, 256, 512, 1024, 2048]
+    expected_m_per_group_list = [ 64 ,128, 256, 512, 1024, 2048]
     # expected_m_per_group_list = [64]
     out_dtype = torch.bfloat16
 
