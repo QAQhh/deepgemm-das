@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import torch
 import pandas as pd
 import random
@@ -8,8 +10,6 @@ from typing import Type
 from deepgemm import m_grouped_bf16_gemm_nt_masked
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin   # pyright: ignore[reportMissingImports]
 
-from vllm.platforms import current_platform
-device_name = current_platform.get_device_name().replace(" ", "_")
 num_cus= torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
@@ -75,7 +75,8 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
             expected_m_per_group,
             ), quantiles=None, return_mode="mean")*1000
     if(verify_precision):
-        if not (torch.allclose(inter_out_gemm[:,0:math.floor(expected_m_per_group * 0.7),:], gemm_out_cuda[:,0:math.floor(expected_m_per_group * 0.7),:], rtol=1e-2, atol=1e-2)):
+        correct = torch.allclose(inter_out_gemm[:,0:math.floor(expected_m_per_group * 0.7),:], gemm_out_cuda[:,0:math.floor(expected_m_per_group * 0.7),:], rtol=1e-2, atol=1e-2)
+        if not correct:
             print("error moe_groupgemm_w4a8 gemm1 精度检查不合格！！！")
             # torch.set_printoptions(profile="full") 
             print("rocblas:", inter_out_gemm)
@@ -102,8 +103,10 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
             # ftorch.close
         else:
             print("success moe_groupgemm_w4a8 gemm1 精度检查合格")
+        status = "PASS" if correct else "FAILED"
+        print(f"[{status}] deepgemm_masked_w16a16_bf16")
     
-    return asm_gemm_cost
+    return asm_gemm_cost, status if verify_precision else None
 
 def _deepgemm_masked_generate(m: int,
                              n: int,
@@ -164,6 +167,7 @@ def main():
 
     df_tflops = []
     df_bandwidth = []
+    df_status = []
 
     for expected_m_per_group in expected_m_per_group_list:
         for i in range(0,len(k_list),1):
@@ -195,7 +199,7 @@ def main():
 
             
             
-            asm_cost_gemm = deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_per_group)
+            asm_cost_gemm, status = deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_per_group)
             deepgemm_asm_costs.append(asm_cost_gemm)
             df_E.append(E)
             df_m.append(m_list)
@@ -218,9 +222,11 @@ def main():
 
             df_tflops.append(tflops_asm)
             df_bandwidth.append(bandwidth_asm)
+            df_status.append(status)
 
 
-    df = pd.DataFrame({'E':df_E, 'm':df_m,'n':df_n,'k':df_k,'expected_m':df_expected_m,'asm deepgemm 耗时(us)': deepgemm_asm_costs,'asm deepgemm TFlops':df_tflops,'asm deepgemm Bandwidth(GB/s)':df_bandwidth})
+    df = pd.DataFrame({'E':df_E, 'm':df_m,'n':df_n,'k':df_k,'expected_m':df_expected_m,'asm deepgemm latency(us)': deepgemm_asm_costs,'asm deepgemm TFlops':df_tflops,'asm deepgemm Bandwidth(GB/s)':df_bandwidth, 'status':df_status})
+    df.to_csv(Path(__file__).parent / "test_deepgemm_masked_w16a16_bf16.csv", index=False)
         # 将 DataFrame 写入 Excel 文件
     excel_name="DeepGEMM_masked_groupgemm_bf16.xlsx"
         

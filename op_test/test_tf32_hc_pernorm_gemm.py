@@ -11,6 +11,8 @@
 
 import random
 import sys
+from pathlib import Path
+import pandas as pd
 import torch
 from typing import Optional
 import deepgemm
@@ -66,16 +68,21 @@ def main():
     # print("final_s: ", final_s)
     # print("ref_s: ", ref_s)
     diff = calc_diff(final_s, ref_s)
+    s_max_diff = diff
     # assert diff < 1e-5, f'{m=}, {n=}, {k=}, {diff:.10f}'
     # print("b: ", b)
     # print("final_d: ", final_d)
     # print("ref_d: ", ref_d)
     diff = calc_diff(final_d, ref_d)
+    d_max_diff = diff
     # assert diff < 1e-3, f'{m=}, {n=}, {k=}, {diff:.10f}'
             # print(f' > Perf (m={m:5}, n={n:5}, k={k:5}, num_splits={(num_splits or 0):2}): '
             #       f'{t * 1e6:4.0f} us | '
             #           f'{2 * m * n * k / t / 1e12:4.0f} TFLOPS | '
             #           f'{count_bytes(a, b, d, s) / 1e9 / t:4.0f} GB/s')
+    pd.DataFrame([{"m": m, "n": n, "k": k, "num_splits": num_splits,
+                   "s_max_diff": s_max_diff, "d_max_diff": d_max_diff}]).to_csv(
+        Path(__file__).parent / "test_tf32_hc_pernorm_gemm.csv", index=False)
     print()
 
 

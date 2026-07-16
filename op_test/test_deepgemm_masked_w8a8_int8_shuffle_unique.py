@@ -1,3 +1,6 @@
+from pathlib import Path
+
+import pandas as pd
 import torch
 
 from deepgemm import m_grouped_i8_gemm_nt_masked, marlin_i8_masked_weight
@@ -14,6 +17,7 @@ SHUFFLE_UNIQUE = 1
 
 def run_masked_w8a8_int8_shuffle_unique():
     out_dtype = torch.bfloat16
+    rows = []
     for num_groups, m, expected_m_per_group, n, k in iter_masked_w8a8_int8_cases():
         hidden_states, weight, w_scale, masked_m, d = generate_m_grouped_masked_w8a8(
             m=m,
@@ -45,14 +49,28 @@ def run_masked_w8a8_int8_shuffle_unique():
         torch.cuda.synchronize()
 
         ok = check_w8a8_precision(ref_d, d, masked_m)
+        status = "PASS" if ok else "FAILED"
+        print(f"[{status}] W8A8 masked int8 shuffle_unique: M={m}, N={n}, K={k}")
+        rows.append({
+            "num_groups": num_groups,
+            "m": m,
+            "expected_m_per_group": expected_m_per_group,
+            "launch_expected_m_per_group": launch_expected_m_per_group,
+            "valid_m_total": int(masked_m.sum().item()),
+            "n": n,
+            "k": k,
+            "shuffle_unique": SHUFFLE_UNIQUE,
+            "status": status,
+        })
+        pd.DataFrame(rows).to_csv(Path(__file__).parent / "test_deepgemm_masked_w8a8_int8_shuffle_unique.csv", index=False)
         if not ok:
-            raise AssertionError(
-                f"W8A8 masked precision check failed: M={m}, N={n}, K={k}"
-            )
+            continue
         print(
             f"W8A8 masked int8 shuffle_unique passed: "
             f"M={m}, N={n}, K={k}, shuffle_unique={SHUFFLE_UNIQUE}"
         )
+    if any(row["status"] == "FAILED" for row in rows):
+        raise AssertionError("W8A8 masked shuffle_unique has failed cases")
 
 
 def test_m_grouped_gemm_masked_w8a8_shuffle_unique():

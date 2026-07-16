@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import random
 import time
+from pathlib import Path
 from typing import Optional, Tuple
 
+import pandas as pd
 import pytest
 import torch
 
@@ -20,6 +22,15 @@ except ImportError:
     HAS_TRITON = False
 
 DEVICE = "cuda"
+RESULTS = {"accuracy": [], "performance": []}
+
+
+def record_result(test_type, **row):
+    RESULTS[test_type].append(row)
+    if "status" in row:
+        print(f"[{row['status']}] {row}")
+    pd.DataFrame(RESULTS[test_type]).to_csv(
+        Path(__file__).parent / f"test_einsum_{test_type}.csv", index=False)
 
 
 def ceil_div(a: int, b: int) -> int:
@@ -214,6 +225,7 @@ def bench_ms(fn, warmup: int = 10, repeat: int = 50) -> float:
 # ---------------------------------------------------------------------------
 
 def test_bmk_bnk_mn_accuracy() -> None:
+    failed_cases = []
     for s in (129, 512):
         for m, n, k in [(128, 384, 128), (256, 256, 256)]:
             for dtype in (torch.float, torch.bfloat16):
@@ -230,12 +242,19 @@ def test_bmk_bnk_mn_accuracy() -> None:
                 einsum("bmk,bnk->mn", a, b, d, c=c)
                 atol = 1e-5
                 diff = calc_diff(d, ref_d)
-                assert diff < atol, (
-                    f"s={s}, m={m}, n={n}, k={k}, dtype={dtype}, max_diff={diff:.6g}, atol={atol}"
-                )
+                status = "PASS" if diff < atol else "FAILED"
+                record_result(test_type="accuracy", equation="bmk,bnk->mn",
+                              shape=f"S={s}, M={m}, N={n}, K={k}",
+                              dtype=str(dtype), max_diff=diff,
+                              status=status)
+                if status == "FAILED":
+                    failed_cases.append(
+                        f"s={s}, m={m}, n={n}, k={k}, dtype={dtype}, max_diff={diff:.6g}, atol={atol}")
+    assert not failed_cases, "\n".join(failed_cases)
 
 
 def test_bhr_hdr_bhd_accuracy() -> None:
+    failed_cases = []
     for h, r, d in [(128, 512, 128), (8, 1024, 512)]:
         for b in (4, 32, 128):
             x = torch.randn((b, h, r), device=DEVICE, dtype=torch.bfloat16)
@@ -244,12 +263,17 @@ def test_bhr_hdr_bhd_accuracy() -> None:
             z = torch.empty((b, h, d), device=DEVICE, dtype=torch.bfloat16)
             einsum("bhr,hdr->bhd", x, y, z)
             diff = calc_diff(z, ref_z)
-            assert diff < 1e-5, (
-                f"b={b}, h={h}, r={r}, d={d}, max_diff={diff:.6g}"
-            )
+            status = "PASS" if diff < 1e-5 else "FAILED"
+            record_result(test_type="accuracy", equation="bhr,hdr->bhd",
+                          shape=f"B={b}, H={h}, R={r}, D={d}",
+                          dtype=str(torch.bfloat16), max_diff=diff, status=status)
+            if status == "FAILED":
+                failed_cases.append(f"b={b}, h={h}, r={r}, d={d}, max_diff={diff:.6g}")
+    assert not failed_cases, "\n".join(failed_cases)
 
 
 def test_bhd_hdr_bhr_accuracy() -> None:
+    failed_cases = []
     for h, r, d in [(128, 512, 128), (8, 1024, 512)]:
         for b in (4, 32, 128):
             x = torch.randn((b, h, d), device=DEVICE, dtype=torch.bfloat16)
@@ -258,9 +282,13 @@ def test_bhd_hdr_bhr_accuracy() -> None:
             z = torch.empty((b, h, r), device=DEVICE, dtype=torch.bfloat16)
             einsum("bhd,hdr->bhr", x, y, z)
             diff = calc_diff(z, ref_z)
-            assert diff < 1e-5, (
-                f"b={b}, h={h}, r={r}, d={d}, max_diff={diff:.6g}"
-            )
+            status = "PASS" if diff < 1e-5 else "FAILED"
+            record_result(test_type="accuracy", equation="bhd,hdr->bhr",
+                          shape=f"B={b}, H={h}, R={r}, D={d}",
+                          dtype=str(torch.bfloat16), max_diff=diff, status=status)
+            if status == "FAILED":
+                failed_cases.append(f"b={b}, h={h}, r={r}, d={d}, max_diff={diff:.6g}")
+    assert not failed_cases, "\n".join(failed_cases)
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +296,7 @@ def test_bhd_hdr_bhr_accuracy() -> None:
 # ---------------------------------------------------------------------------
 
 def test_fp8_bhr_hdr_bhd_accuracy() -> None:
+    failed_cases = []
     for h, r, d in [(8, 1024, 512)]:
         for b in (4, 32, 128):
             x = torch.randn((b, h, r), device=DEVICE, dtype=torch.bfloat16)
@@ -278,10 +307,18 @@ def test_fp8_bhr_hdr_bhd_accuracy() -> None:
             z = torch.empty((b, h, d), device=DEVICE, dtype=torch.bfloat16)
 
             fp8_einsum("bhr,hdr->bhd", (x_fp8, x_scale), (y_fp8, y_scale), z)
-            assert calc_diff(z, ref_z) < 1.0, f"FP8 bhr,hdr->bhd b={b}, h={h}, r={r}, d={d}"
+            diff = calc_diff(z, ref_z)
+            status = "PASS" if diff < 1.0 else "FAILED"
+            record_result(test_type="accuracy", equation="FP8 bhr,hdr->bhd",
+                          shape=f"B={b}, H={h}, R={r}, D={d}",
+                          dtype=str(torch.bfloat16), max_diff=diff, status=status)
+            if status == "FAILED":
+                failed_cases.append(f"FP8 bhr,hdr->bhd b={b}, h={h}, r={r}, d={d}")
+    assert not failed_cases, "\n".join(failed_cases)
 
 
 def test_fp8_bhd_hdr_bhr_accuracy() -> None:
+    failed_cases = []
     for h, r, d in [(8, 1024, 512)]:
         for b in (4, 32, 128):
             x = torch.randn((b, h, d), device=DEVICE, dtype=torch.bfloat16)
@@ -292,10 +329,18 @@ def test_fp8_bhd_hdr_bhr_accuracy() -> None:
             z = torch.empty((b, h, r), device=DEVICE, dtype=torch.bfloat16)
 
             fp8_einsum("bhd,hdr->bhr", (x_fp8, x_scale), (y_fp8, y_scale), z)
-            assert calc_diff(z, ref_z) < 1.0, f"FP8 bhd,hdr->bhr b={b}, h={h}, r={r}, d={d}"
+            diff = calc_diff(z, ref_z)
+            status = "PASS" if diff < 1.0 else "FAILED"
+            record_result(test_type="accuracy", equation="FP8 bhd,hdr->bhr",
+                          shape=f"B={b}, H={h}, R={r}, D={d}",
+                          dtype=str(torch.bfloat16), max_diff=diff, status=status)
+            if status == "FAILED":
+                failed_cases.append(f"FP8 bhd,hdr->bhr b={b}, h={h}, r={r}, d={d}")
+    assert not failed_cases, "\n".join(failed_cases)
 
 
 def test_fp8_bhd_bhr_hdr_accuracy() -> None:
+    failed_cases = []
     for h, r, d in [(8, 1024, 512)]:
         for b in (128, 512):
             x = torch.randn((b, h, d), device=DEVICE, dtype=torch.bfloat16)
@@ -307,7 +352,14 @@ def test_fp8_bhd_bhr_hdr_accuracy() -> None:
             z = torch.empty((h, d, r), device=DEVICE, dtype=torch.bfloat16)
 
             fp8_einsum("bhd,bhr->hdr", (x_fp8, x_scale), (y_fp8, y_scale), z, recipe=(1, 1, 128))
-            assert calc_diff(z, ref_z) < 1.0, f"FP8 bhd,bhr->hdr b={b}, h={h}, r={r}, d={d}"
+            diff = calc_diff(z, ref_z)
+            status = "PASS" if diff < 1.0 else "FAILED"
+            record_result(test_type="accuracy", equation="FP8 bhd,bhr->hdr",
+                          shape=f"B={b}, H={h}, R={r}, D={d}",
+                          dtype=str(torch.bfloat16), max_diff=diff, status=status)
+            if status == "FAILED":
+                failed_cases.append(f"FP8 bhd,bhr->hdr b={b}, h={h}, r={r}, d={d}")
+    assert not failed_cases, "\n".join(failed_cases)
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +374,10 @@ def run_bmk_bnk_mn_bench() -> None:
     d = torch.empty((m, n), dtype=torch.bfloat16, device=DEVICE)
     t_ms = bench_ms(lambda: einsum("bmk,bnk->mn", a, b, d))
     t_s = t_ms * 1e-3
+    record_result(test_type="performance", equation="bmk,bnk->mn",
+                  shape=f"S={s}, M={m}, N={n}, K={k}",
+                  latency_ms=t_ms, tflops=2 * s * m * n * k / t_s / 1e12,
+                  bandwidth_gbps=count_bytes(a, b, d) / t_s / 1e9)
     print(
         f"  {t_ms:.0f} us | {2 * s * m * n * k / t_s / 1e12:.1f} TFLOPS | "
         f"{count_bytes(a, b, d) / t_s / 1e9:.1f} GB/s"
@@ -336,6 +392,10 @@ def run_bhr_hdr_bhd_bench() -> None:
     z = torch.empty((b, h, d), device=DEVICE, dtype=torch.bfloat16)
     t_ms = bench_ms(lambda: einsum("bhr,hdr->bhd", x, y, z))
     t_s = t_ms * 1e-3
+    record_result(test_type="performance", equation="bhr,hdr->bhd",
+                  shape=f"B={b}, H={h}, R={r}, D={d}",
+                  latency_ms=t_ms, tflops=2 * b * h * r * d / t_s / 1e12,
+                  bandwidth_gbps=count_bytes(x, y, z) / t_s / 1e9)
     print(
         f"  b={b} h={h} r={r} d={d}: {t_ms:.0f} us | "
         f"{2 * b * h * r * d / t_s / 1e12:.1f} TFLOPS | "
@@ -353,9 +413,14 @@ def run_fp8_bhr_hdr_bhd_bench() -> None:
     y_fp8, y_scale = cast_fp8_hdr(y)  # scale [h, d]
     z = torch.empty((b, h, d), device=DEVICE, dtype=torch.bfloat16)
     fp8_einsum("bhr,hdr->bhd", (x_fp8, x_scale), (y_fp8, y_scale), z)
-    print(f"  max diff vs bf16 ref: {calc_diff(z, ref_z):.4f}")
+    diff = calc_diff(z, ref_z)
+    print(f"  max diff vs bf16 ref: {diff:.4f}")
     t_ms = bench_ms(lambda: fp8_einsum("bhr,hdr->bhd", (x_fp8, x_scale), (y_fp8, y_scale), z))
     t_s = t_ms * 1e-3
+    record_result(test_type="performance", equation="FP8 bhr,hdr->bhd",
+                  shape=f"B={b}, H={h}, R={r}, D={d}",
+                  latency_ms=t_ms, tflops=2 * b * h * r * d / t_s / 1e12,
+                  bandwidth_gbps=count_bytes(x_fp8, x_scale, y_fp8, y_scale, z) / t_s / 1e9)
     print(
         f"  {t_ms:.0f} us | {2 * b * h * r * d / t_s / 1e12:.1f} TFLOPS | "
         f"{count_bytes(x_fp8, x_scale, y_fp8, y_scale, z) / t_s / 1e9:.1f} GB/s"
@@ -367,26 +432,25 @@ if __name__ == "__main__":
     random.seed(0)
 
     print("deepgemm einsum tests\n")
-
-    test_bmk_bnk_mn_accuracy()
-    print("bmk,bnk->mn accuracy OK")
-
-    test_bhr_hdr_bhd_accuracy()
-    print("bhr,hdr->bhd accuracy OK")
-
-    test_bhd_hdr_bhr_accuracy()
-    print("bhd,hdr->bhr accuracy OK")
-
-    test_fp8_bhr_hdr_bhd_accuracy()
-    print("FP8 bhr,hdr->bhd accuracy OK")
-
-    test_fp8_bhd_hdr_bhr_accuracy()
-    print("FP8 bhd,hdr->bhr accuracy OK")
-
-    test_fp8_bhd_bhr_hdr_accuracy()
-    print("FP8 bhd,bhr->hdr accuracy OK")
+    failures = []
+    accuracy_tests = (
+        test_bmk_bnk_mn_accuracy,
+        test_bhr_hdr_bhd_accuracy,
+        test_bhd_hdr_bhr_accuracy,
+        test_fp8_bhr_hdr_bhd_accuracy,
+        test_fp8_bhd_hdr_bhr_accuracy,
+        test_fp8_bhd_bhr_hdr_accuracy,
+    )
+    for test in accuracy_tests:
+        try:
+            test()
+            print(f"{test.__name__} OK")
+        except AssertionError as error:
+            failures.append(f"{test.__name__}: {error}")
 
     print()
     run_bmk_bnk_mn_bench()
     run_bhr_hdr_bhd_bench()
     run_fp8_bhr_hdr_bhd_bench()
+    if failures:
+        raise AssertionError("\n".join(failures))

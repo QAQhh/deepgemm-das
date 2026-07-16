@@ -1,6 +1,9 @@
 # python3 test_fp8_gemm.py
 # python3 test_fp8_gemm.py bench
 """FP8 GEMM 测试：参考 hipblaslt_fp8_w8a8 / hipblaslt_w8a8_channelwise_gemm 的测试方式。"""
+from pathlib import Path
+
+import pandas as pd
 import pytest
 import time
 import torch
@@ -11,6 +14,17 @@ try:
     HAS_TRITON = True
 except ImportError:
     HAS_TRITON = False
+
+
+RESULTS = {"accuracy": [], "performance": []}
+
+
+def record_result(test_type, **row):
+    RESULTS[test_type].append(row)
+    if "status" in row:
+        print(f"[{row['status']}] {row}")
+    pd.DataFrame(RESULTS[test_type]).to_csv(
+        Path(__file__).parent / f"test_fp8_gemm_{test_type}.csv", index=False)
 
 
 def torch_fp8_gemm(a, b, scale_a, scale_b, out_dtype=torch.bfloat16):
@@ -38,8 +52,12 @@ def _test_accuracy_once(m, n, k, out_dtype, device):
     fp8_gemm((a, scale_a), (b, scale_b), d)
 
     # 与 hipblaslt_fp8_w8a8 一致：转 float32 比较，atol=1
-    assert torch.allclose(d.to(torch.float32), base.to(torch.float32), atol=1), (
-        f"m={m}, n={n}, k={k}, out_dtype={out_dtype}: max_diff={torch.abs(d.to(torch.float32) - base.to(torch.float32)).max().item()}"
+    max_diff = torch.abs(d.to(torch.float32) - base.to(torch.float32)).max().item()
+    passed = torch.allclose(d.to(torch.float32), base.to(torch.float32), atol=1)
+    record_result(test_type="accuracy", m=m, n=n, k=k, out_dtype=str(out_dtype),
+                  max_diff=max_diff, status="PASS" if passed else "FAILED")
+    assert passed, (
+        f"m={m}, n={n}, k={k}, out_dtype={out_dtype}: max_diff={max_diff}"
     )
     print(f"m={m}, n={n}, k={k}, out_dtype={out_dtype}: OK")
 
@@ -105,7 +123,10 @@ def _bench_fp8_gemm_ms(M, N, K, device="cuda", warmup=25, repeat=100):
 def test_performance(M, N, K):
     """性能测试：测量 fp8_gemm 延迟、TFLOPS 与带宽。"""
     mean_ms, tflops, gbps = _bench_fp8_gemm_ms(M, N, K, device="cuda")
-    assert mean_ms > 0 and tflops > 0 and gbps > 0
+    passed = mean_ms > 0 and tflops > 0 and gbps > 0
+    record_result(test_type="performance", m=M, n=N, k=K, latency_ms=mean_ms,
+                  tflops=tflops, bandwidth_gbps=gbps, status="PASS" if passed else "FAILED")
+    assert passed
     print(f"fp8_gemm M={M}, N={N}, K={K}: {mean_ms:.3f} ms, {tflops:.2f} TFLOPS, {gbps:.2f} GB/s")
 
 
@@ -128,6 +149,8 @@ def run_performance_benchmark(shapes=None):
     print("-" * 80)
     for (M, N, K) in shapes:
         mean_ms, tflops, gbps = _bench_fp8_gemm_ms(M, N, K, device=device)
+        record_result(test_type="performance", m=M, n=N, k=K, latency_ms=mean_ms,
+                      tflops=tflops, bandwidth_gbps=gbps)
         print(f"{M:>8} {N:>8} {K:>8} {mean_ms:>10.3f} {tflops:>10.2f} {gbps:>10.2f}")
     print("-" * 80)
 
