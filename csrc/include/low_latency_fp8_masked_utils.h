@@ -106,47 +106,6 @@ namespace DEEP_GEMM
     }                                                                       \
   }();
 
-#define MOE_LL_E_SWITCH(num_expert, ...)                                    \
-  [&] {                                                                     \
-    if (num_expert == 1) {                                                  \
-      constexpr static int EXPERTS = 1;                                     \
-      return __VA_ARGS__();                                                 \
-    } else if (num_expert == 6) {                                           \
-      constexpr static int EXPERTS = 6;                                     \
-      return __VA_ARGS__();                                                 \
-    } else if (num_expert == 7) {                                           \
-      constexpr static int EXPERTS = 7;                                     \
-      return __VA_ARGS__();                                                 \
-    } else if (num_expert == 8) {                                           \
-      constexpr static int EXPERTS = 8;                                     \
-      return __VA_ARGS__();                                                 \
-    } else if (num_expert == 12) {                                          \
-      constexpr static int EXPERTS = 12;                                    \
-      return __VA_ARGS__();                                                 \
-    } else if (num_expert == 16) {                                          \
-      constexpr static int EXPERTS = 16;                                    \
-      return __VA_ARGS__();                                                 \
-    } else if (num_expert == 24) {                                          \
-      constexpr static int EXPERTS = 24;                                    \
-      return __VA_ARGS__();                                                 \
-    } else if (num_expert == 28) {                                          \
-      constexpr static int EXPERTS = 28;                                    \
-      return __VA_ARGS__();                                                 \
-    } else if (num_expert == 32) {                                          \
-      constexpr static int EXPERTS = 32;                                    \
-      return __VA_ARGS__();                                                 \
-    } else if (num_expert == 48) {                                          \
-      constexpr static int EXPERTS = 48;                                    \
-      return __VA_ARGS__();                                                 \
-    } else if (num_expert == 64) {                                          \
-      constexpr static int EXPERTS = 64;                                    \
-      return __VA_ARGS__();                                                 \
-    } else {                                                                \
-      std::cout << "unsupported low latency num_expert " << num_expert      \
-                << std::endl;                                               \
-    }                                                                       \
-  }();
-
 #define MOE_LL_TYPE_SWITCH(type, ...)                                       \
   [&] {                                                                     \
     if (type == at::kChar) {                                                \
