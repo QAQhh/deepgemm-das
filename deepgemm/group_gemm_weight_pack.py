@@ -337,6 +337,25 @@ def w4a8_moe_layout_shuffle_gemm1(weight: torch.Tensor) -> torch.Tensor:
     return _w4a8_moe_layout_shuffle(weight)
 
 
+def _w4a8_evenodd_n_reorder(weight: torch.Tensor) -> torch.Tensor:
+    n_dim = 0 if weight.dim() == 2 else 1
+    n = weight.size(n_dim)
+    if n % 256 != 0:
+        raise ValueError(f"N must be divisible by 256 for W4A8 even/odd layout, got {n}")
+    arange_n = torch.arange(n, device=weight.device)
+    local = arange_n % 32
+    reg_id = local >> 3
+    col_id = (local >> 1) & 3
+    it = local & 1
+    physical_local = col_id * 8 + reg_id * 2 + it
+    physical_n = (arange_n // 32) * 32 + physical_local
+    return weight.index_select(n_dim, physical_n).contiguous()
+
+
+def w4a8_moe_layout_shuffle_gemm1_evenodd(weight: torch.Tensor) -> torch.Tensor:
+    return _w4a8_moe_layout_shuffle(_w4a8_evenodd_n_reorder(weight))
+
+
 def _w4a8_moe_layout_shuffle(weight: torch.Tensor) -> torch.Tensor:
     if weight.dim() != 2:
         raise ValueError(f"weight must be [N,K/2] blocked W4 bytes, got shape {tuple(weight.shape)}")
@@ -367,14 +386,7 @@ def pack_w4a8_moe_hipc_weight_from_unpacked(weight_u4: torch.Tensor) -> torch.Te
     return pack_w4a8_moe_hipc_weight(packed)
 
 
-def pack_w4a8_moe_hipc_weight(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
-    """Pack framework W4A8 weights for the HIPC masked GEMM path.
-
-    Args:
-        packed_k_contiguous: int8 tensor shaped [E, N, K/2]. Each byte stores
-            two unsigned int4 values in normal K order: byte0=(w0,w1),
-            byte1=(w2,w3), ...
-    """
+def pack_w4a8_moe_hipc_weight_evenodd(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
     if packed_k_contiguous.element_size() != 1:
         raise ValueError("packed_k_contiguous must be an 8-bit tensor")
     if packed_k_contiguous.dim() != 3:
@@ -383,6 +395,17 @@ def pack_w4a8_moe_hipc_weight(packed_k_contiguous: torch.Tensor) -> torch.Tensor
         )
     blocked = repack_w4a8_weight_contiguous_to_blocked(packed_k_contiguous)
     return torch.stack(
-        [w4a8_moe_layout_shuffle_gemm1(blocked[i]) for i in range(packed_k_contiguous.size(0))],
+        [w4a8_moe_layout_shuffle_gemm1_evenodd(blocked[i]) for i in range(blocked.size(0))],
         dim=0,
     ).contiguous()
+
+
+def pack_w4a8_moe_hipc_weight(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
+    """Pack framework W4A8 weights for the HIPC masked GEMM path.
+
+    Args:
+        packed_k_contiguous: int8 tensor shaped [E, N, K/2]. Each byte stores
+            two unsigned int4 values in normal K order: byte0=(w0,w1),
+            byte1=(w2,w3), ...
+    """
+    return pack_w4a8_moe_hipc_weight_evenodd(packed_k_contiguous)
