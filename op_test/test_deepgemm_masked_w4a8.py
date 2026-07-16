@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import torch
 import pandas as pd
 import random
@@ -7,8 +9,6 @@ from lmslim.layers.gemm.int8_utils import per_token_quant_int8
 from deepgemm import m_grouped_w4a8_gemm_nt_masked
 from deepgemm_marlin_quant import weight4bit_nt_kpack2_marlin2_qqq_from_packed   # pyright: ignore[reportMissingImports]
 
-from vllm.platforms import current_platform
-device_name = current_platform.get_device_name().replace(" ", "_")
 num_cus= torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
@@ -129,11 +129,13 @@ def deepgemm_masked_impl_w4a8_ep_benchmark(
             print("asm:", gemm1_out_cuda)
             diff_indices = torch.where(inter_out_gemm1 != gemm1_out_cuda)[0]
             print("不同元素的索引:", diff_indices)
+        status = "PASS" if valid else "FAILED"
+        print(f"[{status}] deepgemm_masked_w4a8")
 
     if return_output:
         return asm_gemm1_cost, gemm1_out_cuda
 
-    return asm_gemm1_cost
+    return asm_gemm1_cost, status if verify_precision else None
 
 
 def deepgemm_masked_impl_w4a8_ep_correctness(hidden_states, weight13, w13_scale, masked_m, expected_m_per_group):
@@ -193,8 +195,6 @@ def main():
     k_list = [6144,2048]
     E = 16
     expected_m_per_group_list = [ 64 ,128, 256, 512, 1024, 2048]
-
-    
     out_dtype=torch.bfloat16
     
     df_E = []
@@ -208,6 +208,7 @@ def main():
 
     df_tflops = []
     df_bandwidth = []
+    df_status = []
 
     for expected_m_per_group in expected_m_per_group_list:
         for i in range(0, len(k_list), 1):
@@ -215,7 +216,7 @@ def main():
             input,weight13,weight13_scale,masked_m=_fused_moe_helper(m=m_list,n=n_list[i],
                     k=k_list[i], E=E,out_dtype=out_dtype,expected_m_per_group=expected_m_per_group)
             # masked_m = torch.tensor([265, 18, 19, 20, 16, 18, 19, 20, 16, 18, 19, 20, 16, 18, 0, 0, ], device='cuda', dtype=torch.int)
-            asm_cost_gemm = deepgemm_masked_impl_w4a8_ep_benchmark(input, weight13, weight13_scale, masked_m, expected_m_per_group)
+            asm_cost_gemm, status = deepgemm_masked_impl_w4a8_ep_benchmark(input, weight13, weight13_scale, masked_m, expected_m_per_group)
 
             deepgemm_asm_costs.append(asm_cost_gemm)
             df_E.append(E)
@@ -241,6 +242,7 @@ def main():
 
             df_tflops.append(tflops_asm)
             df_bandwidth.append(bandwidth_asm)
+            df_status.append(status)
 
     df = pd.DataFrame({
         'E': df_E,
@@ -250,10 +252,12 @@ def main():
         'expected_m': df_expected_m,
         'valid_m': df_valid_m,
         'per_expert_m_avg': df_per_expert_m_avg,
-        'asm deepgemm 耗时(us)': deepgemm_asm_costs,
+        'asm deepgemm latency(us)': deepgemm_asm_costs,
         'asm deepgemm TFlops': df_tflops,
         'asm deepgemm Bandwidth(GB/s)': df_bandwidth,
+        'status': df_status,
     })
+    df.to_csv(Path(__file__).parent / "test_deepgemm_masked_w4a8.csv", index=False)
     excel_name="DeepGEMM_masked_groupgemm_w4a8.xlsx"
 
     # df.to_excel(excel_name, index=False)

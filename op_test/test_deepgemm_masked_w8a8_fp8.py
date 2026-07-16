@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import torch
 import pandas as pd
 import random
@@ -7,8 +9,6 @@ import triton
 from typing import Type, Optional
 from deepgemm import m_grouped_fp8_gemm_nt_masked, marlin_fp8_masked_weight
 
-from vllm.platforms import current_platform
-device_name = current_platform.get_device_name().replace(" ", "_")
 num_cus= torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
@@ -143,8 +143,10 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
                 # print("asm:", asm)
         if correct:
             print("success deepgemm_groupgemm_fp8 gemm 精度检查合格")
+        status = "PASS" if correct else "FAILED"
+        print(f"[{status}] deepgemm_masked_w8a8_fp8")
 
-    return asm_gemm1_cost
+    return asm_gemm1_cost, status if verify_precision else None
 
 
 def ceil_div(a, b):
@@ -242,6 +244,7 @@ def main():
 
     df_tflops = []
     df_bandwidth = []
+    df_status = []
 
     for E in E_list:
         for expected_m_per_group in expected_m_per_group_list:
@@ -253,7 +256,7 @@ def main():
                 # print("signal:", signal)
                 # masked_m = torch.tensor([165, 18, 19, 20, 16, 18, 19, 20, 16, 18, 19, 20, 16, 18, 0, 0, ], device='cuda', dtype=torch.int)
                 print("masked_m:", masked_m)
-                asm_cost_gemm = deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_scale, masked_m, expected_m_per_group, out_dtype, enable_overlap, signal)
+                asm_cost_gemm, status = deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_scale, masked_m, expected_m_per_group, out_dtype, enable_overlap, signal)
                 deepgemm_asm_costs.append(asm_cost_gemm)
                 df_E.append(E)
                 df_m.append(m)
@@ -278,9 +281,11 @@ def main():
 
                 df_tflops.append(tflops_asm)
                 df_bandwidth.append(bandwidth_asm)
+                df_status.append(status)
 
 
-    df = pd.DataFrame({'E':df_E, 'm':df_m,'n':df_n,'k':df_k,'expected_m':df_expected_m,'asm deepgemm 耗时(us)': deepgemm_asm_costs,'asm deepgemm TFlops':df_tflops,'asm deepgemm Bandwidth(GB/s)':df_bandwidth})
+    df = pd.DataFrame({'E':df_E, 'm':df_m,'n':df_n,'k':df_k,'expected_m':df_expected_m,'asm deepgemm latency(us)': deepgemm_asm_costs,'asm deepgemm TFlops':df_tflops,'asm deepgemm Bandwidth(GB/s)':df_bandwidth, 'status':df_status})
+    df.to_csv(Path(__file__).parent / "test_deepgemm_masked_w8a8_fp8.csv", index=False)
         # 将 DataFrame 写入 Excel 文件
     excel_name="DeepGEMM_masked_groupgemm_fp8.xlsx"
     print(df)
@@ -290,4 +295,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

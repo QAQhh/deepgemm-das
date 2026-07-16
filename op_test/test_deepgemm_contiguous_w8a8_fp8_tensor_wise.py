@@ -1,5 +1,7 @@
 import random
+from pathlib import Path
 
+import pandas as pd
 import torch
 from deepgemm import marlin_fp8_contiguous_weight
 from deepgemm.m_group_gemm_nt_contiguous import m_grouped_fp8_gemm_nt_contiguous_tensor_wise
@@ -102,6 +104,7 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
     expected_m_per_group_list = [64, 128]
     n_list = [512, 1024]
     k_list = [128, 1024]
+    rows = []
     for k_val in k_list:
         for n_val in n_list:
             for me in expected_m_per_group_list:
@@ -126,7 +129,21 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
 
                 if acc_check:
                     ok = check_fp8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
-                    print("FP8 精度检查合格！！！" if ok else "FP8 精度检查不合格！！！")
+                    status = "PASS" if ok else "FAILED"
+                    print(f"[{status}] " + ("FP8 精度检查合格！！！" if ok else "FP8 精度检查不合格！！！"))
+
+                row = {
+                    "num_groups": num_groups,
+                    "expected_m_per_group": expected_m_per_group,
+                    "m": m,
+                    "valid_m": int((m_indices >= 0).sum().item()),
+                    "n": n,
+                    "k": k,
+                }
+                if acc_check:
+                    row["status"] = status
+                rows.append(row)
+                pd.DataFrame(rows).to_csv(Path(__file__).parent / "test_deepgemm_contiguous_w8a8_fp8_tensor_wise.csv", index=False)
 
 
 
