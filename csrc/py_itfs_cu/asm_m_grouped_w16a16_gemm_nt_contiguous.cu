@@ -109,8 +109,8 @@ namespace deepgemm {
     
         uint8_t* d_argsPtr;
         size_t arg_size = sizeof(d_prob);
-        hipMalloc((void**)&d_argsPtr, arg_size);
-        hipMemcpy(d_argsPtr, &d_prob, arg_size, hipMemcpyHostToDevice);
+        HIP_CALL(hipMalloc((void**)&d_argsPtr, arg_size));
+        HIP_CALL(hipMemcpy(d_argsPtr, &d_prob, arg_size, hipMemcpyHostToDevice));
     
         hipFunctionArgs.gemm_count = 1;
         hipFunctionArgs.DeviceUserArguments = d_argsPtr;
@@ -149,6 +149,7 @@ namespace deepgemm {
             localWorkSize[2],
             stream
         });
+        HIP_CALL(hipFreeAsync(d_argsPtr, stream));
         return;
     }
     
