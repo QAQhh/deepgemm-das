@@ -225,6 +225,10 @@ def m_grouped_i8_gemm_nt_masked(
             return _m_grouped_i8_gemm_nt_masked_gfx936_w6_impl(
                 a, b, d, masked_m, expected_m_per_group, block_wise=block_wise, cu=128 if cu is None else cu
             )
+        if arch == "gfx92a":
+            raise AssertionError(
+                f"m_grouped_i8_gemm_nt_masked does not support shuffle_unique={shuffle_unique} on gfx92a"
+            )
         return _m_grouped_i8_gemm_nt_masked_gfx936_marlin_impl(
             a, b, d, masked_m, expected_m_per_group, config
         )

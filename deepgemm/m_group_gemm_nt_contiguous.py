@@ -100,6 +100,10 @@ def m_grouped_i8_gemm_nt_contiguous(
         if b_qweight.dim() == 6:
             if shuffle_unique == 1:
                 return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
+            if arch == "gfx92a":
+                raise AssertionError(
+                    f"m_grouped_i8_gemm_nt_contiguous does not support shuffle_unique={shuffle_unique} on gfx92a"
+)
             return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
         raise ValueError(
             "m_grouped_i8_gemm_nt_contiguous expects packed weight "
