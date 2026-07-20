@@ -5,6 +5,8 @@
 #include <ATen/hip/HIPContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <hip/hip_hcc.h>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "hip_common.h"
@@ -379,6 +381,7 @@ void _m_grouped_w8a8_gemm_nt_contig_asm_impl(
     memcpy(d_prob.beta,  &d_beta, sizeof(float));
     d_prob.a = b_qweight.data_ptr<int8_t>();
     d_prob.b = input.data_ptr<int8_t>();
+    d_prob.c = static_cast<OutputType*>(output.data_ptr());
     d_prob.d = static_cast<OutputType*>(output.data_ptr());
     d_prob.scaleA = b_scale.data_ptr<float>();
     d_prob.scaleB = a_scale.data_ptr<float>();
@@ -392,7 +395,43 @@ void _m_grouped_w8a8_gemm_nt_contig_asm_impl(
     int wg_N = DIVIDE(size_n, BLOCKN);
     wgTile += wg_M * wg_N;
 
-	struct __attribute__((packed)){
+	struct __attribute__((packed)) DirectGemmInfoProbe {
+        uint32_t m;
+        uint32_t n;
+        uint32_t batch;
+        uint32_t k;
+        uint64_t d;
+        uint64_t c;
+        uint64_t a;
+        uint64_t b;
+        uint32_t strideD0;
+        uint32_t strideD1;
+        uint32_t strideC0;
+        uint32_t strideC1;
+        uint32_t strideA0;
+        uint32_t strideA1;
+        uint32_t strideB0;
+        uint32_t strideB1;
+        float alpha;
+        float beta;
+        uint64_t scaleA;
+        uint64_t scaleB;
+        uint64_t scaleAlphaVec;
+        uint64_t bias;
+        uint32_t biasType;
+        uint32_t strideBias;
+        float activationAlpha;
+        float activationBeta;
+        uint32_t activationType;
+    };
+    static_assert(sizeof(DirectGemmInfoProbe) == 140, "direct 1000 arg record must be 140 bytes");
+    static_assert(offsetof(DirectGemmInfoProbe, d) == 16, "direct 1000 d offset mismatch");
+    static_assert(offsetof(DirectGemmInfoProbe, b) == 40, "direct 1000 b offset mismatch");
+    static_assert(offsetof(DirectGemmInfoProbe, alpha) == 80, "direct 1000 alpha offset mismatch");
+    static_assert(offsetof(DirectGemmInfoProbe, scaleA) == 88, "direct 1000 scaleA offset mismatch");
+    static_assert(offsetof(DirectGemmInfoProbe, scaleB) == 96, "direct 1000 scaleB offset mismatch");
+
+	struct __attribute__((packed)) DirectHipFunctionArgsProbe {
         uint32_t gemm_count;              //4
         void const* DeviceUserArguments;  //8
         void const* argsPtr;              //8
@@ -400,19 +439,51 @@ void _m_grouped_w8a8_gemm_nt_contig_asm_impl(
         unsigned int gsu;                 //4
         int32_t* m_indics;               //8
         int32_t* debug_d;                                
-    }hipFunctionArgs;
+        uint32_t wg_table[1];
+        DirectGemmInfoProbe gemm;
+    };
+    static_assert(offsetof(DirectHipFunctionArgsProbe, wg_table) == 44, "direct 1000 wg table offset mismatch");
+    static_assert(offsetof(DirectHipFunctionArgsProbe, gemm) == 48, "direct 1000 gemm record offset mismatch");
+    static_assert(sizeof(DirectHipFunctionArgsProbe) == 188, "direct 1000 top-level kernarg size mismatch");
 
-    uint8_t* d_argsPtr;
-    size_t arg_size = sizeof(d_prob);
-    HIP_CALL(hipMalloc((void**)&d_argsPtr, arg_size));
-    HIP_CALL(hipMemcpy(d_argsPtr, &d_prob, arg_size, hipMemcpyHostToDevice));
+	DirectHipFunctionArgsProbe hipFunctionArgs{};
 
     hipFunctionArgs.gemm_count = 1;
-    hipFunctionArgs.DeviceUserArguments = d_argsPtr;
+    hipFunctionArgs.DeviceUserArguments = nullptr;
     hipFunctionArgs.argsPtr = nullptr;
     hipFunctionArgs.wgm = 1;
     hipFunctionArgs.gsu = 1;
     hipFunctionArgs.m_indics = m_indices.data_ptr<int32_t>();
+    hipFunctionArgs.debug_d = nullptr;
+    hipFunctionArgs.wg_table[0] = wgTile;
+
+    hipFunctionArgs.gemm.m = d_prob.m;
+    hipFunctionArgs.gemm.n = d_prob.n;
+    hipFunctionArgs.gemm.batch = d_prob.batch;
+    hipFunctionArgs.gemm.k = d_prob.k;
+    hipFunctionArgs.gemm.d = reinterpret_cast<uint64_t>(d_prob.d);
+    hipFunctionArgs.gemm.c = reinterpret_cast<uint64_t>(d_prob.c);
+    hipFunctionArgs.gemm.a = reinterpret_cast<uint64_t>(d_prob.a);
+    hipFunctionArgs.gemm.b = reinterpret_cast<uint64_t>(d_prob.b);
+    hipFunctionArgs.gemm.strideD0 = d_prob.strideD1;
+    hipFunctionArgs.gemm.strideD1 = d_prob.strideD2;
+    hipFunctionArgs.gemm.strideC0 = d_prob.strideC1;
+    hipFunctionArgs.gemm.strideC1 = d_prob.strideC2;
+    hipFunctionArgs.gemm.strideA0 = d_prob.strideA1;
+    hipFunctionArgs.gemm.strideA1 = d_prob.strideA2;
+    hipFunctionArgs.gemm.strideB0 = d_prob.strideB1;
+    hipFunctionArgs.gemm.strideB1 = d_prob.strideB2;
+    hipFunctionArgs.gemm.alpha = d_alpha;
+    hipFunctionArgs.gemm.beta = d_beta;
+    hipFunctionArgs.gemm.scaleA = reinterpret_cast<uint64_t>(d_prob.scaleA);
+    hipFunctionArgs.gemm.scaleB = reinterpret_cast<uint64_t>(d_prob.scaleB);
+    hipFunctionArgs.gemm.scaleAlphaVec = 0;
+    hipFunctionArgs.gemm.bias = 0;
+    hipFunctionArgs.gemm.biasType = 0;
+    hipFunctionArgs.gemm.strideBias = 0;
+    hipFunctionArgs.gemm.activationAlpha = 0.0f;
+    hipFunctionArgs.gemm.activationBeta = 0.0f;
+    hipFunctionArgs.gemm.activationType = 0;
 
     size_t size = sizeof(hipFunctionArgs);
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -444,7 +515,6 @@ void _m_grouped_w8a8_gemm_nt_contig_asm_impl(
         localWorkSize[2],
         stream
     });
-    HIP_CALL(hipFreeAsync(d_argsPtr, stream));
     return;
 }
 
