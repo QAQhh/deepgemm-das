@@ -128,6 +128,9 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(
     b_qweight, b_scale = b
     b_scale = _normalize_contiguous_i8_b_scale(b_scale)
     mode = int(config.get("MODE", 1000)) if config is not None else 1000
+    # Temporary gemm2 fast path: keep default behavior except K=2048,N=4096.
+    if mode == 1000 and input.size(1) == 2048 and b_scale.size(1) == 4096:
+        mode = 2000
     if b_qweight.dim() != 3:
         raise ValueError("ASM path expects packed weight [E,N/16,K*16]")
     if m_indices.dtype != torch.int32:
