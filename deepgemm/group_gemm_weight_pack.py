@@ -393,19 +393,67 @@ def pack_w4a8_moe_hipc_weight_evenodd(packed_k_contiguous: torch.Tensor) -> torc
         raise ValueError(
             f"packed_k_contiguous must be [E,N,K/2], got shape {tuple(packed_k_contiguous.shape)}"
         )
-    blocked = repack_w4a8_weight_contiguous_to_blocked(packed_k_contiguous)
-    return torch.stack(
-        [w4a8_moe_layout_shuffle_gemm1_evenodd(blocked[i]) for i in range(blocked.size(0))],
-        dim=0,
-    ).contiguous()
+    experts, n, k_half = packed_k_contiguous.shape
+    if k_half % 32 != 0:
+        raise ValueError(f"K/2 must be divisible by 32 for W4A8 HIPC layout, got {k_half}")
+    if n % 256 != 0:
+        raise ValueError(f"N must be divisible by 256 for W4A8 HIPC layout, got {n}")
+
+    output = torch.empty(
+        (experts, k_half // 32, n // 256, 8, 4, 32, 8),
+        device=packed_k_contiguous.device,
+        dtype=packed_k_contiguous.dtype,
+    )
+    for expert_idx in range(experts):
+        blocked = repack_w4a8_weight_contiguous_to_blocked(
+            packed_k_contiguous[expert_idx : expert_idx + 1]
+        )[0]
+        output[expert_idx].copy_(w4a8_moe_layout_shuffle_gemm1_evenodd(blocked))
+    return output.contiguous()
+
+
+def pack_w4a8_moe_hipc_weight_inplace(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
+    """Pack framework W4A8 weights for HIPC in-place.
+
+    This rewrites ``packed_k_contiguous`` storage. Callers that still need the
+    original [E,N,K/2] packed values should pass a clone. The returned tensor is
+    a view on the same storage with shape [E,K/64,N/256,8,4,32,8].
+    """
+    if packed_k_contiguous.element_size() != 1:
+        raise ValueError("packed_k_contiguous must be an 8-bit tensor")
+    if packed_k_contiguous.dim() != 3:
+        raise ValueError(
+            f"packed_k_contiguous must be [E,N,K/2], got shape {tuple(packed_k_contiguous.shape)}"
+        )
+    if not packed_k_contiguous.is_contiguous():
+        packed_k_contiguous = packed_k_contiguous.contiguous()
+
+    experts, n, k_half = packed_k_contiguous.shape
+    if k_half % 32 != 0:
+        raise ValueError(f"K/2 must be divisible by 32 for W4A8 HIPC layout, got {k_half}")
+    if n % 256 != 0:
+        raise ValueError(f"N must be divisible by 256 for W4A8 HIPC layout, got {n}")
+
+    hipc_shape = (experts, k_half // 32, n // 256, 8, 4, 32, 8)
+    for expert_idx in range(experts):
+        blocked = repack_w4a8_weight_contiguous_to_blocked(
+            packed_k_contiguous[expert_idx : expert_idx + 1]
+        )[0]
+        shuffled = w4a8_moe_layout_shuffle_gemm1_evenodd(blocked)
+        packed_k_contiguous[expert_idx].view(-1).copy_(shuffled.view(-1))
+    return packed_k_contiguous.view(hipc_shape)
 
 
 def pack_w4a8_moe_hipc_weight(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
-    """Pack framework W4A8 weights for the HIPC masked GEMM path.
+    """Pack framework W4A8 weights for the HIPC masked GEMM path in-place.
 
     Args:
         packed_k_contiguous: int8 tensor shaped [E, N, K/2]. Each byte stores
             two unsigned int4 values in normal K order: byte0=(w0,w1),
             byte1=(w2,w3), ...
+
+    This API rewrites ``packed_k_contiguous`` storage to reduce peak memory.
+    Callers that still need the original [E,N,K/2] packed values should pass a
+    clone. The returned tensor is a HIPC layout view on the same storage.
     """
-    return pack_w4a8_moe_hipc_weight_evenodd(packed_k_contiguous)
+    return pack_w4a8_moe_hipc_weight_inplace(packed_k_contiguous)

@@ -2,10 +2,10 @@ import argparse
 import os
 import random
 import sys
-import time
 
 import pandas as pd
 import torch
+import triton
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OP_TEST = os.path.join(ROOT, "op_test")
@@ -19,35 +19,6 @@ from deepgemm import (
     pack_w4a8_moe_hipc_weight,
 )
 from deepgemm.group_gemm_weight_pack import pack_w4a8_weight_k_contiguous
-
-
-def run_case(
-    e: int,
-    m: int,
-    n: int,
-    k: int,
-    masked: int,
-    dtype: torch.dtype,
-    expected_m_per_group: int | None = None,
-    bench: bool = False,
-    verify: bool = True,
-    warmup: int = 20,
-    iters: int = 100,
-) -> None:
-    result = run_case_impl(
-        e=e,
-        m=m,
-        n=n,
-        k=k,
-        masked_m=torch.full((e,), masked, device="cuda", dtype=torch.int32),
-        dtype=dtype,
-        expected_m_per_group=expected_m_per_group,
-        bench=bench,
-        verify=verify,
-        warmup=warmup,
-        iters=iters,
-    )
-    print_case_result(result, bench=bench)
 
 
 def run_case_impl(
@@ -102,14 +73,29 @@ def run_case_impl(
 
     max_abs = float("nan")
     if verify:
+        valid_check = True
         max_abs = 0.0
-        for expert_idx in range(e):
-            cur_m = int(masked_m[expert_idx].item())
-            valid = out[expert_idx, :cur_m, :]
-            ref_valid = ref[expert_idx, :cur_m, :]
-            torch.testing.assert_close(valid, ref_valid, rtol=1e-2, atol=1e-2)
-            if cur_m > 0:
-                max_abs = max(max_abs, (valid.float() - ref_valid.float()).abs().max().item())
+        for expert_idx in range(masked_m.shape[0]):
+            cur_valid_m = int(masked_m[expert_idx].item())
+            if cur_valid_m == 0:
+                continue
+            valid = out[expert_idx, :cur_valid_m, :]
+            ref_valid = ref[expert_idx, :cur_valid_m, :]
+            diff = (valid.float() - ref_valid.float()).abs()
+            cur_max_abs = diff.max().item()
+            if torch.isnan(diff).any():
+                cur_max_abs = float("nan")
+            if not torch.allclose(valid, ref_valid, rtol=1e-2, atol=1e-2):
+                valid_check = False
+                print("run error index:", expert_idx, "cur_valid_m:", cur_valid_m, "max_abs:", cur_max_abs)
+                print("ref:", ref)
+                print("hipc:", out)
+                break
+            max_abs = max(max_abs, cur_max_abs)
+        if valid_check:
+            print("success deepgemm_masked_w4a8_hipc gemm 精度检查合格")
+        else:
+            raise AssertionError("deepgemm masked w4a8 hipc precision check failed")
 
     cost_us = None
     if bench:
@@ -122,17 +108,19 @@ def run_case_impl(
                 expected_m_per_group,
             )
         torch.cuda.synchronize()
-        start = time.perf_counter()
-        for _ in range(iters):
-            m_grouped_w4a8_gemm_nt_masked_hipc(
+        cost_us = triton.testing.do_bench(
+            lambda: m_grouped_w4a8_gemm_nt_masked_hipc(
                 (q_a, a_scale),
                 (packed_w, w_scale),
                 out,
                 masked_m,
                 expected_m_per_group,
-            )
-        torch.cuda.synchronize()
-        cost_us = (time.perf_counter() - start) * 1e6 / iters
+            ),
+            warmup=warmup,
+            rep=iters,
+            quantiles=None,
+            return_mode="mean",
+        ) * 1000
 
     valid_m = int(masked_m.sum().item())
     tflops = None
@@ -159,22 +147,7 @@ def run_case_impl(
     }
 
 
-def print_case_result(result: dict, bench: bool) -> None:
-    print(
-        f"PASS hipc E={result['E']} M={result['m']} "
-        f"N={result['n']} K={result['k']} valid_m={result['valid_m']} "
-        f"expected_m={result['expected_m']} dtype={result['dtype']} "
-        f"max_abs={result['max_abs']:.6g}"
-    )
-    if bench:
-        print("valid_m:", result["valid_m"], "masked_m:", result["masked_m"])
-        print("------------------------------------------------------")
-        print(f"hipc cost: {result['cost_us']:.2f} us, {result['tflops']:.2f} TFlops")
-        print(f"hipc bandwidth: {result['bandwidth']:.2f} GB/s")
-        print("------------------------------------------------------")
-
-
-def run_sweep(verify: bool = False, warmup: int = 20, iters: int = 100) -> None:
+def run_cases(verify: bool = True, warmup: int = 20, iters: int = 100) -> None:
     seed = 0
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
@@ -188,18 +161,26 @@ def run_sweep(verify: bool = False, warmup: int = 20, iters: int = 100) -> None:
     expected_m_per_group_list = [ 64 ,128, 256, 512, 1024, 2048]
     # expected_m_per_group_list = [64]
     out_dtype = torch.bfloat16
+    if len(n_list) != len(k_list):
+        raise ValueError(f"n_list and k_list must have the same length, got {len(n_list)} and {len(k_list)}")
 
     df_E = []
     df_m = []
     df_n = []
     df_k = []
     df_expected_m = []
-    deepgemm_w4a8_direct_costs = []
+    df_valid_m = []
+    df_per_expert_m_avg = []
+    deepgemm_w4a8_hipc_costs = []
     df_tflops = []
     df_bandwidth = []
+    total_cases = 0
+    passed_cases = 0
+    failed_cases = []
 
     for expected_m_per_group in expected_m_per_group_list:
         for i in range(len(k_list)):
+            total_cases += 1
             n = n_list[i]
             k = k_list[i]
             print(f"expected_m_per_group:{expected_m_per_group} n:{n} k:{k} ")
@@ -208,27 +189,52 @@ def run_sweep(verify: bool = False, warmup: int = 20, iters: int = 100) -> None:
                 for _ in range(E)
             ]
             masked_m = torch.tensor(masked_values, device="cuda", dtype=torch.int32)
-            result = run_case_impl(
-                e=E,
-                m=m_list,
-                n=n,
-                k=k,
-                masked_m=masked_m,
-                dtype=out_dtype,
-                expected_m_per_group=expected_m_per_group,
-                bench=True,
-                verify=verify,
-                warmup=warmup,
-                iters=iters,
-            )
+            try:
+                result = run_case_impl(
+                    e=E,
+                    m=m_list,
+                    n=n,
+                    k=k,
+                    masked_m=masked_m,
+                    dtype=out_dtype,
+                    expected_m_per_group=expected_m_per_group,
+                    bench=True,
+                    verify=verify,
+                    warmup=warmup,
+                    iters=iters,
+                )
+            except AssertionError:
+                if verify:
+                    failed_case = {
+                        "E": E,
+                        "capacity_m": m_list,
+                        "n": n,
+                        "k": k,
+                        "expected_m": expected_m_per_group,
+                        "valid_m": int(masked_m.sum().item()),
+                    }
+                    failed_cases.append(failed_case)
+                    print(
+                        "\033[31mcase correctness failed: "
+                        f"E={failed_case['E']} capacity_m={failed_case['capacity_m']} "
+                        f"N={failed_case['n']} K={failed_case['k']} "
+                        f"expected_m={failed_case['expected_m']} valid_m={failed_case['valid_m']}"
+                        "\033[0m"
+                    )
+                    print("------------------------------------------------------")
+                continue
+            if verify:
+                passed_cases += 1
 
-            direct_cost_gemm = result["cost_us"]
-            deepgemm_w4a8_direct_costs.append(direct_cost_gemm)
+            hipc_cost_gemm = result["cost_us"]
+            deepgemm_w4a8_hipc_costs.append(hipc_cost_gemm)
             df_E.append(E)
             df_m.append(m_list)
             df_n.append(n)
             df_k.append(k)
             df_expected_m.append(expected_m_per_group)
+            df_valid_m.append(result["valid_m"])
+            df_per_expert_m_avg.append(result["valid_m"] / E)
 
             print("valid_m:", result["valid_m"], "masked_m:", result["masked_m"])
             print("------------------------------------------------------")
@@ -242,56 +248,50 @@ def run_sweep(verify: bool = False, warmup: int = 20, iters: int = 100) -> None:
     df = pd.DataFrame(
         {
             "E": df_E,
-            "m": df_m,
+            "capacity_m": df_m,
             "n": df_n,
             "k": df_k,
             "expected_m": df_expected_m,
-            "hipc 耗时(us)": deepgemm_w4a8_direct_costs,
-            "hipc TFlops": df_tflops,
-            "hipc Bandwidth(GB/s)": df_bandwidth,
+            "valid_m": df_valid_m,
+            "per_expert_m_avg": df_per_expert_m_avg,
+            "hipc deepgemm 耗时(us)": deepgemm_w4a8_hipc_costs,
+            "hipc deepgemm TFlops": df_tflops,
+            "hipc deepgemm Bandwidth(GB/s)": df_bandwidth,
         }
     )
-    excel_name = "DeepGEMM_masked_groupgemm_w4a8.xlsx"
+    excel_name = "DeepGEMM_masked_groupgemm_w4a8_hipc.xlsx"
     # df.to_excel(excel_name, index=False)
+    pd.set_option("display.max_columns", None)
+    pd.set_option("display.width", 200)
+    print("------------------------------------------------------")
+    if verify:
+        if failed_cases:
+            print(f"\033[31mcorrectness summary: FAIL {passed_cases}/{total_cases}\033[0m")
+            print("\033[31mfailed cases:\033[0m")
+            for case in failed_cases:
+                print(
+                    "\033[31m"
+                    f"E={case['E']} capacity_m={case['capacity_m']} "
+                    f"N={case['n']} K={case['k']} "
+                    f"expected_m={case['expected_m']} valid_m={case['valid_m']}"
+                    "\033[0m"
+                )
+        else:
+            print(f"\033[32mcorrectness summary: PASS {passed_cases}/{total_cases}\033[0m")
+    else:
+        print(f"correctness summary: SKIP 0/{total_cases} (run with --verify-sweep to enable)")
+    print("------------------------------------------------------")
     print(df)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--e", type=int, default=2)
-    parser.add_argument("--m", type=int, default=32)
-    parser.add_argument("--n", type=int, default=32)
-    parser.add_argument("--k", type=int, default=64)
-    parser.add_argument("--masked", type=int, default=24)
-    parser.add_argument("--dtype", choices=["bf16", "fp16"], default="bf16")
-    parser.add_argument("--expected", type=int, default=None)
-    parser.add_argument("--bench", action="store_true")
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iters", type=int, default=100)
     parser.add_argument("--no-verify", action="store_true")
-    parser.add_argument("--sweep", action="store_true")
-    parser.add_argument("--verify-sweep", action="store_true")
-    parser.add_argument("--single", action="store_true")
     args = parser.parse_args()
 
-    if args.sweep or not args.single:
-        run_sweep(verify=args.verify_sweep, warmup=args.warmup, iters=args.iters)
-        return
-
-    dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
-    run_case(
-        args.e,
-        args.m,
-        args.n,
-        args.k,
-        args.masked,
-        dtype,
-        expected_m_per_group=args.expected,
-        bench=args.bench,
-        verify=not args.no_verify,
-        warmup=args.warmup,
-        iters=args.iters,
-    )
+    run_cases(verify=not args.no_verify, warmup=args.warmup, iters=args.iters)
 
 
 if __name__ == "__main__":
