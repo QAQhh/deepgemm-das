@@ -49,6 +49,10 @@ def pack_i8_contiguous_weight_gfx936_w6(weight_enk: torch.Tensor) -> torch.Tenso
         raise ValueError(
             f"weight_enk must be [E,N,K], got dim {weight_enk.dim()} shape {tuple(weight_enk.shape)}"
         )
+    if weight_enk.element_size() != 1:
+        raise ValueError("weight_enk must be an 8-bit tensor")
+    if not weight_enk.is_contiguous():
+        raise ValueError("low-memory gfx936 W6 pack requires contiguous [E,N,K] weight input")
     experts = int(weight_enk.size(0))
     n = int(weight_enk.size(1))
     k = int(weight_enk.size(2))
@@ -58,12 +62,37 @@ def pack_i8_contiguous_weight_gfx936_w6(weight_enk: torch.Tensor) -> torch.Tenso
         )
     n_out_band = n // _CUSTOMER_N_TILE
     k_out_band = k // _CUSTOMER_K_PACK
-    return (
-        weight_enk.contiguous()
-        .reshape(experts, n_out_band, 4, 4, k_out_band, 4, _CUSTOMER_K_TILE)
-        .permute(0, 4, 1, 5, 3, 2, 6)
-        .contiguous()
-        .view(experts, k_out_band, n_out_band, 4, _CUSTOMER_N_TILE, _CUSTOMER_K_TILE)
+    stride_n, stride_k = weight_enk.stride()[1:]
+    packed_shape = (
+        n_out_band,
+        _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
+        _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
+        k_out_band,
+        _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
+        _CUSTOMER_K_TILE,
+    )
+    packed_stride = (
+        _CUSTOMER_N_TILE * stride_n,
+        4 * stride_n,
+        stride_n,
+        _CUSTOMER_K_PACK * stride_k,
+        _CUSTOMER_K_TILE * stride_k,
+        stride_k,
+    )
+    for expert_idx in range(experts):
+        packed = torch.as_strided(
+            weight_enk[expert_idx],
+            size=packed_shape,
+            stride=packed_stride,
+        ).permute(3, 0, 4, 2, 1, 5).contiguous()
+        weight_enk[expert_idx].view(-1).copy_(packed.view(-1))
+    return weight_enk.view(
+        experts,
+        k_out_band,
+        n_out_band,
+        _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
+        _CUSTOMER_N_TILE,
+        _CUSTOMER_K_TILE,
     )
 
 
@@ -72,23 +101,7 @@ def pack_i8_contiguous_weight_gfx936_asm(
     k_tile: int = 16,
     n_tile: int = 16,
 ) -> torch.Tensor:
-    if weight.element_size() != 1:
-        raise ValueError("weight must be an 8-bit tensor")
-    if weight.dim() == 2:
-        size_n, size_k = weight.shape
-        if size_n % n_tile != 0 or size_k % k_tile != 0:
-            raise ValueError(f"N={size_n}, K={size_k} must satisfy N%{n_tile}==0 and K%{k_tile}==0")
-        q = weight.reshape((size_n // n_tile, n_tile, size_k // k_tile, k_tile))
-        q = q.permute((0, 2, 1, 3)).contiguous()
-        return q.reshape((size_n // k_tile, size_k * k_tile))
-    if weight.dim() == 3:
-        experts, size_n, size_k = weight.shape
-        if size_n % n_tile != 0 or size_k % k_tile != 0:
-            raise ValueError(f"N={size_n}, K={size_k} must satisfy N%{n_tile}==0 and K%{k_tile}==0")
-        q = weight.reshape((experts, size_n // n_tile, n_tile, size_k // k_tile, k_tile))
-        q = q.permute((0, 1, 3, 2, 4)).contiguous()
-        return q.reshape((experts, size_n // k_tile, size_k * k_tile))
-    raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
+    return pack_i8_contiguous_weight_gfx936_asm_inplace(weight, k_tile=k_tile, n_tile=n_tile)
 
 
 def pack_i8_contiguous_weight_gfx936_asm_inplace(
@@ -96,15 +109,10 @@ def pack_i8_contiguous_weight_gfx936_asm_inplace(
     k_tile: int = 16,
     n_tile: int = 16,
 ) -> torch.Tensor:
-    """Pack gfx936 contiguous ASM weights expert-by-expert to reduce peak memory.
-
-    This rewrites ``weight`` storage in-place. Callers that still need the
-    original [E,N,K] values should pass a clone.
-    """
     if weight.element_size() != 1:
         raise ValueError("weight must be an 8-bit tensor")
     if not weight.is_contiguous():
-        weight = weight.contiguous()
+        raise ValueError("low-memory contiguous ASM pack requires contiguous weight input")
 
     if weight.dim() == 2:
         size_n, size_k = weight.shape
@@ -144,27 +152,9 @@ def pack_i8_masked_weight_gfx936_asm(
     k_tile1: int = 4,
     n_tile: int = 16,
 ) -> torch.Tensor:
-    if weight.element_size() != 1:
-        raise ValueError("weight must be an 8-bit tensor")
-    if weight.dim() == 2:
-        size_n, size_k = weight.shape
-        if size_n % n_tile != 0 or size_k % (k_tile * k_tile1) != 0:
-            raise ValueError(
-                f"N={size_n}, K={size_k} must satisfy N%{n_tile}==0 and K%{k_tile * k_tile1}==0"
-            )
-        q = weight.reshape((size_n // n_tile, n_tile, size_k // (k_tile * k_tile1), k_tile1, k_tile))
-        q = q.permute((2, 0, 3, 1, 4)).contiguous()
-        return q.view(size_n // n_tile, size_k * n_tile)
-    if weight.dim() == 3:
-        experts, size_n, size_k = weight.shape
-        if size_n % n_tile != 0 or size_k % (k_tile * k_tile1) != 0:
-            raise ValueError(
-                f"N={size_n}, K={size_k} must satisfy N%{n_tile}==0 and K%{k_tile * k_tile1}==0"
-            )
-        q = weight.reshape((experts, size_n // n_tile, n_tile, size_k // (k_tile * k_tile1), k_tile1, k_tile))
-        q = q.permute((0, 3, 1, 4, 2, 5)).contiguous()
-        return q.view(experts, size_n // n_tile, size_k * n_tile)
-    raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
+    return pack_i8_masked_weight_gfx936_asm_inplace(
+        weight, k_tile=k_tile, k_tile1=k_tile1, n_tile=n_tile
+    )
 
 
 def pack_i8_masked_weight_gfx936_asm_inplace(
@@ -173,15 +163,10 @@ def pack_i8_masked_weight_gfx936_asm_inplace(
     k_tile1: int = 4,
     n_tile: int = 16,
 ) -> torch.Tensor:
-    """Pack gfx936 masked ASM weights expert-by-expert to reduce peak memory.
-
-    This rewrites ``weight`` storage in-place. Callers that still need the
-    original [E,N,K] values should pass a clone.
-    """
     if weight.element_size() != 1:
         raise ValueError("weight must be an 8-bit tensor")
     if not weight.is_contiguous():
-        weight = weight.contiguous()
+        raise ValueError("low-memory masked ASM pack requires contiguous weight input")
 
     k_pack = k_tile * k_tile1
     if weight.dim() == 2:
@@ -240,9 +225,7 @@ def marlin_i8_contiguous_weight(
     if _is_gfx936_contiguous_arch(arch):
         if shuffle_unique == 1:
             return pack_i8_contiguous_weight_gfx936_w6(weight)
-        if low_memory:
-            return pack_i8_contiguous_weight_gfx936_asm_inplace(weight)
-        return pack_i8_contiguous_weight_gfx936_asm(weight)
+        return pack_i8_contiguous_weight_gfx936_asm_inplace(weight)
     raise RuntimeError(
         f"marlin_i8_contiguous_weight does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
@@ -263,9 +246,7 @@ def marlin_i8_masked_weight(
     if _is_gfx936_contiguous_arch(arch):
         if shuffle_unique == 1:
             return pack_i8_contiguous_weight_gfx936_w6(weight)
-        if low_memory:
-            return pack_i8_masked_weight_gfx936_asm_inplace(weight)
-        return pack_i8_masked_weight_gfx936_asm(weight)
+        return pack_i8_masked_weight_gfx936_asm_inplace(weight)
     raise RuntimeError(
         f"marlin_i8_masked_weight does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
