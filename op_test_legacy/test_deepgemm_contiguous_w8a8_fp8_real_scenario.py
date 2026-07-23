@@ -81,6 +81,13 @@ def _print_bench(label, m, n, k, elapsed_us):
     print(f"{label} - M{m}xN{n}xK{k}, 平均耗时: {elapsed_us:.2f} us, TFLOPS: {tflops:.2f}")
 
 
+def _generate_seeded_case(seed: int, num_groups: int, expected_m_per_group: int, n: int, k: int):
+    random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    return generate_m_grouped_contiguous(num_groups, expected_m_per_group, n, k)
+
+
 def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
     num_groups = 32
     expected_m_per_group_list = [ 64,128,256,512,1024]
@@ -98,14 +105,13 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
         for n_val in n_list:
             for me in expected_m_per_group_list:
                 expected_m_per_group, n, k = me, n_val, k_val
-                m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
-                    num_groups, expected_m_per_group, n, k
+                case_seed = 20260723 + k * 100000 + n * 100 + expected_m_per_group
+                m, a, b, m_indices, d, _ = _generate_seeded_case(
+                    case_seed, num_groups, expected_m_per_group, n, k
                 )
                 print("m:{} n:{} k:{} (fp8)".format(m, n, k))
-                a_f8, a_scale = a
                 b_f8, b_scale = b
                 b_packed = [pack_int8_weight_enk_to_w6_low_latency(b_f8), b_scale]
-                w_asm = weight8bit_nt_kpack2_marlin(b_f8)
                 block_m, block_n, n_loop_num = select_fp8_contig_hipc_config(m)
                 print(
                     f"selected HIP config: BLOCK_M={block_m} BLOCK_N={block_n} "
@@ -113,18 +119,7 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
                 )
 
                 m_grouped_fp8_gemm_nt_contiguous(a, b_packed, d, m_indices)
-                op.m_grouped_fp8_gemm_nt_contiguous(
-                    a_f8, w_asm, ref_d, a_scale, b_scale, m_indices, 1000
-                )
                 torch.cuda.synchronize()
-
-                if acc_check:
-                    ok = check_fp8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
-                    
-                    if not ok:
-                        print("FP8 精度检查不合格（HIP vs ASM）！！！")
-                    else:
-                        print("FP8 精度检查合格（HIP vs ASM）！！！")
 
                 elapsed_hip = triton.testing.do_bench(
                     lambda: m_grouped_fp8_gemm_nt_contiguous(
@@ -133,9 +128,32 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
                     quantiles=None,
                     return_mode="mean",
                 ) * 1000
+                del a, b, b_f8, b_scale, b_packed, m_indices
+                torch.cuda.empty_cache()
+
+                m_asm, a_asm, b_asm, m_indices_asm, ref_d, _ = _generate_seeded_case(
+                    case_seed, num_groups, expected_m_per_group, n, k
+                )
+                assert m_asm == m
+                a_f8, a_scale = a_asm
+                b_f8, b_scale = b_asm
+                w_asm = weight8bit_nt_kpack2_marlin(b_f8)
+                op.m_grouped_fp8_gemm_nt_contiguous(
+                    a_f8, w_asm, ref_d, a_scale, b_scale, m_indices_asm, 1000
+                )
+                torch.cuda.synchronize()
+
+                if acc_check:
+                    ok = check_fp8_precision(ref_d, d, m_indices_asm, rtol=1e-2, atol=5e-2)
+
+                    if not ok:
+                        print("FP8 精度检查不合格（HIP vs ASM）！！！")
+                    else:
+                        print("FP8 精度检查合格（HIP vs ASM）！！！")
+
                 elapsed_asm = triton.testing.do_bench(
                     lambda: op.m_grouped_fp8_gemm_nt_contiguous(
-                        a_f8, w_asm, ref_d, a_scale, b_scale, m_indices, 1000
+                        a_f8, w_asm, ref_d, a_scale, b_scale, m_indices_asm, 1000
                     ),
                     quantiles=None,
                     return_mode="mean",

@@ -733,21 +733,6 @@ _CUSTOMER_K_TILE = 16
 _CUSTOMER_K_PACK = _CUSTOMER_K_TILE * 4
 
 
-def _logical_int8_weight_2d_to_w6(
-    w2d: torch.Tensor, num_experts: int, n: int, k: int
-) -> torch.Tensor:
-    n_in = _CUSTOMER_N_TILE
-    n_out_band = n // n_in
-    k_in_tile = _CUSTOMER_K_TILE
-    k_mid = 4
-    k_out_band = k // (k_in_tile * k_mid)
-    return (
-        w2d.reshape(num_experts, n_out_band, n_in, k_out_band, k_mid, k_in_tile)
-        .permute(0, 3, 1, 4, 2, 5)
-        .contiguous()
-    )
-
-
 def _validate_int8_weight_enk_for_w6(weight_enk: torch.Tensor) -> tuple[int, int, int]:
     if weight_enk.dim() != 3:
         raise ValueError(
@@ -764,18 +749,13 @@ def _validate_int8_weight_enk_for_w6(weight_enk: torch.Tensor) -> tuple[int, int
 
 
 def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Tensor:
-    """Pack [E, N, K] 8-bit weights into W6 layout without modifying input."""
-    num_experts, n, k = _validate_int8_weight_enk_for_w6(weight_enk)
-    return _logical_int8_weight_2d_to_w6(
-        weight_enk.contiguous(), num_experts, n, k
-    )
+    return pack_int8_weight_enk_to_w6_low_latency_inplace(weight_enk)
 
 
 def pack_int8_weight_enk_to_w6_low_latency_inplace(weight_enk: torch.Tensor) -> torch.Tensor:
-    """Pack [E, N, K] 8-bit weights into W6 layout by reusing input storage."""
     num_experts, n, k = _validate_int8_weight_enk_for_w6(weight_enk)
     if not weight_enk.is_contiguous():
-        weight_enk = weight_enk.contiguous()
+        raise ValueError("low-memory W6 pack requires contiguous [E,N,K] weight input")
 
     stride_n, stride_k = weight_enk.stride()[1:]
     w7_shape = (
