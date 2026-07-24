@@ -191,6 +191,29 @@ def m_grouped_w8a8_gemm_nt_masked_impl(a: tuple[torch.Tensor, torch.Tensor],
     return output
 
 
+
+def m_grouped_w8a8_gemm_nt_compact_masked(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expert_offsets: torch.Tensor,
+    expected_m_per_group: int,
+) -> torch.Tensor:
+    input, a_scale = a
+    b_qweight, b_scale = b
+    return op.m_grouped_marlin_w8a8_gemm_nt_compact_masked(
+        input,
+        b_qweight,
+        d,
+        a_scale,
+        b_scale,
+        masked_m,
+        expert_offsets,
+        expected_m_per_group,
+    )
+
+
 def m_grouped_i8_gemm_nt_masked(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
