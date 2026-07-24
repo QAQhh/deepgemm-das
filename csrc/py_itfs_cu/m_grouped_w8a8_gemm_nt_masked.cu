@@ -62,7 +62,8 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   torch::Tensor b_scale,
   torch::Tensor masked_m,
   uint32_t expected_m_per_group, 
-  uint32_t experts_num) {
+  uint32_t experts_num,
+  const torch::Tensor* expert_offsets = nullptr) {
 
   const int size_m = input.size(1); 
   const int size_n = b_scale.size(1);
@@ -134,33 +135,49 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   debug_host = malloc(debug_size);
   hipMalloc((void **)&debug_device, debug_size);
   #endif
-  hipFunctionArgs.debugBuffer = debug_device;
+  hipFunctionArgs.debugBuffer =
+      expert_offsets == nullptr ? debug_device : expert_offsets->data_ptr();
   size_t argsSize = sizeof(hipFunctionArgs);
 
+  const bool compact_layout = expert_offsets != nullptr;
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   char funcName[1024], w8a8_groupgemm_co_file[1024];
   memset(funcName, 0x0, sizeof(funcName));
   memset(w8a8_groupgemm_co_file, 0x0, sizeof(w8a8_groupgemm_co_file));
   
   if (output.scalar_type() == at::ScalarType::BFloat16) {
-    sprintf(funcName, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
-    sprintf(w8a8_groupgemm_co_file, "deepgemm_groupgemm_masked_w8a8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
+    if (compact_layout) {
+      sprintf(funcName, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_COMPACT_MASKED", BLOCKM, BLOCKN, BLOCKK);
+      sprintf(w8a8_groupgemm_co_file, "deepgemm_groupgemm_compact_masked_w8a8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
+    } else {
+      sprintf(funcName, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
+      sprintf(w8a8_groupgemm_co_file, "deepgemm_groupgemm_masked_w8a8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
+    }
   } else {
     TORCH_CHECK(false, "moe_groupgemm_w8a8 only supports outputType in [BFloat16]");
   }
 
-  static AiterAsmKernel moe_groupgemm_marlin_w8a8(funcName, w8a8_groupgemm_co_file);
-  moe_groupgemm_marlin_w8a8.launch_kernel_ext({
-    &hipFunctionArgs,
-    &argsSize,
-    globalWorkSize[0],           // gdx
-    globalWorkSize[1],           // gdy
-    globalWorkSize[2],           // gdz
-    localWorkSize[0],            // bdx: 12 wv64
-    localWorkSize[1],            // bdy
-    localWorkSize[2],            // bdz
-    stream
-  });
+  auto launch_kernel = [&](AiterAsmKernel& kernel) {
+    kernel.launch_kernel_ext({
+      &hipFunctionArgs,
+      &argsSize,
+      globalWorkSize[0],           // gdx
+      globalWorkSize[1],           // gdy
+      globalWorkSize[2],           // gdz
+      localWorkSize[0],            // bdx: 12 wv64
+      localWorkSize[1],            // bdy
+      localWorkSize[2],            // bdz
+      stream
+    });
+  };
+
+  if (compact_layout) {
+    static AiterAsmKernel compact_kernel(funcName, w8a8_groupgemm_co_file);
+    launch_kernel(compact_kernel);
+  } else {
+    static AiterAsmKernel dense_kernel(funcName, w8a8_groupgemm_co_file);
+    launch_kernel(dense_kernel);
+  }
   
   #if DEBUG
   // AT_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1819,5 +1836,78 @@ torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
 #endif
   return output;
 }
+
+torch::Tensor m_grouped_marlin_w8a8_gemm_nt_compact_masked(
+  torch::Tensor input,
+  torch::Tensor b_qweight,
+  torch::Tensor output,
+  torch::Tensor a_scale,
+  torch::Tensor b_scale,
+  torch::Tensor masked_m,
+  torch::Tensor expert_offsets,
+  int expected_m_per_group) {
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  TORCH_CHECK(
+      input.is_cuda() && input.is_contiguous() && input.dim() == 2 &&
+          input.scalar_type() == torch::kInt8,
+      "compact input must be contiguous CUDA int8 [capacity, hidden]");
+  TORCH_CHECK(
+      output.is_cuda() && output.is_contiguous() && output.dim() == 2 &&
+          output.scalar_type() == torch::kBFloat16,
+      "compact output must be contiguous CUDA bfloat16 [capacity, hidden]");
+  TORCH_CHECK(
+      a_scale.is_cuda() && a_scale.is_contiguous() &&
+          a_scale.scalar_type() == torch::kFloat32 &&
+          a_scale.size(0) == input.size(0),
+      "compact activation scale must be contiguous CUDA float32 and match rows");
+  TORCH_CHECK(
+      masked_m.is_cuda() && masked_m.is_contiguous() &&
+          masked_m.scalar_type() == torch::kInt32 && masked_m.dim() == 1,
+      "masked_m must be contiguous CUDA int32 [experts]");
+  TORCH_CHECK(
+      expert_offsets.is_cuda() && expert_offsets.is_contiguous() &&
+          expert_offsets.scalar_type() == torch::kInt32 &&
+          expert_offsets.sizes() == masked_m.sizes(),
+      "expert_offsets must be contiguous CUDA int32 [experts]");
+  TORCH_CHECK(
+      b_qweight.is_cuda() && b_qweight.is_contiguous() &&
+          b_qweight.size(0) == masked_m.size(0),
+      "compact weights and masked_m expert dimensions must match");
+  TORCH_CHECK(
+      b_scale.is_cuda() && b_scale.is_contiguous() &&
+          b_scale.size(0) == masked_m.size(0),
+      "compact weight scales and masked_m expert dimensions must match");
+  TORCH_CHECK(
+      output.size(0) == input.size(0),
+      "compact input and output capacities must match");
+  TORCH_CHECK(
+      expected_m_per_group > 0,
+      "expected_m_per_group must be positive");
+
+  const uint32_t experts_num = b_qweight.size(0);
+  auto input_3d = input.view({1, input.size(0), input.size(1)});
+  auto output_3d = output.view({1, output.size(0), output.size(1)});
+  auto scale_3d = a_scale.reshape({1, input.size(0), -1});
+
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+    at::ScalarType::Half,
+    at::ScalarType::BFloat16,
+    output.scalar_type(), "m_groupgemm_w8a8_compact_TN_impl", [&] {
+      _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl<
+          256, 256, 128, scalar_t>(
+          input_3d,
+          b_qweight,
+          output_3d,
+          scale_3d,
+          b_scale,
+          masked_m,
+          expected_m_per_group,
+          experts_num,
+          &expert_offsets);
+    });
+  return output;
+}
+
 
 } // namespace deepgemm
