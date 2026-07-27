@@ -1642,14 +1642,14 @@ void launch_grouped_marlin_w8a8_gemm_nt_masked_decode_persistent(const GroupGemm
   const uint32_t size_k = params.size_k;
   
   // 设置kernel参数
-  static int DCU_CUS = []() {
+  static int HCU_CUS = []() {
                             const char* env = std::getenv("DEEPGEMM_GPU_CUS");
                             return env ? std::strtol(env, nullptr, 10) : 64;
                         }();
   
   const int n_blocks = DIVIDE(size_n, BLOCK_SIZE_N);     // n方向block数
-  const int persistent_thread_block = std::lcm(n_blocks, DCU_CUS); // * 2; // 持续化线程块数量设置为n_blocks的整数倍，且不小于2*DCU_CUS
-  // std::cout << "zhenggf, DEEPGEMM_GPU_CUS=" << DCU_CUS << std::endl;
+  const int persistent_thread_block = std::lcm(n_blocks, HCU_CUS); // * 2; // 持续化线程块数量设置为n_blocks的整数倍，且不小于2*HCU_CUS
+  // std::cout << "zhenggf, DEEPGEMM_GPU_CUS=" << HCU_CUS << std::endl;
   // std::cout << "zhenggf, persistent_thread_block=" << persistent_thread_block << std::endl;
   gridDim.z = 1; // m方向
   gridDim.y = persistent_thread_block/n_blocks;
