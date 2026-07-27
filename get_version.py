@@ -29,13 +29,13 @@ def _get_version():
 def _make_version_file(version, sha, abi, dtk, torch_version, branch):
     sha = "Unknown" if sha is None else sha
     torch_version = '.'.join(torch_version.split('.')[:2])
-    # dcu_version = f"{version}+das1.1git{sha}.abi{abi}.dtk{dtk}.torch{torch_version}"
+    # hcu_version = f"{version}+das1.1git{sha}.abi{abi}.dtk{dtk}.torch{torch_version}"
     if os.getenv("BUILD_OPENDAS"):
-        dcu_version = f"{version}+das.dtk{dtk}"
+        hcu_version = f"{version}+das.dtk{dtk}"
     else:
-        dcu_version = f"{version}+das.dtk{dtk}.{sha}"
-    print("dcu_version")
-    print(dcu_version)
+        hcu_version = f"{version}+das.dtk{dtk}.{sha}"
+    print("hcu_version")
+    print(hcu_version)
     version_path = ROOT_DIR / "deepgemm" / "version.py"
     # 确保目录存在
     version_path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,8 +46,8 @@ def _make_version_file(version, sha, abi, dtk, torch_version, branch):
         f.write(f"abi = 'abi{abi}'\n")
         f.write(f"dtk = '{dtk}'\n")
         f.write(f"torch_version = '{torch_version}'\n")
-        f.write(f"dcu_version = '{dcu_version}'\n")
-    return dcu_version
+        f.write(f"hcu_version = '{hcu_version}'\n")
+    return hcu_version
 
 def get_dtk_version(ROCM_HOME):
     dtk_version = _run_cmd(["cat", os.path.join(ROCM_HOME, '.info/rocm_version')])

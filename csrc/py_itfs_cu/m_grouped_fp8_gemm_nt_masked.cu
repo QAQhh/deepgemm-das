@@ -1088,7 +1088,7 @@ void launch_grouped_marlin_w8a8_fp8_masked_decode_persistent(const GroupGemmPara
   const uint32_t size_n = params.size_n;
   const uint32_t size_k = params.size_k;
   
-  static int DCU_CUS = []() {
+  static int HCU_CUS = []() {
       const char* env = std::getenv("DEEPGEMM_GPU_CUS");
       return env ? std::strtol(env, nullptr, 10) : 64;
   }();
@@ -1096,7 +1096,7 @@ void launch_grouped_marlin_w8a8_fp8_masked_decode_persistent(const GroupGemmPara
   int parallel = 2;
   gridDim.z = 1;
   gridDim.y = 1;
-  gridDim.x = parallel * DCU_CUS;
+  gridDim.x = parallel * HCU_CUS;
 
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
   const int paddingN = (WARP_N + 1) * (BLOCK_SIZE_N / WARP_N);
