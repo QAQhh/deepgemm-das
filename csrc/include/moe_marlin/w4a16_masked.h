@@ -425,7 +425,10 @@ __global__ void __launch_bounds__(NUM_WARPS * 64, 1) w4a16_masked_mfma_kernel(
     union_vec_opt_w4a16<uint32_t, WARP_K / 32> B_int_reg;
     reg_bf16_fp16<scalar_t2> B_reg[PIPE_DEQUANT_MFMA ? 1 : WARP_K / 32];
     floatx4 C_reg[N_REUSE];
-    const floatx4 Zero_reg = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int nr = 0; nr < N_REUSE; ++nr) {
+      C_reg[nr] = {0.0f, 0.0f, 0.0f, 0.0f};
+    }
 
     const uint64_t a_base =
         (static_cast<uint64_t>(expert_id) * size_m + m_base) * size_k;
@@ -627,33 +630,18 @@ __global__ void __launch_bounds__(NUM_WARPS * 64, 1) w4a16_masked_mfma_kernel(
           if (valid_n_tile_arr[nr]) {
             #pragma unroll
             for (int k_tile = 0; k_tile < WARP_K / MFMA_K; ++k_tile) {
-              if (k128 == 0 && k_tile == 0) {
-                C_reg[nr] = mmac<T, float>(
-                    vec4_Element<T>{
-                        A_reg.input_half[k_tile * 8 + 0],
-                        A_reg.input_half[k_tile * 8 + 4],
-                        A_reg.input_half[k_tile * 8 + 1],
-                        A_reg.input_half[k_tile * 8 + 5]},
-                    vec4_Element<T>{
-                        B_reg[k_tile].vec2_i16[0][0],
-                        B_reg[k_tile].vec2_i16[0][1],
-                        B_reg[k_tile].vec2_i16[1][0],
-                        B_reg[k_tile].vec2_i16[1][1]},
-                    Zero_reg);
-              } else {
-                C_reg[nr] = mmac<T, float>(
-                    vec4_Element<T>{
-                        A_reg.input_half[k_tile * 8 + 0],
-                        A_reg.input_half[k_tile * 8 + 4],
-                        A_reg.input_half[k_tile * 8 + 1],
-                        A_reg.input_half[k_tile * 8 + 5]},
-                    vec4_Element<T>{
-                        B_reg[k_tile].vec2_i16[0][0],
-                        B_reg[k_tile].vec2_i16[0][1],
-                        B_reg[k_tile].vec2_i16[1][0],
-                        B_reg[k_tile].vec2_i16[1][1]},
-                    C_reg[nr]);
-              }
+              C_reg[nr] = mmac<T, float>(
+                  vec4_Element<T>{
+                      A_reg.input_half[k_tile * 8 + 0],
+                      A_reg.input_half[k_tile * 8 + 4],
+                      A_reg.input_half[k_tile * 8 + 1],
+                      A_reg.input_half[k_tile * 8 + 5]},
+                  vec4_Element<T>{
+                      B_reg[k_tile].vec2_i16[0][0],
+                      B_reg[k_tile].vec2_i16[0][1],
+                      B_reg[k_tile].vec2_i16[1][0],
+                      B_reg[k_tile].vec2_i16[1][1]},
+                  C_reg[nr]);
 
               C_reg[nr] = mmac<T, float>(
                   vec4_Element<T>{
@@ -738,33 +726,18 @@ __global__ void __launch_bounds__(NUM_WARPS * 64, 1) w4a16_masked_mfma_kernel(
             }
 
             if (valid_n_tile_arr[nr]) {
-              if (k128 == 0 && k_tile == 0) {
-                C_reg[nr] = mmac<T, float>(
-                    vec4_Element<T>{
-                        A_reg.input_half[k_tile * 8 + 0],
-                        A_reg.input_half[k_tile * 8 + 4],
-                        A_reg.input_half[k_tile * 8 + 1],
-                        A_reg.input_half[k_tile * 8 + 5]},
-                    vec4_Element<T>{
-                        B_reg[0].vec2_i16[0][0],
-                        B_reg[0].vec2_i16[0][1],
-                        B_reg[0].vec2_i16[1][0],
-                        B_reg[0].vec2_i16[1][1]},
-                    Zero_reg);
-              } else {
-                C_reg[nr] = mmac<T, float>(
-                    vec4_Element<T>{
-                        A_reg.input_half[k_tile * 8 + 0],
-                        A_reg.input_half[k_tile * 8 + 4],
-                        A_reg.input_half[k_tile * 8 + 1],
-                        A_reg.input_half[k_tile * 8 + 5]},
-                    vec4_Element<T>{
-                        B_reg[0].vec2_i16[0][0],
-                        B_reg[0].vec2_i16[0][1],
-                        B_reg[0].vec2_i16[1][0],
-                        B_reg[0].vec2_i16[1][1]},
-                    C_reg[nr]);
-              }
+              C_reg[nr] = mmac<T, float>(
+                  vec4_Element<T>{
+                      A_reg.input_half[k_tile * 8 + 0],
+                      A_reg.input_half[k_tile * 8 + 4],
+                      A_reg.input_half[k_tile * 8 + 1],
+                      A_reg.input_half[k_tile * 8 + 5]},
+                  vec4_Element<T>{
+                      B_reg[0].vec2_i16[0][0],
+                      B_reg[0].vec2_i16[0][1],
+                      B_reg[0].vec2_i16[1][0],
+                      B_reg[0].vec2_i16[1][1]},
+                  C_reg[nr]);
 
               C_reg[nr] = mmac<T, float>(
                   vec4_Element<T>{
@@ -795,33 +768,18 @@ __global__ void __launch_bounds__(NUM_WARPS * 64, 1) w4a16_masked_mfma_kernel(
           if (valid_n_tile_arr[nr]) {
             #pragma unroll
             for (int k_tile = 0; k_tile < WARP_K / MFMA_K; ++k_tile) {
-              if (k128 == 0 && k_tile == 0) {
-                C_reg[nr] = mmac<T, float>(
-                    vec4_Element<T>{
-                        A_reg.input_half[k_tile * 8 + 0],
-                        A_reg.input_half[k_tile * 8 + 4],
-                        A_reg.input_half[k_tile * 8 + 1],
-                        A_reg.input_half[k_tile * 8 + 5]},
-                    vec4_Element<T>{
-                        B_reg[k_tile].vec2_i16[0][0],
-                        B_reg[k_tile].vec2_i16[0][1],
-                        B_reg[k_tile].vec2_i16[1][0],
-                        B_reg[k_tile].vec2_i16[1][1]},
-                    Zero_reg);
-              } else {
-                C_reg[nr] = mmac<T, float>(
-                    vec4_Element<T>{
-                        A_reg.input_half[k_tile * 8 + 0],
-                        A_reg.input_half[k_tile * 8 + 4],
-                        A_reg.input_half[k_tile * 8 + 1],
-                        A_reg.input_half[k_tile * 8 + 5]},
-                    vec4_Element<T>{
-                        B_reg[k_tile].vec2_i16[0][0],
-                        B_reg[k_tile].vec2_i16[0][1],
-                        B_reg[k_tile].vec2_i16[1][0],
-                        B_reg[k_tile].vec2_i16[1][1]},
-                    C_reg[nr]);
-              }
+              C_reg[nr] = mmac<T, float>(
+                  vec4_Element<T>{
+                      A_reg.input_half[k_tile * 8 + 0],
+                      A_reg.input_half[k_tile * 8 + 4],
+                      A_reg.input_half[k_tile * 8 + 1],
+                      A_reg.input_half[k_tile * 8 + 5]},
+                  vec4_Element<T>{
+                      B_reg[k_tile].vec2_i16[0][0],
+                      B_reg[k_tile].vec2_i16[0][1],
+                      B_reg[k_tile].vec2_i16[1][0],
+                      B_reg[k_tile].vec2_i16[1][1]},
+                  C_reg[nr]);
 
               C_reg[nr] = mmac<T, float>(
                   vec4_Element<T>{
