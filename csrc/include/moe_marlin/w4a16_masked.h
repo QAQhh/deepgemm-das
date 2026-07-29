@@ -1292,8 +1292,8 @@ void launch_w4a16_masked(
     int64_t max_tokens,
     int64_t experts) {
   constexpr int NUM_SM = 360;
-  constexpr int NUM_WARPS = 16;
   constexpr int NUM_WARPS8 = 8;
+  constexpr int NUM_WARPS4 = 4;
   constexpr int TILE_N = 16;
 
   const int size_m = matrix_a.size(1);
@@ -1306,42 +1306,18 @@ void launch_w4a16_masked(
       matrix_b_scale.dim() == 3,
       "default W4A16 masked path expects plain scale layout [E,N,K//32]");
 
-  const int dense_switch_m = size_k <= 2048 ? 8 : 5;
-  const bool use_dense_path = size_m > 16 && expected_m >= dense_switch_m;
+  const int small_expected_m_switch = size_k <= 2048 ? 1 : 4;
+  const bool use_small_expected_m_path = expected_m <= small_expected_m_switch;
   const char* grid_env = std::getenv("DEEPGEMM_W4A16_GRID");
   const int grid_x = grid_env != nullptr ? std::atoi(grid_env) : NUM_SM;
   TORCH_CHECK(grid_x > 0, "DEEPGEMM_W4A16_GRID must be positive, got ", grid_x);
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
 
   // Keep only the production default instantiations. The older experimental
-  // launch fanout (scalar, LDS, m-reuse, tiled scale, PK off, etc.) triggered
-  // gfx936 compiler register-allocation crashes while compiling unused paths.
-  if (use_dense_path) {
-    const bool full_n_groups4 = (n_tiles % (NUM_WARPS * 4)) == 0;
-    if (size_m == 16) {
-      if (full_n_groups4) {
-        launch_w4a16_direct_a_kernel<
-            T, NUM_WARPS, NUM_SM, 4, false, false, false, false, false, false, true, true, true, false>(
-            matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
-            size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
-      } else {
-        launch_w4a16_direct_a_kernel<
-            T, NUM_WARPS, NUM_SM, 4, true, false, false, false, false, false, true, true, true, false>(
-            matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
-            size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
-      }
-    } else if (full_n_groups4) {
-      launch_w4a16_direct_a_kernel<
-          T, NUM_WARPS, NUM_SM, 4, false, false, false, false, false, false, false, true, true, false>(
-          matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
-          size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
-    } else {
-      launch_w4a16_direct_a_kernel<
-          T, NUM_WARPS, NUM_SM, 4, true, false, false, false, false, false, false, true, true, false>(
-          matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
-          size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
-    }
-  } else {
+  // launch fanout (scalar, LDS, m-reuse, tiled scale, PK off, dense multi-M,
+  // etc.) triggered gfx936 compiler register-allocation crashes while
+  // compiling unused paths.
+  if (use_small_expected_m_path) {
     const bool full_n_groups2 = (n_tiles % (NUM_WARPS8 * 2)) == 0;
     if (full_n_groups2) {
       launch_w4a16_direct_a_kernel<
@@ -1351,6 +1327,19 @@ void launch_w4a16_masked(
     } else {
       launch_w4a16_direct_a_kernel<
           T, NUM_WARPS8, NUM_SM, 2, true, false, false, true, true, false, false, true, false, false>(
+          matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
+          size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
+    }
+  } else {
+    const bool full_n_groups4 = (n_tiles % (NUM_WARPS4 * 4)) == 0;
+    if (full_n_groups4) {
+      launch_w4a16_direct_a_kernel<
+          T, NUM_WARPS4, NUM_SM, 4, false, false, false, true, true, false, false, true, false, false>(
+          matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
+          size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
+    } else {
+      launch_w4a16_direct_a_kernel<
+          T, NUM_WARPS4, NUM_SM, 4, true, false, false, true, true, false, false, true, false, false>(
           matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c,
           size_m, size_n, size_k, static_cast<int>(experts), grid_x, stream);
     }
