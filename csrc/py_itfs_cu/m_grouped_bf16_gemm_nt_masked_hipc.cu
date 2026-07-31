@@ -652,136 +652,155 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
   const Element* __restrict__ input,
   const Element* __restrict__ qweight,
   Element* __restrict__ output,
-  const float* __restrict__ topk_weights,
-  const int32_t* __restrict__ sorted_token_ids,
-  const int32_t* __restrict__ expert_ids,
-  const int32_t* __restrict__ num_tokens_post_pad,
+  const float* __restrict__ topk_weights, // nullptr
+  const int32_t* __restrict__ sorted_token_ids, // nullptr
+  const int32_t* __restrict__ expert_ids, // masked_m
+  const int32_t* __restrict__ num_tokens_post_pad, // nullptr
   uint32_t size_m,
   uint32_t size_n,
   uint32_t size_k,
-  uint32_t size_kb,
-  uint32_t sorted_token_lens,
-  uint32_t top_k,
-  uint32_t delta,
+  uint32_t size_kb, // 1 ?
+  uint32_t sorted_token_lens, // direct_blocks_per_expert
+  uint32_t top_k, // 1
+  uint32_t delta, // 1
   uint32_t expert_num
 ) {
-  const int bidx = blockIdx.z; // m方向，分别在三个方向上都有block pid_m m方向分块,可以理解为按照专家或者专家对应的token来并行
-  const int bidy = blockIdx.y; // n方向
-  const int bidz = blockIdx.x;
-  const int bytes_per_element = 2;
-  const int marlin_warp_k = 16;// marlin weight tile: 16x32
-  const int marlin_warp_n = 32;
-  const int marlin_warp_size = marlin_warp_k * marlin_warp_n;
-  const int marlin_stride_b = size_n * bytes_per_element;
-  const int real_size_n = (size_n * size_kb) / size_k;
+    const int bidx = blockIdx.z; // m方向，分别在三个方向上都有block pid_m m方向分块,可以理解为按照专家或者专家对应的token来并行
+    const int bidy = blockIdx.y; // n方向
+    const int bidz = blockIdx.x;
 
-  if (bidx * BLOCK_SIZE_M >= num_tokens_post_pad[0]) return; // 对于无效的block,直接返回
-  if (!w16a16_ck_valid_up(sorted_token_ids[bidx * BLOCK_SIZE_M], size_m, top_k)) return; // 对于无效的block,直接返回
-
-  constexpr int STAGES = BLOCK_SIZE_K/WARP_K; //1
-  const uint32_t delta_bidx = bidx / delta;
-  const int32_t expert_id = expert_ids[delta_bidx]; // 专家的索引
-
-  if(expert_id >=expert_num || expert_id <0) return;
-
-  const uint64_t expert_offset = ((uint64_t)size_n) * size_kb * expert_id; // 这个是对应专家的weight偏移
-  const uint64_t qweight_offset = expert_offset + bidy * (BLOCK_SIZE_N/marlin_warp_n) * marlin_warp_size ; // 具体偏移到对应专家的weight的某一个小的分块
-
-  const uint32_t output_offset = bidy *  BLOCK_SIZE_N;
-  auto g_qweight = qweight + qweight_offset;
-  auto g_input = input;
-
-  Element* g_output;
-  extern __shared__ uint8_t smem[]; // 声明lds信息
-  Element* input_lds = (Element*)&(smem); // 输入lds首地址,首地址开始分配给input
-  Element* qweight_lds = input_lds + STAGES * (BLOCK_SIZE_M * WARP_K); // 按照最简单的方式分块
-  uint16_t* output_lds = (uint16_t*)&(smem); // 重复使用lds,留给output_lds
-
-  g_output = output + output_offset;
-
-  constexpr int mfma_m = 16;
-  constexpr int mfma_n = 16;
-  constexpr int mfma_k = 16;
-
-  int warp_id_vec = threadIdx.x / 64;
-  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
-  int lane_id = threadIdx.x & 63;
-  int row_id = lane_id % 16;
-  int col_id = lane_id / 16;
-
-  const int warp_n_num = BLOCK_SIZE_N / WARP_N;
-
-  int warp_n_id = warp_id % warp_n_num; //0
-  int warp_m_id = warp_id / warp_n_num; //0
-  constexpr int dwordx4_num_elements = 8;
-  constexpr int N_thread = BLOCK_SIZE_N / dwordx4_num_elements;  //N方向需要的线程数 使用dwordx4即8个bf16
-  // const int m_num_threads = std::max(64 / N_thread, 1);
-  const int m_num_threads = 64 / N_thread; // 要求BLOCK_SIZE_N <= 512
-  const int n_num_threads = 64 / m_num_threads;
-  const int m_thread_idx = lane_id / n_num_threads;
-  const int n_thread_idx = lane_id & (n_num_threads-1);
-
-  const int *sorted_token_ids_offset = sorted_token_ids;
-
-  w16_union_vec<Element,4> A_reg[WARP_M/mfma_m * STAGES][WARP_K/mfma_k];
-  w16_union_vec<Element,8> B_reg[WARP_N/marlin_warp_n][WARP_K/marlin_warp_k];
-
-  floatx4 C_reg[1][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0};
-  int token_index_arr[BLOCK_SIZE_M / (m_num_threads*WARP_NUM)];
-  #pragma unroll
-  for(int m_idx = 0; m_idx < BLOCK_SIZE_M/(m_num_threads*WARP_NUM); m_idx++) {
-    const int token_index = w16a16_ck_flat_id(sorted_token_ids[std::min(bidx * BLOCK_SIZE_M + m_idx*m_num_threads*WARP_NUM + warp_id * m_num_threads + m_thread_idx, int(sorted_token_lens - 1))], top_k);
-    token_index_arr[m_idx] = token_index;
-  }
-
-  if(tail_N_process){
-  MOE_W16A16_MARLIN_HIP_NT_prefill_kernel_remainder<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, Element>
-    (g_input, g_qweight, input_lds, qweight_lds, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_n, top_k, sorted_token_ids_offset, sorted_token_lens, expert_id, bidx,bidy);
-  }
-  else{
-  MOE_W16A16_MARLIN_HIP_NT_prefill_kernel<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, Element>
-    (g_input, g_qweight, input_lds, qweight_lds, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_n, top_k, sorted_token_ids_offset, sorted_token_lens, expert_id, bidx);
-  }
+    // mychange
+    const bool direct_masked = sorted_token_ids == nullptr;
+    const int32_t* masked_m = expert_ids;
+    const int direct_blocks_per_expert = sorted_token_lens;
+    const int blocks_per_expert = direct_masked ? direct_blocks_per_expert : 0;
+    const int expert_id = direct_masked ? (bidx / blocks_per_expert) : expert_ids[bidx];
+    const int block_in_expert = direct_masked ? (bidx - expert_id * blocks_per_expert) : bidx;
+    const int block_m_base = direct_masked ? block_in_expert * BLOCK_SIZE_M : 0;
+    const int valid_m = direct_masked ? masked_m[expert_id] : 0;
 
 
-  //save output to lds
-  #pragma unroll
-  for(int min_tile_m = 0; min_tile_m < WARP_M / mfma_m; min_tile_m++){
+    const int bytes_per_element = 2;
+    const int marlin_warp_k = 16;// marlin weight tile: 16x32
+    const int marlin_warp_n = 32;
+    const int marlin_warp_size = marlin_warp_k * marlin_warp_n;
+    const int marlin_stride_b = size_n * bytes_per_element;
+    const int real_size_n = (size_n * size_kb) / size_k;
+
+    if (direct_masked) {
+        if (block_m_base >= valid_m) return;
+    } else {
+        if (bidx * BLOCK_SIZE_M >= num_tokens_post_pad[0]) return; // 对于无效的block,直接返回
+        if (!w16a16_ck_valid_up(sorted_token_ids[bidx * BLOCK_SIZE_M], size_m, top_k)) return; // 对于无效的block,直接返回
+    }
+
+
+    constexpr int STAGES = BLOCK_SIZE_K/WARP_K; //1
+    const uint32_t delta_bidx = bidx / delta;
+    // const int32_t expert_id = expert_ids[delta_bidx]; // 专家的索引
+
+    if(expert_id >=expert_num || expert_id <0) return;
+
+    const uint64_t expert_offset = ((uint64_t)size_n) * size_kb * expert_id; // 这个是对应专家的weight偏移
+    const uint64_t qweight_offset = expert_offset + bidy * (BLOCK_SIZE_N/marlin_warp_n) * marlin_warp_size ; // 具体偏移到对应专家的weight的某一个小的分块
+
+    const uint32_t output_offset = bidy *  BLOCK_SIZE_N;
+    auto g_qweight = qweight + qweight_offset;
+    auto g_input = input;
+
+    Element* g_output;
+    extern __shared__ uint8_t smem[]; // 声明lds信息
+    Element* input_lds = (Element*)&(smem); // 输入lds首地址,首地址开始分配给input
+    Element* qweight_lds = input_lds + STAGES * (BLOCK_SIZE_M * WARP_K); // 按照最简单的方式分块
+    uint16_t* output_lds = (uint16_t*)&(smem); // 重复使用lds,留给output_lds
+
+    g_output = output + output_offset;
+
+    constexpr int mfma_m = 16;
+    constexpr int mfma_n = 16;
+    constexpr int mfma_k = 16;
+
+    int warp_id_vec = threadIdx.x / 64;
+    int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
+    int lane_id = threadIdx.x & 63;
+    int row_id = lane_id % 16;
+    int col_id = lane_id / 16;
+
+    const int warp_n_num = BLOCK_SIZE_N / WARP_N;
+
+    int warp_n_id = warp_id % warp_n_num; //0
+    int warp_m_id = warp_id / warp_n_num; //0
+    constexpr int dwordx4_num_elements = 8;
+    constexpr int N_thread = BLOCK_SIZE_N / dwordx4_num_elements;  //N方向需要的线程数 使用dwordx4即8个bf16
+    // const int m_num_threads = std::max(64 / N_thread, 1);
+    const int m_num_threads = 64 / N_thread; // 要求BLOCK_SIZE_N <= 512
+    const int n_num_threads = 64 / m_num_threads;
+    const int m_thread_idx = lane_id / n_num_threads;
+    const int n_thread_idx = lane_id & (n_num_threads-1);
+
+    const int *sorted_token_ids_offset = sorted_token_ids;
+
+    w16_union_vec<Element,4> A_reg[WARP_M/mfma_m * STAGES][WARP_K/mfma_k];
+    w16_union_vec<Element,8> B_reg[WARP_N/marlin_warp_n][WARP_K/marlin_warp_k];
+
+    floatx4 C_reg[1][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0};
+    int token_index_arr[BLOCK_SIZE_M / (m_num_threads*WARP_NUM)];
+
+    #pragma unroll
+    for(int m_idx = 0; m_idx < BLOCK_SIZE_M/(m_num_threads*WARP_NUM); m_idx++) {
+        int row = 0; // TODO
+        const int token_index = direct_masked ? row : w16a16_ck_flat_id(sorted_token_ids[std::min(bidx * BLOCK_SIZE_M + m_idx*m_num_threads*WARP_NUM + warp_id * m_num_threads + m_thread_idx, int(sorted_token_lens - 1))], top_k);
+        token_index_arr[m_idx] = token_index;
+    }
+
+    if(tail_N_process){
+        MOE_W16A16_MARLIN_HIP_NT_prefill_kernel_remainder<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, Element>
+        (g_input, g_qweight, input_lds, qweight_lds, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_n, top_k, sorted_token_ids_offset, sorted_token_lens, expert_id, bidx,bidy);
+    }
+    else{
+        MOE_W16A16_MARLIN_HIP_NT_prefill_kernel<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, Element>
+        (g_input, g_qweight, input_lds, qweight_lds, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_n, top_k, sorted_token_ids_offset, sorted_token_lens, expert_id, bidx);
+    }
+
+
+    //save output to lds
+    #pragma unroll
+    for(int min_tile_m = 0; min_tile_m < WARP_M / mfma_m; min_tile_m++){
     #pragma unroll
     for(int min_tile_n = 0; min_tile_n < WARP_N / marlin_warp_n; min_tile_n++){
-      #pragma unroll
-      for(int n_tile = 0; n_tile < marlin_warp_n / mfma_n; n_tile++){
+        #pragma unroll
+        for(int n_tile = 0; n_tile < marlin_warp_n / mfma_n; n_tile++){
         #pragma unroll
         for(int reg_id = 0; reg_id < 4; reg_id++){
-          float value = C_reg[0][min_tile_m * ((WARP_N/marlin_warp_n) * (marlin_warp_n / mfma_n)) + min_tile_n * (marlin_warp_n / mfma_n) + n_tile][reg_id];
-          int index = warp_m_id * WARP_M * BLOCK_SIZE_N + min_tile_m * mfma_m * BLOCK_SIZE_N + min_tile_n * marlin_warp_n + warp_n_id * WARP_N + (lane_id & 15 ) * BLOCK_SIZE_N +
+            float value = C_reg[0][min_tile_m * ((WARP_N/marlin_warp_n) * (marlin_warp_n / mfma_n)) + min_tile_n * (marlin_warp_n / mfma_n) + n_tile][reg_id];
+            int index = warp_m_id * WARP_M * BLOCK_SIZE_N + min_tile_m * mfma_m * BLOCK_SIZE_N + min_tile_n * marlin_warp_n + warp_n_id * WARP_N + (lane_id & 15 ) * BLOCK_SIZE_N +
                     reg_id * (marlin_warp_n / mfma_n) * 4 + (lane_id / 16) * (marlin_warp_n / mfma_n) + n_tile + (min_tile_m * mfma_m + warp_m_id * WARP_M + (lane_id % 16))/2 * 2/*padding*/;// + (lane_id & 15 )/2 * 2/*padding*/
 
-          output_lds[index] = w16_f32_to_f16<Element>(value);
+            output_lds[index] = w16_f32_to_f16<Element>(value);
         }
-      }
+        }
     }
-  }
+    }
 
-  __syncthreads();
+    __syncthreads();
 
-  {
+    {
 
     using vec_bf16_8 = __attribute__((__vector_size__(8 * sizeof(uint16_t)))) unsigned short;
     #pragma unroll
     for(int m_idx = 0; m_idx < BLOCK_SIZE_M; m_idx += m_num_threads*WARP_NUM) {
-      const int32_t token_index = token_index_arr[m_idx/(m_num_threads*WARP_NUM)];
-      #pragma unroll
-      for(int n_idx = 0; n_idx < BLOCK_SIZE_N; n_idx += n_num_threads*dwordx4_num_elements) {
+        const int32_t token_index = token_index_arr[m_idx/(m_num_threads*WARP_NUM)];
+        #pragma unroll
+        for(int n_idx = 0; n_idx < BLOCK_SIZE_N; n_idx += n_num_threads*dwordx4_num_elements) {
         // const int32_t token_index = sorted_token_ids[std::min(bidx * BLOCK_SIZE_M + m_idx + warp_id * m_num_threads + m_thread_idx, int(sorted_token_lens - 1))];
         if((token_index < size_m * top_k) && (bidy *  BLOCK_SIZE_N + n_idx + n_thread_idx*dwordx4_num_elements < (size_n>>4))) {
-          *reinterpret_cast<vec_bf16_8*>(&g_output[token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements]) =
-          *reinterpret_cast<vec_bf16_8*>(&output_lds[(m_idx + m_thread_idx + warp_id * m_num_threads) * BLOCK_SIZE_N
+            *reinterpret_cast<vec_bf16_8*>(&g_output[token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements]) =
+            *reinterpret_cast<vec_bf16_8*>(&output_lds[(m_idx + m_thread_idx + warp_id * m_num_threads) * BLOCK_SIZE_N
             + n_idx + n_thread_idx*dwordx4_num_elements + (m_idx + m_thread_idx + warp_id * m_num_threads)/2 * 2/*padding*/]);
         }
-      }
+        }
     }
-  }
+    }
 }
 
 
@@ -805,8 +824,6 @@ void launch_moe_w16a16_first_stage_prefill_masked_direct(const GemmParams3<T>& p
 
     const int lds_size = std::max(STAGES * (BLOCK_SIZE_M * WARP_K + BLOCK_SIZE_N * WARP_K) * bytes_per_element, (BLOCK_SIZE_M * BLOCK_SIZE_N * bytes_per_element + BLOCK_SIZE_M*(BLOCK_SIZE_M/2)*2*bytes_per_element)/*padding*/);
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
-
-    printf("HK! begin\n");
 
     BOOL_SWITCH(((real_size_n % BLOCK_SIZE_N)!=0),tail_N_process, [&] {
 
@@ -840,15 +857,24 @@ void launch_moe_w16a16_first_stage_prefill_masked_direct(const GemmParams3<T>& p
 
 template <typename scalar_t>
 void launch_aiter_prefill(
-    const torch::Tensor& input,
-    const torch::Tensor& b_qweight,
-    torch::Tensor& output,
-    const torch::Tensor& masked_m,
-    int direct_blocks_per_expert) {
-  const int experts = input.size(0);
-  const int size_m = input.size(1);
-  const int size_k = input.size(2);
-  const int size_n = output.size(2);
+const torch::Tensor& input,
+const torch::Tensor& b_qweight,
+torch::Tensor& output,
+const torch::Tensor& masked_m,
+int direct_blocks_per_expert) {
+    const int experts = input.size(0);
+    const int size_m = input.size(1);
+    const int size_k = input.size(2);
+    const int size_n = output.size(2);
+
+//       const bool logical_weight_shape = b_qweight.size(2) == size_k;
+//   const int size_n =
+//       logical_weight_shape ? b_qweight.size(1) * 16 : b_qweight.size(2);
+//   const int size_kb =
+//       logical_weight_shape ? b_qweight.size(2) / 16 : b_qweight.size(1);
+    // 此处需确认 TODO
+    const int size_kofb = b_qweight.size(1);
+  
 
   GemmParams3<scalar_t> params(
       reinterpret_cast<const scalar_t*>(input.data_ptr()),
@@ -897,20 +923,20 @@ void launch_m_grouped_w16a16_aiter_fastpath(
 }
 
 torch::Tensor m_grouped_bf16_gemm_nt_masked_hipc(
-  torch::Tensor input,
-  torch::Tensor b_qweight,
-  torch::Tensor output,
-  torch::Tensor masked_m, 
-  int expected_m_per_group,
-  int mode) {
+    torch::Tensor input,
+    torch::Tensor b_qweight,
+    torch::Tensor output,
+    torch::Tensor masked_m, 
+    int expected_m_per_group,
+    int mode) {
   
 	const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   
-  launch_m_grouped_w16a16_aiter_fastpath(
-      input, b_qweight, output, masked_m,
-      expected_m_per_group);
+    launch_m_grouped_w16a16_aiter_fastpath(
+        input, b_qweight, output, masked_m,
+        expected_m_per_group);
 
-  return output;
+    return output;
 }
 
 } // namespace deepgemm

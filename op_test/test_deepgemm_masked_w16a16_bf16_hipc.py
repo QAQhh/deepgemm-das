@@ -11,7 +11,65 @@ from deepgemm import m_grouped_bf16_gemm_nt_masked_hipc
 from deepgemm.group_gemm_weight_pack import marlin_bf16_masked_weight
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin   # pyright: ignore[reportMissingImports]
 
+import os
+import numpy as np
+
 num_cus= torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+
+# 保存目录
+SAVE_ROOT = "/root/marlin_dump"
+
+# 文件前缀
+PREFIX = "ALL_ONE"
+
+# 是否保存 numpy
+SAVE_NPY = True
+
+def save_tensor(tensor, name):
+    """
+    保存 tensor:
+    1. pt: 保留原始dtype，用于复现
+    2. npy: 转float32，方便可视化
+    """
+
+    os.makedirs(SAVE_ROOT, exist_ok=True)
+
+    t = tensor.cpu()
+
+    # 保存pt
+    pt_path = os.path.join(
+        SAVE_ROOT,
+        f"{PREFIX}_{name}.pt"
+    )
+
+    torch.save(
+        t,
+        pt_path
+    )
+
+    print("[SAVE PT]", pt_path)
+
+
+    # 保存npy
+    if SAVE_NPY:
+
+        if t.dtype == torch.bfloat16:
+            arr = t.int().numpy()
+        else:
+            arr = t.numpy()
+
+
+        npy_path = os.path.join(
+            SAVE_ROOT,
+            f"{PREFIX}_{name}.npy"
+        )
+
+        np.save(
+            npy_path,
+            arr
+        )
+
+        print("[SAVE NPY]", npy_path)
 
 
 def native_bf16_perChannel_batch_matmul(q_a1_all, weight, output_dtype):
@@ -37,6 +95,8 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
 
     inter_out_gemm = native_bf16_perChannel_batch_matmul(input, weight, output_dtype=input.dtype)
 
+    save_tensor(inter_out_gemm, "ref_output")
+
     if len(inter_out_gemm) > 0:
         gemm_out_cuda = torch.zeros_like(inter_out_gemm)
 
@@ -44,9 +104,9 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
         
     torch.cuda.synchronize()
 
-    print(weight.shape)
+    save_tensor(weight, "weight_before")
     weight = marlin_bf16_masked_weight(weight)
-    print(weight.shape)
+    save_tensor(weight, "weight_after")
   
     m_grouped_bf16_gemm_nt_masked_hipc(input, 
                                   weight,
@@ -55,6 +115,8 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
                                     expected_m_per_group,
                                     )
     torch.cuda.synchronize()
+
+    save_tensor(gemm_out_cuda, "my_output")
 
     # # gemm
     # asm_gemm_cost = triton.testing.do_bench(
@@ -108,8 +170,12 @@ def _deepgemm_masked_generate(m: int,
                              ):
     # Test for a cutlass kernel with per-token activation quantization
     # and per-output channel weight quantization.
-    input = (torch.randn((E, m, k), device=device) * 5).to(dtype=out_dtype)
-    weight = torch.randn((E, n, k), device=device).to(dtype=out_dtype)
+    
+    # input = (torch.randn((E, m, k), device=device) * 5).to(dtype=out_dtype)
+    # weight = torch.randn((E, n, k), device=device).to(dtype=out_dtype)
+
+    input = (torch.ones((E, m, k), device=device) * 5).to(dtype=out_dtype)
+    weight = torch.ones((E, n, k), device=device).to(dtype=out_dtype)
 
     # cuts = torch.randint(1, m + 1, (E - 1,))
     # print("cuts:", cuts)
