@@ -174,7 +174,7 @@ def _deepgemm_masked_generate(m: int,
     # input = (torch.randn((E, m, k), device=device) * 5).to(dtype=out_dtype)
     # weight = torch.randn((E, n, k), device=device).to(dtype=out_dtype)
 
-    input = (torch.ones((E, m, k), device=device) * 5).to(dtype=out_dtype)
+    input = (torch.ones((E, m, k), device=device)).to(dtype=out_dtype)
     weight = torch.ones((E, n, k), device=device).to(dtype=out_dtype)
 
     # cuts = torch.randint(1, m + 1, (E - 1,))
