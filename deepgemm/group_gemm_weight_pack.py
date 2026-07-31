@@ -211,6 +211,36 @@ def pack_i8_masked_weight_gfx936_asm_inplace(
     raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
 
 
+def pack_bf16_masked_weight(
+    weight: torch.Tensor
+) -> torch.Tensor:
+    def _w16a16_marlin_weight_perm(device: torch.device) -> torch.Tensor:
+        perm = []
+        for i in range(64):
+            for col in range(2):
+                cur_col = (i % 16) * 2 + col
+                for row in range(4):
+                    cur_row = (i // 16) * 4 + row
+                    perm.append(cur_row * 32 + cur_col)
+        return torch.tensor(perm, dtype=torch.long, device=device)
+
+    def _w16a16_marlin_weights_npack2(
+        weight: torch.Tensor,
+        weight_perm: torch.Tensor,
+        k_tile: int = 16,
+        n_tile: int = 32,
+    ) -> torch.Tensor:
+        size_k, size_n = weight.shape
+        weight = weight.reshape((size_k // k_tile, k_tile, size_n // n_tile, n_tile))
+        weight = weight.permute((0, 2, 1, 3))
+        weight = weight.reshape((size_k // k_tile, size_n * k_tile))
+        weight = weight.reshape((-1, weight_perm.numel()))[:, weight_perm].reshape(weight.shape)
+        return weight.contiguous()
+
+    weight_perm = _w16a16_marlin_weight_perm(weight.device)
+    return _w16a16_marlin_weights_npack2(weight.T.contiguous(), weight_perm)
+
+    
 def marlin_i8_contiguous_weight(
     weight: torch.Tensor,
     *,
@@ -251,6 +281,19 @@ def marlin_i8_masked_weight(
         f"marlin_i8_masked_weight does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
     )
+
+
+def marlin_bf16_masked_weight(
+    weight: torch.Tensor,
+    *,
+    arch: Optional[str] = None,
+) -> torch.Tensor:
+    return torch.stack(
+        [
+            pack_bf16_masked_weight(weight[i])
+            for i in range(weight.shape[0])
+        ]
+    ).view(*weight.shape)
 
 
 def marlin_fp8_masked_weight(
