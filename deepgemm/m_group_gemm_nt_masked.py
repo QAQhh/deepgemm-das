@@ -6,7 +6,17 @@ import math
 from . import op
 from .config_deepgemm import gemm_deepgemm_masked_config
 from .config import get_deepgemm_groupgemm_w8a8_config
-from .group_gemm_weight_pack import _get_current_gfx_arch, _is_gfx936_contiguous_arch, _resolve_shuffle_unique
+from .group_gemm_weight_pack import (
+    I8_LAYOUT_MODE_MASKED_LAYOUT,
+    I8_LAYOUT_MODE_W6,
+    _get_current_gfx_arch,
+    _is_gfx936_contiguous_arch,
+    _resolve_i8_layout_mode_from_config,
+    _resolve_shuffle_unique,
+)
+
+
+_MASKED_MARLIN2_INTERNAL_MODE = 1002
 
 
 def round_up_to_next_power_of_2(x):
@@ -245,9 +255,19 @@ def m_grouped_i8_gemm_nt_masked(
         )
     if _is_gfx936_contiguous_arch(arch):
         if shuffle_unique == 1:
-            return _m_grouped_i8_gemm_nt_masked_gfx936_w6_impl(
-                a, b, d, masked_m, expected_m_per_group, block_wise=block_wise, cu=128 if cu is None else cu
-            )
+            mode = _resolve_i8_layout_mode_from_config(config)
+            if mode == I8_LAYOUT_MODE_W6:
+                return _m_grouped_i8_gemm_nt_masked_gfx936_w6_impl(
+                    a, b, d, masked_m, expected_m_per_group, block_wise=block_wise, cu=128 if cu is None else cu
+                )
+            if mode == I8_LAYOUT_MODE_MASKED_LAYOUT:
+                if arch != "gfx936":
+                    raise AssertionError(
+                        "m_grouped_i8_gemm_nt_masked mode=2 is only implemented for gfx936"
+                    )
+                return _m_grouped_i8_gemm_nt_masked_gfx936_marlin2_impl(
+                    a, b, d, masked_m, expected_m_per_group
+                )
         if arch == "gfx92a":
             raise AssertionError(
                 f"m_grouped_i8_gemm_nt_masked does not support shuffle_unique={shuffle_unique} on gfx92a"
@@ -258,6 +278,23 @@ def m_grouped_i8_gemm_nt_masked(
     raise RuntimeError(
         f"m_grouped_i8_gemm_nt_masked does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
+    )
+
+
+def _m_grouped_i8_gemm_nt_masked_gfx936_marlin2_impl(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+) -> torch.Tensor:
+    return _m_grouped_i8_gemm_nt_masked_gfx936_marlin_impl(
+        a,
+        b,
+        d,
+        masked_m,
+        expected_m_per_group,
+        {"MODE": _MASKED_MARLIN2_INTERNAL_MODE},
     )
 
 
@@ -278,7 +315,7 @@ def _m_grouped_i8_gemm_nt_masked_gfx936_marlin_impl(
         d,
         masked_m,
         expected_m_per_group,
-        {"MODE": 1002} if config is None else config,
+        {"MODE": _MASKED_MARLIN2_INTERNAL_MODE} if config is None else config,
     )
 
 

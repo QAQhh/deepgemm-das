@@ -9,6 +9,12 @@ _CUSTOMER_N_TILE = 16
 _CUSTOMER_K_TILE = 16
 _CUSTOMER_K_PACK = _CUSTOMER_K_TILE * 4
 
+I8_LAYOUT_MODE_W6 = 1
+I8_LAYOUT_MODE_MASKED_LAYOUT = 2
+# To default gfx936 shuffle_unique=1 to mode 2, change only this line.
+I8_LAYOUT_MODE_DEFAULT = I8_LAYOUT_MODE_W6
+_I8_LAYOUT_MODES = (I8_LAYOUT_MODE_W6, I8_LAYOUT_MODE_MASKED_LAYOUT)
+
 
 def _normalize_gfx_arch(arch: Any) -> str:
     arch = str(arch).strip().lower()
@@ -38,6 +44,36 @@ def _resolve_shuffle_unique(shuffle_unique: int) -> int:
     if value not in (0, 1):
         raise ValueError(f"shuffle_unique must be 0 or 1, got {shuffle_unique}")
     return value
+
+
+def _resolve_i8_layout_mode(mode: Any) -> int:
+    value = int(mode)
+    if value not in _I8_LAYOUT_MODES:
+        raise ValueError(
+            "INT8 layout mode must be 1 (current W6 layout) or "
+            f"2 (masked/marlin2 layout), got {mode}"
+        )
+    return value
+
+
+def _resolve_i8_layout_mode_from_config(config: Optional[dict[str, Any]]) -> int:
+    if config is None or "MODE" not in config:
+        return I8_LAYOUT_MODE_DEFAULT
+    value = int(config["MODE"])
+    if value in _I8_LAYOUT_MODES:
+        return value
+    return I8_LAYOUT_MODE_DEFAULT
+
+
+def _strip_i8_layout_mode_from_config(config: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if config is None or "MODE" not in config:
+        return config
+    value = int(config["MODE"])
+    if value not in _I8_LAYOUT_MODES:
+        return config
+    stripped = dict(config)
+    stripped.pop("MODE", None)
+    return stripped or None
 
 
 def _is_gfx936_contiguous_arch(arch: str) -> bool:
@@ -215,14 +251,24 @@ def marlin_i8_contiguous_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
+    mode: int = I8_LAYOUT_MODE_DEFAULT,
     arch: Optional[str] = None,
     low_memory: bool = True,
 ) -> torch.Tensor:
     arch = _resolve_arch(arch)
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
+    mode = _resolve_i8_layout_mode(mode)
+    if mode == I8_LAYOUT_MODE_MASKED_LAYOUT and shuffle_unique != 1:
+        raise ValueError("INT8 layout mode=2 is only valid with shuffle_unique=1")
     if arch == "gfx938":
+        if mode != I8_LAYOUT_MODE_W6:
+            raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
         return pack_int8_weight_enk_to_w6_low_latency(weight)
     if _is_gfx936_contiguous_arch(arch):
+        if mode == I8_LAYOUT_MODE_MASKED_LAYOUT:
+            if arch != "gfx936":
+                raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
+            return pack_i8_masked_weight_gfx936_asm_inplace(weight)
         if shuffle_unique == 1:
             return pack_i8_contiguous_weight_gfx936_w6(weight)
         return pack_i8_contiguous_weight_gfx936_asm_inplace(weight)
@@ -236,14 +282,24 @@ def marlin_i8_masked_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
+    mode: int = I8_LAYOUT_MODE_DEFAULT,
     arch: Optional[str] = None,
     low_memory: bool = True,
 ) -> torch.Tensor:
     arch = _resolve_arch(arch)
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
+    mode = _resolve_i8_layout_mode(mode)
+    if mode == I8_LAYOUT_MODE_MASKED_LAYOUT and shuffle_unique != 1:
+        raise ValueError("INT8 layout mode=2 is only valid with shuffle_unique=1")
     if arch == "gfx938":
+        if mode != I8_LAYOUT_MODE_W6:
+            raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
         return pack_int8_weight_enk_to_w6_low_latency(weight)
     if _is_gfx936_contiguous_arch(arch):
+        if mode == I8_LAYOUT_MODE_MASKED_LAYOUT:
+            if arch != "gfx936":
+                raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
+            return pack_i8_masked_weight_gfx936_asm_inplace(weight)
         if shuffle_unique == 1:
             return pack_i8_contiguous_weight_gfx936_w6(weight)
         return pack_i8_masked_weight_gfx936_asm_inplace(weight)
