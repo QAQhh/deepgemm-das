@@ -3,9 +3,13 @@ from typing import Optional, Dict, Any
 from . import op
 from .print_size import PRINT_SIZE_ENABLED, print_contiguous_size
 from .group_gemm_weight_pack import (
+    I8_LAYOUT_MODE_MASKED_LAYOUT,
+    I8_LAYOUT_MODE_W6,
     _get_current_gfx_arch,
     _is_gfx936_contiguous_arch,
+    _resolve_i8_layout_mode_from_config,
     _resolve_shuffle_unique,
+    _strip_i8_layout_mode_from_config,
 )
 from .configs.contiguous import (
     DEFAULT_FP8_CONTIG_CONFIG,
@@ -95,15 +99,33 @@ def m_grouped_i8_gemm_nt_contiguous(
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
     if _is_gfx936_contiguous_arch(arch):
         b_qweight = b[0]
+        if shuffle_unique == 1:
+            mode = _resolve_i8_layout_mode_from_config(config)
+            if mode == I8_LAYOUT_MODE_W6:
+                if b_qweight.dim() != 6:
+                    raise ValueError(
+                        "gfx936 mode=1 expects W6 packed weight "
+                        "[E,K/64,N/16,4,16,16]"
+                    )
+                hipc_config = _strip_i8_layout_mode_from_config(config)
+                return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(
+                    a, b, output, m_indices, hipc_config
+                )
+            if mode == I8_LAYOUT_MODE_MASKED_LAYOUT:
+                if arch != "gfx936":
+                    raise AssertionError(
+                        "m_grouped_i8_gemm_nt_contiguous mode=2 is only implemented for gfx936"
+                    )
+                return _m_grouped_i8_gemm_nt_contiguous_gfx936_masked_layout_impl(
+                    a, b, output, m_indices
+                )
         if b_qweight.dim() == 3:
             return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
         if b_qweight.dim() == 6:
-            if shuffle_unique == 1:
-                return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
             if arch == "gfx92a":
                 raise AssertionError(
                     f"m_grouped_i8_gemm_nt_contiguous does not support shuffle_unique={shuffle_unique} on gfx92a"
-)
+                )
             return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
         raise ValueError(
             "m_grouped_i8_gemm_nt_contiguous expects packed weight "
@@ -143,6 +165,32 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(
         b_scale,
         m_indices,
         mode,
+    )
+
+
+def _m_grouped_i8_gemm_nt_contiguous_gfx936_masked_layout_impl(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
+) -> torch.Tensor:
+    input, a_scale = a
+    b_qweight, b_scale = b
+    b_scale = _normalize_contiguous_i8_b_scale(b_scale)
+    if b_qweight.dim() != 3:
+        raise ValueError(
+            "gfx936 mode=2 expects masked/marlin2 packed weight [E,N/16,K*16]"
+        )
+    if m_indices.dtype != torch.int32:
+        m_indices = m_indices.to(torch.int32)
+    return op.m_grouped_w8a8_gemm_nt_contiguous(
+        input,
+        b_qweight,
+        output,
+        a_scale,
+        b_scale,
+        m_indices,
+        I8_LAYOUT_MODE_MASKED_LAYOUT,
     )
 
 

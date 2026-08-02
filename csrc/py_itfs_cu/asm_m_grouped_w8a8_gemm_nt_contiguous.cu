@@ -60,6 +60,12 @@ struct __attribute__((packed)) GemmInfo {
 
 namespace deepgemm {
 
+constexpr int kContiguousPublicMaskedLayoutMode = 2;
+enum class ContiguousBigTileLayout {
+    kLegacy,
+    kMaskedLayout,
+};
+
 void _m_grouped_w8a8_gemm_nt_contig_no_pad_asm_impl(
     torch::Tensor input, 
     torch::Tensor b_qweight, 
@@ -195,7 +201,13 @@ void _m_grouped_w8a8_gemm_nt_contig_no_pad_asm_impl(
 }
 
 
-template <int BLOCKM, int BLOCKN, int BLOCKK, typename OutputType, int BLOCKDIM = 768>
+template <
+    int BLOCKM,
+    int BLOCKN,
+    int BLOCKK,
+    typename OutputType,
+    ContiguousBigTileLayout Layout = ContiguousBigTileLayout::kLegacy,
+    int BLOCKDIM = 768>
 void _m_grouped_w8a8_gemm_nt_contig_big_tile_v1_impl(
     torch::Tensor input,
     torch::Tensor b_qweight,
@@ -317,7 +329,11 @@ void _m_grouped_w8a8_gemm_nt_contig_big_tile_v1_impl(
     memset(coFile, 0x0, sizeof(coFile));
     if (output.scalar_type() == at::ScalarType::BFloat16) {
         sprintf(funcName, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_CONTIGUOUS", BLOCKM, BLOCKN, BLOCKK);
-        sprintf(coFile, "deepgemm_groupgemm_contiguous_w8a8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
+        if constexpr (Layout == ContiguousBigTileLayout::kMaskedLayout) {
+            sprintf(coFile, "deepgemm_groupgemm_contiguous_w8a8_marlin_masked_layout_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
+        } else {
+            sprintf(coFile, "deepgemm_groupgemm_contiguous_w8a8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
+        }
     } else {
         TORCH_CHECK(false, "contiguous big tile v1 only supports BFloat16 output");
     }
@@ -530,7 +546,20 @@ torch::Tensor m_grouped_w8a8_gemm_nt_contiguous(
     const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
 
     uint32_t experts_num = b_qweight.sizes()[0];
-    if (mode == 2000 || mode == 2001) {
+    if (mode == kContiguousPublicMaskedLayoutMode) {
+        TORCH_CHECK(
+            b_qweight.dim() == 3,
+            "gfx936 mode=2 expects masked/marlin2 packed weight [E,N/16,K*16]");
+        AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::ScalarType::Half,
+        at::ScalarType::BFloat16,
+        output.scalar_type(), "_m_grouped_w8a8_gemm_nt_contig_big_tile_masked_layout_impl",[&] {
+            _m_grouped_w8a8_gemm_nt_contig_big_tile_v1_impl<
+                256, 256, 128, scalar_t, ContiguousBigTileLayout::kMaskedLayout>(
+            input, b_qweight, output, a_scale, b_scale, m_indices, experts_num, false);
+        }
+        );
+    } else if (mode == 2000 || mode == 2001) {
         AT_DISPATCH_FLOATING_TYPES_AND2(
         at::ScalarType::Half,
         at::ScalarType::BFloat16,
