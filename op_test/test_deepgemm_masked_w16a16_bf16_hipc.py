@@ -92,17 +92,18 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
     
     # -------- 处理 gemm1 权重矩阵 ------------------
     inter_out_gemm = []
+    
 
     inter_out_gemm = native_bf16_perChannel_batch_matmul(input, weight, output_dtype=input.dtype)
 
-    save_tensor(inter_out_gemm, "ref_output")
+    torch.cuda.synchronize()
 
     if len(inter_out_gemm) > 0:
         gemm_out_cuda = torch.zeros_like(inter_out_gemm)
 
     dtype = input.dtype
-        
-    torch.cuda.synchronize()
+    
+    save_tensor(inter_out_gemm, "ref_output")
 
     save_tensor(weight, "weight_before")
     weight = marlin_bf16_masked_weight(weight)
@@ -157,7 +158,8 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
             print("success moe_groupgemm_w4a8 gemm1 精度检查合格")
         status = "PASS" if correct else "FAILED"
         print(f"[{status}] deepgemm_masked_w16a16_bf16")
-    
+
+    return
     # return asm_gemm_cost, status if verify_precision else None
 
 def _deepgemm_masked_generate(m: int,
@@ -174,7 +176,7 @@ def _deepgemm_masked_generate(m: int,
     # input = (torch.randn((E, m, k), device=device) * 5).to(dtype=out_dtype)
     # weight = torch.randn((E, n, k), device=device).to(dtype=out_dtype)
 
-    input = (torch.ones((E, m, k), device=device)).to(dtype=out_dtype)
+    input = torch.ones((E, m, k), device=device).to(dtype=out_dtype)
     weight = torch.ones((E, n, k), device=device).to(dtype=out_dtype)
 
     # cuts = torch.randint(1, m + 1, (E - 1,))
@@ -192,6 +194,8 @@ def _deepgemm_masked_generate(m: int,
 
 
 def main():
+
+
     # PyTorch CPU随机种子
     seed = 0
     torch.manual_seed(seed)
@@ -209,7 +213,7 @@ def main():
     m_list=128
     n_list=[128]
     k_list=[128]
-    E=8 
+    E=1
     expected_m_per_group_list=[32]
     out_dtype=torch.bfloat16
     

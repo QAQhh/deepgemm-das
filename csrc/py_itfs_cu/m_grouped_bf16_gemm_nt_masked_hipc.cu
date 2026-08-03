@@ -19,6 +19,9 @@ using bhalf_t = __hip_bfloat16;
 
 #define DIVIDE(x, size) (((x) + (size) - 1) / (size))
 
+
+
+
 /* module function args */
 template <typename T>
 struct HipFunctionArgs {
@@ -49,6 +52,48 @@ struct HipFunctionArgs {
 };
 
 namespace deepgemm {
+
+    // 算对值 TODO
+#define buffer_load_lds_tile_pad_sorted_token_dwordx2(WARP_NUM, N_row_len, BLOCK_M, WARP_K, Element, global_ptr, lds_ptr, global_offset, lds_stage_offset, max_M_len, warp_id, lane_id,\
+                                                vec_size, per_phase, max_phase)\
+{\
+    int bytes_per_Element = 2;\
+    const int bytes_num_per_dword = 4;\
+    const int bytes_num_per_dwordx2 = 8;\
+    int thread_num_n = WARP_K*bytes_per_Element/bytes_num_per_dwordx2;\
+    int thread_num_m = 64/thread_num_n;\
+    int lane_M_idx = lane_id / thread_num_n;\
+    int lane_N_idx = lane_id % thread_num_n;\
+    const int lds_load_num = (BLOCK_M*WARP_K*bytes_per_Element) / (bytes_num_per_dwordx2*64);\
+    for(int load = 0,warp_loop = warp_id; load < std::max(1,lds_load_num/WARP_NUM); warp_loop += WARP_NUM, ++load) {\
+        int block_row = warp_loop * thread_num_m + lane_M_idx;\
+        int sorted_token_idx = 0;\
+        int g_row = 0;\
+        if(sorted_token_ids_offset == nullptr) {\
+            sorted_token_idx = bidx * BLOCK_M + block_row;\
+            g_row = std::min(sorted_token_idx, max_n_len_offset - 1);\
+        }\
+        else{\
+            sorted_token_idx = sorted_token_ids_offset[std::min(bidx * BLOCK_M + block_row, int(sorted_token_lens - 1))];\
+            g_row = w16a16_ck_token_clamped(sorted_token_idx, max_n_len_offset);\
+        }\
+        int phase = (block_row/per_phase) % max_phase;\
+        int g_col = lane_N_idx;\
+        int vec_size_dword = (vec_size * bytes_per_Element) / bytes_num_per_dword;\
+        int g_col_swizzle = (g_col ^ phase) * vec_size_dword;\
+        int gsOffset = global_offset;\
+        int gvOffset = g_row * N_row_len/bytes_num_per_dword + g_col_swizzle;\
+        int lds_offset = lds_stage_offset/bytes_per_Element + warp_loop * 64 * 4;\
+        buffer_load_lds_dwordx2(global_ptr, lds_ptr, lds_offset, (gvOffset*4), gsOffset);\
+    }\
+}
+
+// __forceinline__ __device__ int w16a16_ck_token_clamped(int sorted_token_id, int max_m) {
+//     return std::min(w16a16_ck_token_id(sorted_token_id), max_m - 1);
+// }
+
+
+
 
 #define BOOL_SWITCH(COND, CONST_NAME, ...)      \
 [&] {                                         \
@@ -649,22 +694,27 @@ template<
   bool mul_topk_weight,
   bool tail_N_process>
 __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
-  const Element* __restrict__ input,
+  const Element* __restrict__ input, // EMK
   const Element* __restrict__ qweight,
   Element* __restrict__ output,
-  const float* __restrict__ topk_weights, // nullptr
+  const float* __restrict__ topk_weights, // nullptr-->没用到
   const int32_t* __restrict__ sorted_token_ids, // nullptr
   const int32_t* __restrict__ expert_ids, // masked_m 原意：每个blk对应的专家号
-  const int32_t* __restrict__ num_tokens_post_pad, // nullptr
-  uint32_t size_m,
+  const int32_t* __restrict__ num_tokens_post_pad, // nullptr-->没用到，判断每个专家接受的token数量最大值
+  uint32_t size_m, // sorted_token_lens=M*top_k
   uint32_t size_n,
   uint32_t size_k,
-  uint32_t size_kb, // k
-  uint32_t sorted_token_lens, // direct_blocks_per_expert
-  uint32_t top_k, // 1
-  uint32_t delta, // 1
+  uint32_t size_kb, // 原意：每个专家的weight的K方向大小，单位个数
+  uint32_t sorted_token_lens, // 重要 被用作了direct_blocks_per_expert，重要得改buffer_load_lds_tile_pad_sorted_token_dwordx2中有使用，有用到 原意：M*top_k (+ padding)
+  uint32_t top_k, // 1 重要-带topk的地方得改 原意：每个token对应的专家数量
+  uint32_t delta, // 1 一个expert对应的block数量
   uint32_t expert_num
 ) {
+    // 原aiter-w16a16源码理解:
+    // input: [num_tokens_post_pad, size_k]，每个元素是一个 token 的 embedding。
+    // sorted_token_ids: MoE token 重排后的 token_id, 维度为 [num_tokens_post_pad]，每个元素是包含 token_id 信息，route_id信息。
+    // sorted_token_id: 低24位表示 token_id->token再input中的位置，高8位表示route_id，表示这个token是top-k里的第几个副本。
+
     // ===== 1. CTA 坐标解析：定位当前 block 负责的 M/N/K 分块 =====
     // grid 维度映射：blockIdx.z 对应 M 方向（专家内 token block），blockIdx.y 对应 N 方向，blockIdx.x 预留给 K 方向。
     const int bidx = blockIdx.z; // m方向，分别在三个方向上都有block pid_m m方向分块,可以理解为按照专家或者专家对应的token来并行
@@ -698,11 +748,14 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
         if (block_m_base >= valid_m) return;
     } else {
         if (bidx * BLOCK_SIZE_M >= num_tokens_post_pad[0]) return; // 对于无效的block,直接返回
+        // __forceinline__ __device__ bool w16a16_ck_valid_up(int sorted_token_id, int size_m, int top_k) {
+        //     return w16a16_ck_token_id(sorted_token_id) < size_m && w16a16_ck_route_id(sorted_token_id) < top_k;
+        // }
         if (!w16a16_ck_valid_up(sorted_token_ids[bidx * BLOCK_SIZE_M], size_m, top_k)) return; // 对于无效的block,直接返回
     }
 
     // ===== 5. 专家权重定位：按 expert_id 与 N 方向 block 定位到当前 CTA 需要的 qweight tile =====
-    constexpr int STAGES = BLOCK_SIZE_K/WARP_K; //1
+    constexpr int STAGES = BLOCK_SIZE_K/WARP_K; 
     const uint32_t delta_bidx = bidx / delta;
     // 我的修改
     // const int32_t expert_id = expert_ids[delta_bidx]; // 专家的索引
@@ -731,7 +784,7 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     constexpr int mfma_k = 16;
 
     int warp_id_vec = threadIdx.x / 64;
-    int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
+    int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec); // 让整个wave中所有线程读取lane0的值
     int lane_id = threadIdx.x & 63;
     int row_id = lane_id % 16;
     int col_id = lane_id / 16;
@@ -741,10 +794,10 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     int warp_n_id = warp_id % warp_n_num; //0
     int warp_m_id = warp_id / warp_n_num; //0
     constexpr int dwordx4_num_elements = 8;
-    constexpr int N_thread = BLOCK_SIZE_N / dwordx4_num_elements;  //N方向需要的线程数 使用dwordx4即8个bf16
+    constexpr int N_thread = BLOCK_SIZE_N / dwordx4_num_elements;  //N方向需要的线程数 使用dwordx4即8个bf16 64/8=8
     // const int m_num_threads = std::max(64 / N_thread, 1);
-    const int m_num_threads = 64 / N_thread; // 要求BLOCK_SIZE_N <= 512
-    const int n_num_threads = 64 / m_num_threads;
+    const int m_num_threads = 64 / N_thread; // warp64中，M方向的线程数为 64 / (BLOCK_SIZE_N / 8)
+    const int n_num_threads = 64 / m_num_threads; // warp64中，N方向的线程数为 64 / m_num_threads
     const int m_thread_idx = lane_id / n_num_threads;
     const int n_thread_idx = lane_id & (n_num_threads-1);
 
@@ -755,7 +808,20 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     w16_union_vec<Element,8> B_reg[WARP_N/marlin_warp_n][WARP_K/marlin_warp_k];
 
     floatx4 C_reg[1][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0};
+    // ？ token_index_arr == 0
     int token_index_arr[BLOCK_SIZE_M / (m_num_threads*WARP_NUM)];
+
+    // 打印上面所有参数
+    if(bidx == 0 && bidy == 0 && threadIdx.x == 0) {
+        printf("HK*********************************************\n");
+        printf("MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP: size_m=%d, size_n=%d, size_k=%d, size_kb=%d, sorted_token_lens=%d, top_k=%d, delta=%d, expert_num=%d\n",
+            size_m, size_n, size_k, size_kb, sorted_token_lens, top_k, delta, expert_num);
+        printf("BLOCK_SIZE_M / (m_num_threads*WARP_NUM)=%d, m_num_threads=%d, WARP_NUM=%d\n", BLOCK_SIZE_M / (m_num_threads*WARP_NUM), m_num_threads, WARP_NUM);
+        printf("direct_blocks_per_expert=%d, blocks_per_expert=%d, expert_id=%d, block_in_expert=%d, block_m_base=%d, valid_m=%d\n",
+            direct_blocks_per_expert, blocks_per_expert, expert_id, block_in_expert, block_m_base, valid_m);
+    }
+
+    
 
     // direct_masked 目前按专家内连续 token 写回；非 direct 模式则从 sorted_token_ids 反查原始 token/topk 位置。
     // __forceinline__ __device__ int w16a16_ck_flat_id(int sorted_token_id, int top_k) {
@@ -767,9 +833,10 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     // __forceinline__ __device__ int w16a16_ck_route_id(int sorted_token_id) {
     // return static_cast<int>(static_cast<uint32_t>(sorted_token_id) >> 24);
     // }   
+    //理解： token_index_arr[m_idx] = token_index_arr[token_id*topk+route_id]
     #pragma unroll
     for(int m_idx = 0; m_idx < BLOCK_SIZE_M/(m_num_threads*WARP_NUM); m_idx++) {
-        // 我的修改
+        // 我的修改 token_index_arr为空？
         int row = 127; // TODO
         const int token_index = direct_masked ? std::min(row, valid_m - 1) : w16a16_ck_flat_id(sorted_token_ids[std::min(bidx * BLOCK_SIZE_M + m_idx*m_num_threads*WARP_NUM + warp_id * m_num_threads + m_thread_idx, int(sorted_token_lens - 1))], top_k);
         token_index_arr[m_idx] = token_index;
@@ -813,9 +880,11 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     using vec_bf16_8 = __attribute__((__vector_size__(8 * sizeof(uint16_t)))) unsigned short;
     #pragma unroll
     for(int m_idx = 0; m_idx < BLOCK_SIZE_M; m_idx += m_num_threads*WARP_NUM) {
-        const int32_t token_index = token_index_arr[m_idx/(m_num_threads*WARP_NUM)];
+        // const int32_t token_index = token_index_arr[m_idx/(m_num_threads*WARP_NUM)];
+        const int32_t token_index = 2;
         #pragma unroll
         for(int n_idx = 0; n_idx < BLOCK_SIZE_N; n_idx += n_num_threads*dwordx4_num_elements) {
+            printf("HK**token_index=%d, bidy=%d, n_idx=%d, n_thread_idx=%d, size_n>>4=%d\n", token_index, bidy, n_idx, n_thread_idx, (size_n>>4));
         // token_index 保护 M 边界，N 条件保护 tail_N_process 下最后一个 N block 的有效范围。
         if((token_index < size_m * top_k) && (bidy *  BLOCK_SIZE_N + n_idx + n_thread_idx*dwordx4_num_elements < (size_n>>4))) {
             *reinterpret_cast<vec_bf16_8*>(&g_output[token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements]) =
@@ -845,16 +914,21 @@ void launch_moe_w16a16_first_stage_prefill_masked_direct(const GemmParams3<T>& p
     blockDim.z = 1;
     constexpr int bytes_per_element = 2;
     const int real_size_n = (params.size_n * params.size_kofb) / params.size_k;
-    //规定BLOCKSIZE_N固定位256 
+    //规定BLOCKSIZE_N固定为256 
     // gridDim.z = params.num_tokens_post_pad * params.sorted_token_lens;
     // gridDim.z = DIVIDE(params.sorted_token_lens, BLOCK_SIZE_M); // m方向
     // params.sorted_token_lens 对应 expected_m_per_group ?
-    gridDim.z = DIVIDE(params.size_m, BLOCK_SIZE_M); // m方向
+    // gridDim.z = DIVIDE(params.size_m, BLOCK_SIZE_M); // m方向
+    // expert_num * blks_per_expert = expert_num * sorted_token_lens = total_blocks
+    gridDim.z = params.expert_num * params.sorted_token_lens; // m方向
     gridDim.y = DIV_ceil(real_size_n , BLOCK_SIZE_N); // n方向 16大小分块 320/128数量为2余64
     gridDim.x = 1; // k方向
 
     const int lds_size = std::max(STAGES * (BLOCK_SIZE_M * WARP_K + BLOCK_SIZE_N * WARP_K) * bytes_per_element, (BLOCK_SIZE_M * BLOCK_SIZE_N * bytes_per_element + BLOCK_SIZE_M*(BLOCK_SIZE_M/2)*2*bytes_per_element)/*padding*/);
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
+
+    printf("launch_moe_w16a16_first_stage_prefill_masked_direct: gridDim = (%d, %d, %d), blockDim = (%d, %d, %d), lds_size = %d\n",
+        gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z, lds_size);
 
     BOOL_SWITCH(((real_size_n % BLOCK_SIZE_N)!=0),tail_N_process, [&] {
 
@@ -903,7 +977,7 @@ int direct_blocks_per_expert) {
 //   const int size_kb =
 //       logical_weight_shape ? b_qweight.size(2) / 16 : b_qweight.size(1);
     // 此处需确认 TODO
-    const int size_kofb = b_qweight.size(1);
+    const int size_kofb = b_qweight.size(2);
   
 
   GemmParams3<scalar_t> params(
@@ -932,7 +1006,7 @@ int direct_blocks_per_expert) {
 
         // 模板参数-->dispatch_w16a16_marlin_gemm params-->w4a8-launch_aiter_prefill
         launch_moe_w16a16_first_stage_prefill_masked_direct<
-        16, 64, 128, 16, 16, 64, scalar_t>(params);
+        64, 64, 128, 16, 16, 64, scalar_t>(params);
 }
 
 constexpr int kAiterBlockM = 64;
@@ -949,10 +1023,10 @@ void launch_m_grouped_w16a16_aiter_fastpath(
   const int size_m = input.size(1);
   const int blocks_per_expert = DIVIDE(size_m, kAiterBlockM);
 
+
   if (output.scalar_type() == at::ScalarType::BFloat16) {
     launch_aiter_prefill<bhalf_t>(
-        input, b_qweight, output, masked_m,
-        blocks_per_expert);
+        input, b_qweight, output, masked_m, blocks_per_expert);
   } else {
     TORCH_CHECK(false, "HIPC W4A8 fastpath supports bf16 output only");
   }

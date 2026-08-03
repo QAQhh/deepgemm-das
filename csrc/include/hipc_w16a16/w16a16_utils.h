@@ -42,6 +42,50 @@ __forceinline__ __device__ int w16a16_ck_flat_clamped(int sorted_token_id, int m
     return std::min(w16a16_ck_flat_id(sorted_token_id, top_k), max_m_flat - 1);
 }
 
+#define buffer_load_lds_tile_pad_weight_marlin(WARP_NUM, MARLIN_n_stride, BLOCK_N, WARP_K, Element, global_ptr, lds_ptr, global_offset, lds_stage_offset, marlin_warp_stride, warp_id, lane_id,\
+    marlin_warp_n, marlin_warp_k)\
+{\
+    const int element_num_per_thread = 8;\
+    int bytes_per_Element = 2;\
+    const int lds_load_num = (BLOCK_N*WARP_K*bytes_per_Element) / (element_num_per_thread*64*bytes_per_Element);\
+    int warp_num_n = BLOCK_N/marlin_warp_n;\
+    int warp_num_k = lds_load_num/warp_num_n;\
+    if(WARP_NUM > lds_load_num){ \
+        if(warp_id < lds_load_num){ \
+            int warp_n_id = warp_id % warp_num_n;\
+            int warp_k_id = warp_id / warp_num_n;\
+            int gsOffset   = global_offset;\
+            int gvOffset   = (warp_k_id * MARLIN_n_stride + warp_n_id * marlin_warp_stride + lane_id * element_num_per_thread * bytes_per_Element);\
+            int lds_offset = lds_stage_offset + (warp_n_id * warp_num_k + warp_k_id) * 64 * element_num_per_thread * bytes_per_Element;\
+            buffer_load_lds_dwordx4(global_ptr,lds_ptr, (lds_offset/bytes_per_Element), gvOffset, gsOffset);\
+        } \
+    }else{ \
+        for(int load = 0; load < lds_load_num/WARP_NUM; ++load) {\
+            int warp_linear  = (load * WARP_NUM + warp_id); \
+            int warp_n_id = warp_linear % warp_num_n; \
+            int warp_k_id = warp_linear / warp_num_n; \
+            int gsOffset   = global_offset;\
+            int gvOffset   = warp_k_id * MARLIN_n_stride + warp_n_id * marlin_warp_stride + lane_id * element_num_per_thread * bytes_per_Element;\
+            int lds_offset = lds_stage_offset + (warp_n_id * warp_num_k + warp_k_id) * 64 * element_num_per_thread * bytes_per_Element;\
+            buffer_load_lds_dwordx4(global_ptr, lds_ptr, (lds_offset/bytes_per_Element), gvOffset, gsOffset);\
+        } \
+    }\
+}
+
+#define ds_read2_tile_pad_no_wait(M,n_idx,WARP_NUM,Element,lds_v8i8,precompute_offset,lds_stage_offset_loop,reg,loop)\
+{\
+for(int m_idx = 0; m_idx < M / 16; m_idx ++){\
+    w16_inline_ds_read2_b32_no_wait(lds_v8i8, precompute_offset[m_idx * (WARP_K/MFMA_K) + n_idx] + lds_stage_offset_loop, reg[loop * (M / 16) + m_idx][n_idx].int2_array[0], 1);\
+}\
+}
+
+#define ds_read_b128_tile_pad_no_wait(M,k_idx,WARP_NUM,Element,lds_v4bf16,precompute_offset,lds_stage_offset_loop,reg)\
+{\
+for(int m_idx = 0; m_idx < M / marlin_warp_n; m_idx ++){\
+    inline_ds_read_b128_no_wait_marlin(lds_v4bf16, precompute_offset[m_idx * (WARP_K/marlin_warp_k) + k_idx] + lds_stage_offset_loop, reg[m_idx][k_idx].int4_array[0]);\
+}\
+}
+
 #define buffer_load_lds_tile_pad(WARP_NUM, N_row_len, M, N, Element, global_ptr, lds_ptr, global_offset, lds_stage_offset, max_M_len, warp_id, lane_id)\
 {\
     int bytes_per_Element = 2;\
@@ -138,38 +182,6 @@ __forceinline__ __device__ int w16a16_ck_flat_clamped(int sorted_token_id, int m
     }\
 }
 
-
-#define buffer_load_lds_tile_pad_weight_marlin(WARP_NUM, MARLIN_n_stride, BLOCK_N, WARP_K, Element, global_ptr, lds_ptr, global_offset, lds_stage_offset, marlin_warp_stride, warp_id, lane_id,\
-    marlin_warp_n, marlin_warp_k)\
-{\
-    const int element_num_per_thread = 8;\
-    int bytes_per_Element = 2;\
-    const int lds_load_num = (BLOCK_N*WARP_K*bytes_per_Element) / (element_num_per_thread*64*bytes_per_Element);\
-    int warp_num_n = BLOCK_N/marlin_warp_n;\
-    int warp_num_k = lds_load_num/warp_num_n;\
-    if(WARP_NUM > lds_load_num){ \
-        if(warp_id < lds_load_num){ \
-            int warp_n_id = warp_id % warp_num_n;\
-            int warp_k_id = warp_id / warp_num_n;\
-            int gsOffset   = global_offset;\
-            int gvOffset   = (warp_k_id * MARLIN_n_stride + warp_n_id * marlin_warp_stride + lane_id * element_num_per_thread * bytes_per_Element);\
-            int lds_offset = lds_stage_offset + (warp_n_id * warp_num_k + warp_k_id) * 64 * element_num_per_thread * bytes_per_Element;\
-            buffer_load_lds_dwordx4(global_ptr,lds_ptr, (lds_offset/bytes_per_Element), gvOffset, gsOffset);\
-        } \
-    }else{ \
-        for(int load = 0; load < lds_load_num/WARP_NUM; ++load) {\
-            int warp_linear  = (load * WARP_NUM + warp_id); \
-            int warp_n_id = warp_linear % warp_num_n; \
-            int warp_k_id = warp_linear / warp_num_n; \
-            int gsOffset   = global_offset;\
-            int gvOffset   = warp_k_id * MARLIN_n_stride + warp_n_id * marlin_warp_stride + lane_id * element_num_per_thread * bytes_per_Element;\
-            int lds_offset = lds_stage_offset + (warp_n_id * warp_num_k + warp_k_id) * 64 * element_num_per_thread * bytes_per_Element;\
-            buffer_load_lds_dwordx4(global_ptr, lds_ptr, (lds_offset/bytes_per_Element), gvOffset, gsOffset);\
-        } \
-    }\
-}
-
-
 #define buffer_load_lds_tile_pad_weight_marlin_remiander(WARP_NUM, MARLIN_n_stride, BLOCK_N, WARP_K, Element, global_ptr, lds_ptr, global_offset, lds_stage_offset, marlin_warp_stride, warp_id, lane_id,\
     marlin_warp_n, marlin_warp_k,warp_n_id_real)\
 {\
@@ -198,20 +210,6 @@ __forceinline__ __device__ int w16a16_ck_flat_clamped(int sorted_token_id, int m
             buffer_load_lds_dwordx4(global_ptr, lds_ptr, (lds_offset/bytes_per_Element), gvOffset, gsOffset);\
         } \
     }\
-}
-
-#define ds_read_b128_tile_pad_no_wait(M,k_idx,WARP_NUM,Element,lds_v4bf16,precompute_offset,lds_stage_offset_loop,reg)\
-{\
-for(int m_idx = 0; m_idx < M / marlin_warp_n; m_idx ++){\
-    inline_ds_read_b128_no_wait_marlin(lds_v4bf16, precompute_offset[m_idx * (WARP_K/marlin_warp_k) + k_idx] + lds_stage_offset_loop, reg[m_idx][k_idx].int4_array[0]);\
-}\
-}
-
-#define ds_read2_tile_pad_no_wait(M,n_idx,WARP_NUM,Element,lds_v8i8,precompute_offset,lds_stage_offset_loop,reg,loop)\
-{\
-for(int m_idx = 0; m_idx < M / 16; m_idx ++){\
-    w16_inline_ds_read2_b32_no_wait(lds_v8i8, precompute_offset[m_idx * (WARP_K/MFMA_K) + n_idx] + lds_stage_offset_loop, reg[loop * (M / 16) + m_idx][n_idx].int2_array[0], 1);\
-}\
 }
 
 
@@ -1181,32 +1179,6 @@ __forceinline__ __device__ void  MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN_kpack2_ker
         }
     }
 
-}
-
-#define buffer_load_lds_tile_pad_sorted_token_dwordx2(WARP_NUM, N_row_len, BLOCK_M, WARP_K, Element, global_ptr, lds_ptr, global_offset, lds_stage_offset, max_M_len, warp_id, lane_id,\
-                                                vec_size, per_phase, max_phase)\
-{\
-    int bytes_per_Element = 2;\
-    const int bytes_num_per_dword = 4;\
-    const int bytes_num_per_dwordx2 = 8;\
-    int thread_num_n = WARP_K*bytes_per_Element/bytes_num_per_dwordx2;\
-    int thread_num_m = 64/thread_num_n;\
-    int lane_M_idx = lane_id / thread_num_n;\
-    int lane_N_idx = lane_id % thread_num_n;\
-    const int lds_load_num = (BLOCK_M*WARP_K*bytes_per_Element) / (bytes_num_per_dwordx2*64);\
-    for(int load = 0,warp_loop = warp_id; load < std::max(1,lds_load_num/WARP_NUM); warp_loop += WARP_NUM, ++load) {\
-        int block_row = warp_loop * thread_num_m + lane_M_idx;\
-        int sorted_token_idx = sorted_token_ids_offset[std::min(bidx * BLOCK_M + block_row, int(sorted_token_lens - 1))];\
-        int g_row = w16a16_ck_token_clamped(sorted_token_idx, max_n_len_offset);\
-        int phase = (block_row/per_phase) % max_phase;\
-        int g_col = lane_N_idx;\
-        int vec_size_dword = (vec_size * bytes_per_Element) / bytes_num_per_dword;\
-        int g_col_swizzle = (g_col ^ phase) * vec_size_dword;\
-        int gsOffset = global_offset;\
-        int gvOffset = g_row * N_row_len/bytes_num_per_dword + g_col_swizzle;\
-        int lds_offset = lds_stage_offset/bytes_per_Element + warp_loop * 64 * 4;\
-        buffer_load_lds_dwordx2(global_ptr, lds_ptr, lds_offset, (gvOffset*4), gsOffset);\
-    }\
 }
 
 #define buffer_load_lds_tile_pad_sorted_token_dwordx2_down(WARP_NUM, N_row_len, BLOCK_M, WARP_K, Element, global_ptr, lds_ptr, global_offset, lds_stage_offset, max_M_len, warp_id, lane_id,\
