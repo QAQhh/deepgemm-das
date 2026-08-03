@@ -740,7 +740,8 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     const int marlin_warp_n = 32;
     const int marlin_warp_size = marlin_warp_k * marlin_warp_n;
     const int marlin_stride_b = size_n * bytes_per_element;
-    const int real_size_n = (size_n * size_kb) / size_k;
+    // const int real_size_n = (size_n * size_kb) / size_k;
+    const int real_size_n = size_n * bytes_per_element;
 
     // ===== 4. CTA 有效性过滤：跳过超出 masked_m 或 token 重排范围的无效 M block =====
     // 我的修改
@@ -763,6 +764,7 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     if(expert_id >=expert_num || expert_id <0) return;
 
     const uint64_t expert_offset = ((uint64_t)size_n) * size_kb * expert_id; // 这个是对应专家的weight偏移
+    // const uint64_t expert_offset = ((uint64_t)size_n) * size_kb * expert_id; // 这个是对应专家的weight偏移
     const uint64_t qweight_offset = expert_offset + bidy * (BLOCK_SIZE_N/marlin_warp_n) * marlin_warp_size ; // 具体偏移到对应专家的weight的某一个小的分块
 
     const uint32_t output_offset = bidy *  BLOCK_SIZE_N;
@@ -789,17 +791,18 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     int row_id = lane_id % 16;
     int col_id = lane_id / 16;
 
-    const int warp_n_num = BLOCK_SIZE_N / WARP_N;
+    const int warp_n_num = BLOCK_SIZE_N / WARP_N; // 64/16=4
 
     int warp_n_id = warp_id % warp_n_num; //0
     int warp_m_id = warp_id / warp_n_num; //0
     constexpr int dwordx4_num_elements = 8;
-    constexpr int N_thread = BLOCK_SIZE_N / dwordx4_num_elements;  //N方向需要的线程数 使用dwordx4即8个bf16 64/8=8
+    // constexpr int N_thread = BLOCK_SIZE_N / dwordx4_num_elements;
+    constexpr int N_thread = WARP_N / dwordx4_num_elements;  //N方向需要的线程数 使用dwordx4即8个bf16 64/8=8
     // const int m_num_threads = std::max(64 / N_thread, 1);
     const int m_num_threads = 64 / N_thread; // warp64中，M方向的线程数为 64 / (BLOCK_SIZE_N / 8)
     const int n_num_threads = 64 / m_num_threads; // warp64中，N方向的线程数为 64 / m_num_threads
-    const int m_thread_idx = lane_id / n_num_threads;
-    const int n_thread_idx = lane_id & (n_num_threads-1);
+    const int m_thread_idx = lane_id / n_num_threads;   // lane在M方向的线程索引
+    const int n_thread_idx = lane_id & (n_num_threads-1); //
 
     // ===== 8. 寄存器与 token 索引准备：为 A/B/C 寄存器 tile 分配空间，并预先确定每组 M 行对应的输出 token =====
     const int *sorted_token_ids_offset = sorted_token_ids;
@@ -809,7 +812,9 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
 
     floatx4 C_reg[1][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0};
     // ？ token_index_arr == 0
-    int token_index_arr[BLOCK_SIZE_M / (m_num_threads*WARP_NUM)];
+    // ？ int token_index_arr[BLOCK_SIZE_M / m_num_threads];
+    // int token_index_arr[BLOCK_SIZE_M / (m_num_threads*WARP_NUM)]; // 原代码
+    int token_index_arr[BLOCK_SIZE_M / m_num_threads];
 
     // 打印上面所有参数
     if(bidx == 0 && bidy == 0 && threadIdx.x == 0) {
@@ -836,8 +841,9 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     //理解： token_index_arr[m_idx] = token_index_arr[token_id*topk+route_id]
     #pragma unroll
     for(int m_idx = 0; m_idx < BLOCK_SIZE_M/(m_num_threads*WARP_NUM); m_idx++) {
-        // 我的修改 token_index_arr为空？
-        int row = 127; // TODO
+        // 我的修改 token_index_arr为空？TODO
+        int row = bidx * BLOCK_SIZE_M + m_idx*m_num_threads*WARP_NUM + warp_id * m_num_threads + m_thread_idx;
+        // int row = std::min(bidx * BLOCK_SIZE_M + m_idx*m_num_threads*WARP_NUM + warp_id * m_num_threads + m_thread_idx, int(sorted_token_lens - 1)); // 
         const int token_index = direct_masked ? std::min(row, valid_m - 1) : w16a16_ck_flat_id(sorted_token_ids[std::min(bidx * BLOCK_SIZE_M + m_idx*m_num_threads*WARP_NUM + warp_id * m_num_threads + m_thread_idx, int(sorted_token_lens - 1))], top_k);
         token_index_arr[m_idx] = token_index;
     }
@@ -876,15 +882,47 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
 
     // ===== 11. LDS 写回全局内存：按 token_index 映射回输出 token，并按 N 向量化写出 8 个 bf16 =====
     {
-
+    // constexpr int N_thread = BLOCK_SIZE_N / dwordx4_num_elements;
+    // const int m_num_threads = 64 / N_thread; // warp64中，M方向的线程数为 64 / (BLOCK_SIZE_N / 8)
+    // const int n_num_threads = 64 / m_num_threads; // warp64中，N方向的线程数为 64 / m_num_threads
+    // const int m_thread_idx = lane_id / n_num_threads;   // lane在M方向的线程索引
+    //const int n_thread_idx = lane_id & (n_num_threads-1);
     using vec_bf16_8 = __attribute__((__vector_size__(8 * sizeof(uint16_t)))) unsigned short;
+    // #pragma unroll
+    // for(int m_idx = 0; m_idx < BLOCK_SIZE_M; m_idx += m_num_threads*WARP_NUM) {
+    //     const int32_t token_index = token_index_arr[m_idx/(m_num_threads*WARP_NUM)];
+    //     // int32_t token_index = 2;
+    //     #pragma unroll
+    //     for(int n_idx = 0; n_idx < BLOCK_SIZE_N; n_idx += n_num_threads*dwordx4_num_elements) {
+    //     // token_index 保护 M 边界，N 条件保护 tail_N_process 下最后一个 N block 的有效范围。
+    //     if((token_index < size_m * top_k) && (bidy *  BLOCK_SIZE_N + n_idx + n_thread_idx*dwordx4_num_elements < (size_n>>4))) {
+    //         *reinterpret_cast<vec_bf16_8*>(&g_output[token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements]) =
+    //         *reinterpret_cast<vec_bf16_8*>(&output_lds[(m_idx + m_thread_idx + warp_id * m_num_threads) * BLOCK_SIZE_N
+    //         + n_idx + n_thread_idx*dwordx4_num_elements + (m_idx + m_thread_idx + warp_id * m_num_threads)/2 * 2/*padding*/]);
+    //     }
+    //     }
+    // }
+    // #pragma unroll
+    // for(int m_idx = 0; m_idx < BLOCK_SIZE_M; m_idx += 1) {
+    //     // const int32_t token_index = token_index_arr[m_idx/(m_num_threads*WARP_NUM)];
+    //     int32_t token_index = m_idx;
+    //     #pragma unroll
+    //     for(int n_idx = 0; n_idx < BLOCK_SIZE_N; n_idx += n_num_threads*dwordx4_num_elements) {
+    //         // printf("HK**token_index=%d, bidy=%d, n_idx=%d, n_thread_idx=%d, size_n>>4=%d\n", token_index, bidy, n_idx, n_thread_idx, (size_n>>4));
+    //     // token_index 保护 M 边界，N 条件保护 tail_N_process 下最后一个 N block 的有效范围。
+    //     if((token_index < size_m * top_k) && (bidy *  BLOCK_SIZE_N + n_idx + n_thread_idx*dwordx4_num_elements < (size_n>>4))) {
+    //         *reinterpret_cast<vec_bf16_8*>(&g_output[token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements]) =
+    //         *reinterpret_cast<vec_bf16_8*>(&output_lds[(m_idx + m_thread_idx + warp_id * m_num_threads) * BLOCK_SIZE_N
+    //         + n_idx + n_thread_idx*dwordx4_num_elements + (m_idx + m_thread_idx + warp_id * m_num_threads)/2 * 2/*padding*/]);
+    //     }
+    //     }
+    // }
     #pragma unroll
-    for(int m_idx = 0; m_idx < BLOCK_SIZE_M; m_idx += m_num_threads*WARP_NUM) {
-        // const int32_t token_index = token_index_arr[m_idx/(m_num_threads*WARP_NUM)];
-        const int32_t token_index = 2;
+    for(int m_idx = 0; m_idx < BLOCK_SIZE_M; m_idx += m_num_threads) {
+        const int32_t token_index = token_index_arr[m_idx/(m_num_threads)];
         #pragma unroll
         for(int n_idx = 0; n_idx < BLOCK_SIZE_N; n_idx += n_num_threads*dwordx4_num_elements) {
-            printf("HK**token_index=%d, bidy=%d, n_idx=%d, n_thread_idx=%d, size_n>>4=%d\n", token_index, bidy, n_idx, n_thread_idx, (size_n>>4));
+            // printf("HK**token_index=%d, bidy=%d, n_idx=%d, n_thread_idx=%d, size_n>>4=%d\n", token_index, bidy, n_idx, n_thread_idx, (size_n>>4));
         // token_index 保护 M 边界，N 条件保护 tail_N_process 下最后一个 N block 的有效范围。
         if((token_index < size_m * top_k) && (bidy *  BLOCK_SIZE_N + n_idx + n_thread_idx*dwordx4_num_elements < (size_n>>4))) {
             *reinterpret_cast<vec_bf16_8*>(&g_output[token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements]) =
@@ -1006,10 +1044,10 @@ int direct_blocks_per_expert) {
 
         // 模板参数-->dispatch_w16a16_marlin_gemm params-->w4a8-launch_aiter_prefill
         launch_moe_w16a16_first_stage_prefill_masked_direct<
-        64, 64, 128, 16, 16, 64, scalar_t>(params);
+        16, 64, 128, 16, 16, 64, scalar_t>(params);
 }
 
-constexpr int kAiterBlockM = 64;
+constexpr int kAiterBlockM = 16;
 
 
 // launch_m_grouped_w16a16_aiter_fastpath =对应=> moe_c_moe_gemm_marlin_w16a16
