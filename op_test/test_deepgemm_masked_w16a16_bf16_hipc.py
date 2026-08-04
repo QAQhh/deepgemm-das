@@ -173,11 +173,11 @@ def _deepgemm_masked_generate(m: int,
     # Test for a cutlass kernel with per-token activation quantization
     # and per-output channel weight quantization.
     
-    # input = (torch.randn((E, m, k), device=device) * 5).to(dtype=out_dtype)
-    # weight = torch.randn((E, n, k), device=device).to(dtype=out_dtype)
+    input = (torch.randn((E, m, k), device=device) * 5).to(dtype=out_dtype)
+    weight = torch.randn((E, n, k), device=device).to(dtype=out_dtype)
 
-    input = torch.ones((E, m, k), device=device).to(dtype=out_dtype)
-    weight = torch.ones((E, n, k), device=device).to(dtype=out_dtype)
+    # input = torch.ones((E, m, k), device=device).to(dtype=out_dtype)
+    # weight = torch.ones((E, n, k), device=device).to(dtype=out_dtype)
 
     # cuts = torch.randint(1, m + 1, (E - 1,))
     # print("cuts:", cuts)
@@ -211,8 +211,8 @@ def main():
     # expected_m_per_group_list=[32,64,128,256,512,1024]
 
     m_list=128
-    n_list=[128]
-    k_list=[128]
+    n_list=[128, 256]
+    k_list=[128, 128]
     E=1
     expected_m_per_group_list=[32]
     out_dtype=torch.bfloat16

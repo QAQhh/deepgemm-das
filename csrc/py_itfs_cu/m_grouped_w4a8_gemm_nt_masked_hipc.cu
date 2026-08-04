@@ -1062,7 +1062,7 @@ namespace deepgemm {
 constexpr int kAiterBlockM = 64;
 
 template <typename scalar_t>
-void launch_aiter_prefill(
+void dispatch_w16a16_marlin_gemm(
     const torch::Tensor& input,
     const torch::Tensor& b_qweight,
     torch::Tensor& output,
@@ -1116,11 +1116,11 @@ void launch_m_grouped_w4a8_aiter_fastpath(
   const int blocks_per_expert = DIVIDE(size_m, kAiterBlockM);
 
   if (output.scalar_type() == at::ScalarType::BFloat16) {
-    launch_aiter_prefill<bhalf_t>(
+    dispatch_w16a16_marlin_gemm<bhalf_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
         blocks_per_expert);
   } else if (output.scalar_type() == at::ScalarType::Half) {
-    launch_aiter_prefill<half_t>(
+    dispatch_w16a16_marlin_gemm<half_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
         blocks_per_expert);
   } else {
