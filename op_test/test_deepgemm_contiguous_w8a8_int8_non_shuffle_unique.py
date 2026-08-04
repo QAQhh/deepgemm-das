@@ -46,17 +46,17 @@ def run_contiguous_w8a8_int8_non_shuffle_unique():
         ok = check_w8a8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
         status = "PASS" if ok else "FAILED"
         print(f"[{status}] W8A8 contiguous int8 non_shuffle_unique: M={m}, N={n}, K={k}")
-        rows.append({
-            "num_groups": num_groups,
-            "expected_m_per_group": expected_m_per_group,
-            "m": m,
-            "valid_m": int((m_indices >= 0).sum().item()),
-            "n": n,
-            "k": k,
-            "shuffle_unique": SHUFFLE_UNIQUE,
-            "status": status,
-        })
-        pd.DataFrame(rows).to_csv(Path(__file__).parent / "test_deepgemm_contiguous_w8a8_int8_non_shuffle_unique.csv", index=False)
+        # rows.append({
+        #     "num_groups": num_groups,
+        #     "expected_m_per_group": expected_m_per_group,
+        #     "m": m,
+        #     "valid_m": int((m_indices >= 0).sum().item()),
+        #     "n": n,
+        #     "k": k,
+        #     "shuffle_unique": SHUFFLE_UNIQUE,
+        #     "status": status,
+        # })
+        # pd.DataFrame(rows).to_csv(Path(__file__).parent / "test_deepgemm_contiguous_w8a8_int8_non_shuffle_unique.csv", index=False)
         if not ok:
             print("精度检查不合格！！！")
             continue
