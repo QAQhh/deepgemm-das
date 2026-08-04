@@ -616,7 +616,8 @@ gemm_w8a16_int8_splitk_kernel(
 
     const int part_k = ((K / KPerWarp - 1) / SplitKBatch + 1) * KPerWarp;
     const int k_start  = bidz * part_k;
-    const int k_length = (bidz == SplitKBatch - 1) ? (K - k_start) : part_k;
+    const int k_remaining = K - k_start;
+    const int k_length = k_remaining > 0 ? MIN(part_k, k_remaining) : 0;
 
     a += k_start;
 

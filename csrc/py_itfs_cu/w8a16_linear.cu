@@ -131,6 +131,7 @@ static void launch_w8a16_linear(
     int splitk,
     int block_m)
 {
+    splitk = std::max(1, std::min(splitk, std::max(1, K / k_per_warp)));
     KPerWarp_SWITCH(k_per_warp, [&] {
         NPerWarp_SWITCH(n_per_warp, [&] {
             NUM_N_WARPS_SWITCH(num_n_warps, [&] {
