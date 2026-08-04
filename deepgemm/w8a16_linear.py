@@ -139,6 +139,17 @@ def _cached_w8a16_dequant_weight(
     return _cached_w8a16_dequant_weight_impl(weight, scale_owner, scale_1d, dtype)
 
 
+def _clamp_w8a16_splitk(config: Dict[str, int], size_k: int) -> Dict[str, int]:
+    k_per_warp = int(config.get("K_PER_WARP", 0))
+    splitk = int(config.get("SPLITK", 0))
+    if k_per_warp > 0 and splitk > 1:
+        k_tiles = max(1, int(size_k) // k_per_warp)
+        if splitk > k_tiles:
+            config = dict(config)
+            config["SPLITK"] = k_tiles
+    return config
+
+
 def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, int]:
     """Return the default HIP C W8A16 linear config.
 
@@ -299,7 +310,7 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
         )
     ):
         config["KERNEL_TYPE"] = 2
-    return config
+    return _clamp_w8a16_splitk(config, size_k)
 
 
 def _cfg(config: Optional[Dict[str, Any]], key: str) -> int:
@@ -373,6 +384,8 @@ def w8a16_linear(
     scale_1d = scale.view(size_n)
     if config is None:
         config = get_w8a16_linear_config(size_m, size_n, size_k)
+    else:
+        config = _clamp_w8a16_splitk(dict(config), size_k)
     kernel_type = int(config.get("KERNEL_TYPE", 0))
     weight_layout = _cfg(config, "WEIGHT_LAYOUT")
     if kernel_type == 0 and weight_layout != 0:

@@ -50,7 +50,8 @@ from .m_group_gemm_nt_masked import m_grouped_w4a8_gemm_nt_masked, m_grouped_w4a
 from .mqa_logits import mqa_logits, get_paged_mqa_logits_metadata, paged_mqa_logits
 from .gemm import fp8_gemm
 from .m_group_gemm import m_grouped_fp8_gemm_nt_masked, m_grouped_fp8_gemm_nt_masked_tensor_wise
-from .op import einsum, fp8_einsum
+if hasattr(op, "einsum") and hasattr(op, "fp8_einsum"):
+    from .op import einsum, fp8_einsum
 from .tf32_hc_pernorm_gemm import tf32_hc_pernorm_gemm
 if os.environ.get("DEEPGEMM_BUILD_ONLY_W8A16") == "1" or not hasattr(op, "fp8_einsum"):
     from .w8a16_linear import (
