@@ -1,3 +1,5 @@
+#include <c10/cuda/CUDAGuard.h>
+
 #include "moe_marlin/w4a16_masked.h"
 
 torch::Tensor group_gemm_w4a16_masked(
@@ -9,6 +11,15 @@ torch::Tensor group_gemm_w4a16_masked(
     int64_t max_tokens,
     int64_t experts)
 {
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(matrix_a));
+  TORCH_CHECK(matrix_b.device() == matrix_a.device(), "matrix_b must be on the same device as matrix_a");
+  TORCH_CHECK(
+      matrixb_scale.device() == matrix_a.device(),
+      "matrix_b_scale must be on the same device as matrix_a");
+  TORCH_CHECK(
+      actual_tokens.device() == matrix_a.device(),
+      "actual_tokens must be on the same device as matrix_a");
+  TORCH_CHECK(matrix_c.device() == matrix_a.device(), "matrix_c must be on the same device as matrix_a");
   deepgemm_w4a16_masked::masked_w4a16_gemm(
       matrix_a, matrix_b, matrixb_scale, actual_tokens, matrix_c, max_tokens, experts);
   return matrix_c;
