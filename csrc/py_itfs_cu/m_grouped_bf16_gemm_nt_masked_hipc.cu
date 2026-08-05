@@ -889,7 +889,7 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
         );
     }
     using vec_bf16_8 = __attribute__((__vector_size__(8 * sizeof(uint16_t)))) unsigned short;
-    if(expert_id == 0 && block_in_expert == 0){
+    
         #pragma unroll
         for(int m_idx = 0; m_idx < BLOCK_SIZE_M; m_idx += m_num_threads*WARP_NUM) {
             const int32_t token_index = token_index_arr[m_idx/(m_num_threads*WARP_NUM)];
@@ -898,8 +898,8 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
             // token_index 保护 M 边界，N 条件保护 tail_N_process 下最后一个 N block 的有效范围。
             const int n_global = bidy * BLOCK_SIZE_N + n_idx + n_thread_idx*dwordx4_num_elements;
             const bool valid_m_store = direct_masked ? (token_index < valid_m) : (token_index < int(size_m * top_k));
-            // if(valid_m_store && n_global < real_size_n) 
-            printf("token_index:%d  n_idx:%d n_thread_idx:%d addr writing to %d\n", token_index, n_idx, n_thread_idx, token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements);
+            if(valid_m_store && n_global < real_size_n) 
+            //printf("token_index:%d  n_idx:%d n_thread_idx:%d addr writing to %d\n", token_index, n_idx, n_thread_idx, token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements);
             if(n_global < real_size_n) {
                 *reinterpret_cast<vec_bf16_8*>(&g_output[token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements]) =
                 *reinterpret_cast<vec_bf16_8*>(&output_lds[(m_idx + m_thread_idx + warp_id * m_num_threads) * BLOCK_SIZE_N
@@ -907,8 +907,6 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
             }
             }
         }
-    }
-
 
     // #pragma unroll
     // for(int m_idx = 0; m_idx < BLOCK_SIZE_M; m_idx += 1) {

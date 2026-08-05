@@ -189,7 +189,7 @@ def main():
     m_list=390
     n_list=[384]
     k_list=[4096]
-    E=8
+    E=256
     expected_m_per_group_list=[32] # m*topk/E = 390*8/256=12.1875
     out_dtype=torch.bfloat16
     
