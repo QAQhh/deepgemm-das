@@ -58,13 +58,14 @@ yum install -y epel-release || true
 python -m pip install openpyxl -i https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install pandas -i https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install wheel -i  https://pypi.tuna.tsinghua.edu.cn/simple
-python -m pip install "setuptools<81" -i  https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install packaging -i  https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install scipy -i  https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install pytest -i  https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install pybind11 -i  https://pypi.tuna.tsinghua.edu.cn/simple   
 python -m pip install cmake==3.29.0 -i https://pypi.tuna.tsinghua.edu.cn/simple   
 python -m pip install ninja==1.11.1 -i https://pypi.tuna.tsinghua.edu.cn/simple  
+python -m pip install "setuptools<81" --force-reinstall -i https://pypi.tuna.tsinghua.edu.cn/simple
+python -m pip install pkg_resources --force-reinstall -i https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install  ciupload auditwheel patchelf
 python -m pip install "torch==${TORCH_VERSION}" lmslim
 python -m pip install "torch==${TORCH_VERSION}" lightop
