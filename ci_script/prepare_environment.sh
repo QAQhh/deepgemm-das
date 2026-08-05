@@ -49,7 +49,9 @@ elif [[ "${DTK_VERSION}" == "25.04" ]]; then
     tar -zxf hipblaslt-install-dtk2504.tar.gz
 else
     echo "未匹配到 hipblaslt-install 支持的 DTK 版本: ${DTK_VERSION}"
-fi  
+fi
+
+cd "${CI_PROJECT_DIR:?CI_PROJECT_DIR must be set by GitLab}"
 
 yum install -y epel-release || true
 
