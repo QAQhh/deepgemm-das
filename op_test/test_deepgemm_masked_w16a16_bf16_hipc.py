@@ -91,8 +91,6 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
     
     
     # -------- 处理 gemm1 权重矩阵 ------------------
-    inter_out_gemm = []
-    
 
     inter_out_gemm = native_bf16_perChannel_batch_matmul(input, weight, output_dtype=input.dtype)
 
@@ -103,11 +101,19 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
 
     dtype = input.dtype
     
-    save_tensor(inter_out_gemm, "ref_output")
+    save_tensor(inter_out_gemm, "torch_ref_output")
 
-    save_tensor(weight, "weight_before")
+    # save_tensor(weight, "weight_before")
+    print("weight.shape: ", weight.shape)
     weight = marlin_bf16_masked_weight(weight)
-    save_tensor(weight, "weight_after")
+    print("weight.shape: ", weight.shape)
+    # save_tensor(weight, "weight_after")
+    
+    # w1.shape before shuffle: torch.Size([256, 384, 4096])
+    # w1.shape before shuffle: torch.Size([256, 256, 6144])
+
+    # weight.shape:  torch.Size([256, 384, 4096])
+    # weight.shape:  torch.Size([256, 384, 4096])
   
     m_grouped_bf16_gemm_nt_masked_hipc(input, 
                                   weight,
@@ -119,41 +125,11 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
 
     save_tensor(gemm_out_cuda, "my_output")
 
-    # # gemm
-    # asm_gemm_cost = triton.testing.do_bench(
-    #         lambda: m_grouped_bf16_gemm_nt_masked(input, 
-    #         weight,
-    #         gemm_out_cuda,
-    #         masked_m, 
-    #         expected_m_per_group,
-    #         ), quantiles=None, return_mode="mean")*1000
+
     if(verify_precision):
         correct = torch.allclose(inter_out_gemm[:,0:math.floor(expected_m_per_group * 0.7),:], gemm_out_cuda[:,0:math.floor(expected_m_per_group * 0.7),:], rtol=1e-2, atol=1e-2)
         if not correct:
             print("error moe_groupgemm_w4a8 gemm1 精度检查不合格！！！")
-            # torch.set_printoptions(profile="full") 
-            # print("rocblas:", inter_out_gemm)
-            # print("asm:", gemm_out_cuda)
-            # # diff_indices = torch.where(inter_out_gemm != gemm_out_cuda)[0]
-            # # diff_indices = diff_indices.view(-1, inter_out_gemm.shape[1])
-            # # print("不同元素的索引:", diff_indices)
-            # # torch.set_printoptions(profile="full")  
-            # diff_mask = inter_out_gemm != gemm_out_cuda
-            # diff_indices = torch.nonzero(diff_mask, as_tuple=False)
-            # print("存在差异的坐标与值如下：")
-            # count = 0
-            # for idx in diff_indices:
-            #     count += 1
-            #     if count > 33:
-            #         break
-            #     _, i, j = idx.tolist()
-            #     print(f"坐标 ({_}, {i}, {j}): rocblas={inter_out_gemm[_, i, j]}, asm={gemm_out_cuda[_, i, j]}")
-            # # fasm = open('asm_output.txt', 'w')   
-            # # print(f'asm_output: {gemm_out_cuda}', file=fasm)
-            # # fasm.close
-            # # ftorch = open('torch_output.txt', 'w')   
-            # # print(f'torch_output: {inter_out_gemm1_out_ref}', file=ftorch)
-            # # ftorch.close
         else:
             print("success moe_groupgemm_w4a8 gemm1 精度检查合格")
         status = "PASS" if correct else "FAILED"
@@ -210,11 +186,11 @@ def main():
     # E=8 
     # expected_m_per_group_list=[32,64,128,256,512,1024]
 
-    m_list=128
-    n_list=[128, 256]
-    k_list=[128, 128]
-    E=1
-    expected_m_per_group_list=[32]
+    m_list=390
+    n_list=[384]
+    k_list=[4096]
+    E=8
+    expected_m_per_group_list=[32] # m*topk/E = 390*8/256=12.1875
     out_dtype=torch.bfloat16
     
     for expected_m_per_group in expected_m_per_group_list:

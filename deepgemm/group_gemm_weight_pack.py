@@ -293,7 +293,7 @@ def marlin_bf16_masked_weight(
             pack_bf16_masked_weight(weight[i])
             for i in range(weight.shape[0])
         ]
-    ).view(*weight.shape)
+    )
 
 
 def marlin_fp8_masked_weight(
