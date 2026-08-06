@@ -855,7 +855,6 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     __syncthreads();
 
     // ===== 11. LDS 写回全局内存：按 token_index 映射回输出 token，并按 N 向量化写出 8 个 bf16 =====
-    // n方向只会循环一次很奇怪？
     {
 
     using vec_bf16_8 = __attribute__((__vector_size__(8 * sizeof(uint16_t)))) unsigned short;
@@ -869,8 +868,8 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
             const int n_global = bidy * BLOCK_SIZE_N + n_idx + n_thread_idx*dwordx4_num_elements;
             const bool valid_m_store = direct_masked ? (token_index < valid_m) : (token_index < int(size_m * top_k));
             if(valid_m_store && n_global < real_size_n) 
-            //printf("token_index:%d  n_idx:%d n_thread_idx:%d addr writing to %d\n", token_index, n_idx, n_thread_idx, token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements);
-            if(n_global < real_size_n) {
+            {
+                //printf("token_index:%d  n_idx:%d n_thread_idx:%d addr writing to %d\n", token_index, n_idx, n_thread_idx, token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements);
                 *reinterpret_cast<vec_bf16_8*>(&g_output[token_index * real_size_n + n_idx + n_thread_idx*dwordx4_num_elements]) =
                 *reinterpret_cast<vec_bf16_8*>(&output_lds[(m_idx + m_thread_idx + warp_id * m_num_threads) * BLOCK_SIZE_N
                 + n_idx + n_thread_idx*dwordx4_num_elements + (m_idx + m_thread_idx + warp_id * m_num_threads)/2 * 2/*padding*/]);
