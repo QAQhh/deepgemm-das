@@ -152,18 +152,9 @@ def _deepgemm_masked_generate(m: int,
     input = (torch.randn((E, m, k), device=device) * 5).to(dtype=out_dtype)
     weight = torch.randn((E, n, k), device=device).to(dtype=out_dtype)
 
-    # input = torch.ones((E, m, k), device=device).to(dtype=out_dtype)
-    # weight = torch.ones((E, n, k), device=device).to(dtype=out_dtype)
-
-    # cuts = torch.randint(1, m + 1, (E - 1,))
-    # print("cuts:", cuts)
-    # cuts, _ = torch.sort(cuts)
-    # print("sorted cuts:", cuts)
-    # tokens_per_expert = torch.diff(torch.cat([torch.tensor([0]), cuts, torch.tensor([m])]))
     masked_m = torch.empty((E, ), device='cuda', dtype=torch.int)
     for j in range(E):
         masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
-        # masked_m[j] = int(256)
     return input,weight,masked_m
 
 
@@ -180,18 +171,21 @@ def main():
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)  # 多GPU情况
     
-    # m_list=4096
-    # n_list=[4096, 7168]
-    # k_list=[7168, 2048]
-    # E=8 
-    # expected_m_per_group_list=[32,64,128,256,512,1024]
+    m_list=4096
+    n_list=[4096, 7168]
+    k_list=[7168, 2048]
+    E=8 
+    expected_m_per_group_list=[32,64,128,256,512,1024]
 
-    m_list=390
-    n_list=[384]
-    k_list=[4096]
-    E=8
-    expected_m_per_group_list=[32] # m*topk/E = 390*8/256=12.1875
+    # m_list=390
+    # n_list=[384]
+    # k_list=[4096]
+    # E=8
+    # expected_m_per_group_list=[32] # m*topk/E = 390*8/256=12.1875
+
+
     out_dtype=torch.bfloat16
+
     
     for expected_m_per_group in expected_m_per_group_list:
         for i in range(0,len(k_list),1):
