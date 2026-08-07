@@ -1019,7 +1019,6 @@ constexpr int store_size = WARP_M  / 4;
 
 }
 
-// launch_moe_w4a8_first_stage_prefill
 template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4>
 void launch_moe_w4a8_first_stage_prefill_masked_direct(const GemmParams_w4a8<T,T_hidden>& params) {
     const int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
@@ -1028,7 +1027,6 @@ void launch_moe_w4a8_first_stage_prefill_masked_direct(const GemmParams_w4a8<T,T
     constexpr int GROUP_K = 1;
     constexpr int n_loop_num = N_LOOP_NUM;
     dim3 blockDim(WARP_NUM * 64, 1, 1);
-    // gridDim.z =std::min(params.size_m * params.top_k, DIVIDE( params.sorted_token_lens, BLOCK_SIZE_M)) ; // m方向
     dim3 gridDim(1, DIVIDE(params.size_n, BLOCK_SIZE_N * n_loop_num), params.num_tokens_post_pad * params.sorted_token_lens);
     const int shared_mem_size = BLOCK_SIZE_M * WARP_K * 2;
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
@@ -1062,7 +1060,7 @@ namespace deepgemm {
 constexpr int kAiterBlockM = 64;
 
 template <typename scalar_t>
-void dispatch_w16a16_marlin_gemm(
+void launch_aiter_prefill(
     const torch::Tensor& input,
     const torch::Tensor& b_qweight,
     torch::Tensor& output,
@@ -1116,11 +1114,11 @@ void launch_m_grouped_w4a8_aiter_fastpath(
   const int blocks_per_expert = DIVIDE(size_m, kAiterBlockM);
 
   if (output.scalar_type() == at::ScalarType::BFloat16) {
-    dispatch_w16a16_marlin_gemm<bhalf_t>(
+    launch_aiter_prefill<bhalf_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
         blocks_per_expert);
   } else if (output.scalar_type() == at::ScalarType::Half) {
-    dispatch_w16a16_marlin_gemm<half_t>(
+    launch_aiter_prefill<half_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
         blocks_per_expert);
   } else {

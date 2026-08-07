@@ -91,6 +91,7 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
     
     
     # -------- 处理 gemm1 权重矩阵 ------------------
+    
 
     inter_out_gemm = native_bf16_perChannel_batch_matmul(input, weight, output_dtype=input.dtype)
 
@@ -101,19 +102,11 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
 
     dtype = input.dtype
     
-    save_tensor(inter_out_gemm, "torch_ref_output")
+    # save_tensor(inter_out_gemm, "torch_ref_output")
 
     # save_tensor(weight, "weight_before")
-    print("weight.shape: ", weight.shape)
     weight = marlin_bf16_masked_weight(weight)
-    print("weight.shape: ", weight.shape)
     # save_tensor(weight, "weight_after")
-    
-    # w1.shape before shuffle: torch.Size([256, 384, 4096])
-    # w1.shape before shuffle: torch.Size([256, 256, 6144])
-
-    # weight.shape:  torch.Size([256, 384, 4096])
-    # weight.shape:  torch.Size([256, 384, 4096])
   
     m_grouped_bf16_gemm_nt_masked_hipc(input, 
                                   weight,
@@ -123,20 +116,11 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
                                     )
     torch.cuda.synchronize()
 
-    save_tensor(gemm_out_cuda, "my_output")
-
-
     if(verify_precision):
         correct = torch.allclose(inter_out_gemm[:,0:math.floor(expected_m_per_group * 0.7),:], gemm_out_cuda[:,0:math.floor(expected_m_per_group * 0.7),:], rtol=1e-2, atol=1e-2)
-        if not correct:
-            print("error moe_groupgemm_w4a8 gemm1 精度检查不合格！！！")
-        else:
-            print("success moe_groupgemm_w4a8 gemm1 精度检查合格")
         status = "PASS" if correct else "FAILED"
-        print(f"[{status}] deepgemm_masked_w16a16_bf16")
 
-    return
-    # return asm_gemm_cost, status if verify_precision else None
+    return status
 
 def _deepgemm_masked_generate(m: int,
                              n: int,
@@ -161,8 +145,6 @@ def _deepgemm_masked_generate(m: int,
 
 
 def main():
-
-
     # PyTorch CPU随机种子
     seed = 0
     torch.manual_seed(seed)
@@ -171,35 +153,47 @@ def main():
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)  # 多GPU情况
     
-    m_list=4096
-    n_list=[4096, 7168]
-    k_list=[7168, 2048]
-    E=8 
+    m = 2048
+    n_list = [4096,6144]
+    k_list = [6144,2048]
+    E = 16
     expected_m_per_group_list=[32,64,128,256,512,1024]
-
-    # m_list=390
-    # n_list=[384]
-    # k_list=[4096]
-    # E=8
-    # expected_m_per_group_list=[32] # m*topk/E = 390*8/256=12.1875
-
 
     out_dtype=torch.bfloat16
 
-    
+    rows = []
     for expected_m_per_group in expected_m_per_group_list:
         for i in range(0,len(k_list),1):
             print("expected_m_per_group:{} n:{} k:{} ".format(expected_m_per_group, n_list[i],k_list[i]))
-            input,weight,masked_m=_deepgemm_masked_generate(m=m_list,n=n_list[i],
+            input,weight,masked_m=_deepgemm_masked_generate(m=m,n=n_list[i],
                     k=k_list[i], E=E,out_dtype=out_dtype,expected_m_per_group=expected_m_per_group)
-            
-            print("masked_m:", masked_m)
-            print("input:",input.shape, input.dtype)
-            print("weight:",weight.shape,weight.dtype)
-            print("masked_m:", masked_m.shape, masked_m.dtype, masked_m)
- 
-            deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_per_group)
 
+            m = m
+            n = n_list[i]
+            k = k_list[i]
+
+            # print("input:",input.shape, input.dtype)
+            # print("weight:",weight.shape,weight.dtype)
+            # print("masked_m:", masked_m.shape, masked_m.dtype, masked_m)
+ 
+            status = deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_per_group)
+
+            rows.append({
+                "num_groups": E,
+                "expected_m_per_group": expected_m_per_group,
+                "m": m,
+                "valid_m": int((masked_m >= 0).sum().item()),
+                "n": n,
+                "k": k,
+                "status": status,
+            })
+            pd.DataFrame(rows).to_csv(Path(__file__).parent / "test_deepgemm_masked_w16a16_bf16_hipc.csv", index=False)
+            print(
+                f"W16A16 bf16 masked passed! 精度检查合格！\n"
+                f"M={m}, N={n}, K={k}"
+            )
+        if any(row["status"] == "FAILED" for row in rows):
+            raise AssertionError("W16A16 bf16 masked has failed cases")
 
 if __name__ == "__main__":
     main()

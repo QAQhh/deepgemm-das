@@ -921,8 +921,8 @@ void launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(const GemmParams3<T>& params) {
     const int lds_size = std::max(STAGES * (BLOCK_SIZE_M * WARP_K + BLOCK_SIZE_N * WARP_K) * bytes_per_element, (BLOCK_SIZE_M * BLOCK_SIZE_N * bytes_per_element + BLOCK_SIZE_M*(BLOCK_SIZE_M/2)*2*bytes_per_element)/*padding*/);
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
 
-    printf("launch_moe_w16a16_first_stage_prefill_masked_direct: gridDim = (%d, %d, %d), blockDim = (%d, %d, %d), lds_size = %d\n",
-        gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z, lds_size);
+    // printf("launch_moe_w16a16_first_stage_prefill_masked_direct: gridDim = (%d, %d, %d), blockDim = (%d, %d, %d), lds_size = %d\n",
+    //     gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z, lds_size);
 
     BOOL_SWITCH(((real_size_n % BLOCK_SIZE_N)!=0),tail_N_process, [&] {
 

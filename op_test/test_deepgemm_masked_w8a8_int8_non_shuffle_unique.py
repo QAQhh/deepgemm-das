@@ -39,8 +39,6 @@ def run_masked_w8a8_int8_non_shuffle_unique():
         b = [packed_weight, w_scale]
         launch_expected_m_per_group = int(masked_m.max().item())
 
-        cfg = {"MODE": 5}
-
         m_grouped_i8_gemm_nt_masked(
             a,
             b,
@@ -48,7 +46,6 @@ def run_masked_w8a8_int8_non_shuffle_unique():
             masked_m,
             launch_expected_m_per_group,
             shuffle_unique=SHUFFLE_UNIQUE,
-            config=cfg,
         )
         torch.cuda.synchronize()
 
@@ -66,7 +63,7 @@ def run_masked_w8a8_int8_non_shuffle_unique():
             "shuffle_unique": SHUFFLE_UNIQUE,
             "status": status,
         })
-        # pd.DataFrame(rows).to_csv(Path(__file__).parent / "test_deepgemm_masked_w8a8_int8_non_shuffle_unique.csv", index=False)
+        pd.DataFrame(rows).to_csv(Path(__file__).parent / "test_deepgemm_masked_w8a8_int8_non_shuffle_unique.csv", index=False)
         if not ok:
             continue
         print(
