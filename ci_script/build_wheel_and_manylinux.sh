@@ -5,7 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 echo "Building deepgemm wheel in ${repo_root}"
 cd "${repo_root}"
 
-python setup.py bdist_wheel
+PYTORCH_ROCM_ARCH="gfx936;gfx938" python setup.py bdist_wheel
 
 wheel_count="$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)"
 if [[ "${wheel_count}" -ne 1 ]]; then
