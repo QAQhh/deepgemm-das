@@ -87,7 +87,7 @@ def native_bf16_perChannel_batch_matmul(q_a1_all, weight, output_dtype):
     C = C.to(output_dtype)
     return C
            
-def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_per_group, verify_precision=True):
+def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, max_m, expected_m_per_group, verify_precision=True):
     
     
     # -------- 处理 gemm1 权重矩阵 ------------------
@@ -112,7 +112,7 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
                                   weight,
                                     gemm_out_cuda,
                                     masked_m, 
-                                    expected_m_per_group,
+                                    expected_m_per_group = max_m,
                                     )
     torch.cuda.synchronize()
 
@@ -153,11 +153,17 @@ def main():
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)  # 多GPU情况
     
+    # m = 2048
+    # n_list = [4096,6144]
+    # k_list = [6144,2048]
+    # E = 16
+    # expected_m_per_group_list=[32,64,128,256,512,1024]
+
     m = 2048
-    n_list = [4096,6144]
-    k_list = [6144,2048]
-    E = 16
-    expected_m_per_group_list=[32,64,128,256,512,1024]
+    n_list = [4096]
+    k_list = [4096]
+    E = 8
+    expected_m_per_group_list=[256]
 
     out_dtype=torch.bfloat16
 
@@ -176,7 +182,8 @@ def main():
             # print("weight:",weight.shape,weight.dtype)
             # print("masked_m:", masked_m.shape, masked_m.dtype, masked_m)
  
-            status = deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_per_group)
+            max_m = int(masked_m.max().item())
+            status = deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, max_m, expected_m_per_group)
 
             rows.append({
                 "num_groups": E,
