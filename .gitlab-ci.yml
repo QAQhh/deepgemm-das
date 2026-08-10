@@ -13,8 +13,11 @@ variables:
 build:deepgemm-wheel:
   stage: build
   timeout: 3h
+  parallel:
+    matrix:
+      - RUNNER_TAG: [nmz, bw]
   tags:
-    - nmz
+    - ${RUNNER_TAG}
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "develop"'
   before_script:
@@ -45,14 +48,14 @@ build:deepgemm-wheel:
     - bash ci_script/build_wheel_and_manylinux.sh
     - python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
     - optest --op_name deepgemm --test_mode all --test_dir "${CI_PROJECT_DIR}" || true
-    - python ci_script/optest_to_junit.py "${CI_PROJECT_DIR}"
+    - python ci_script/optest_to_junit.py "${CI_PROJECT_DIR}" "${RUNNER_TAG}"
   artifacts:
     when: always
     paths:
       - dist/*manylinux*.whl
-      - op_test/deepgemm_performance_output.xml
+      - op_test/${RUNNER_TAG}_deepgemm_performance_output.xml
     reports:
-      junit: op_test/deepgemm_performance_output.xml
+      junit: op_test/${RUNNER_TAG}_deepgemm_performance_output.xml
     expire_in: 7 days
 
 publish:
@@ -62,6 +65,9 @@ publish:
     - nmz
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME == "develop"'
+  parallel:
+    matrix:
+      - TORCH_VERSION: ["2.10.0", "2.11.0"]
   before_script:
     # Install DTK, AICC, Torch and Python dependencies.
     - source ci_script/prepare_environment.sh
