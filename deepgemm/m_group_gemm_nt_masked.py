@@ -400,3 +400,15 @@ def m_grouped_bf16_gemm_nt_masked(a: torch.Tensor,
     mode = config['MODE']
     op.m_grouped_bf16_gemm_nt_masked(a, b, d, masked_m, expected_m_per_group, mode)
     return d   
+
+
+def m_grouped_bf16_gemm_nt_masked_hipc(a: torch.Tensor,
+                                  b: torch.Tensor,
+                                  d: torch.Tensor,
+                                  masked_m: torch.Tensor,
+                                  expected_m_per_group: int,
+                                  config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
+
+    mode = config['MODE']
+    op.m_grouped_bf16_gemm_nt_masked_hipc(a, b, d, masked_m, expected_m_per_group, mode)
+    return d  

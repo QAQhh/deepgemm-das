@@ -88,6 +88,13 @@
         py::arg("output"), \
         py::arg("masked_m"), \
         py::arg("expected_m_per_group"), \
+        py::arg("mode"));  \
+    m.def("m_grouped_bf16_gemm_nt_masked_hipc", &deepgemm::m_grouped_bf16_gemm_nt_masked_hipc, "m_grouped_bf16_gemm_nt_masked_hipc", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("masked_m"), \
+        py::arg("expected_m_per_group"), \
         py::arg("mode"));   
 #define MQA_LOGITS_PYBIND \
     m.def("mqa_logits", &deepgemm::mqa_logits, "mqa_logits", \
