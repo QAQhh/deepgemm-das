@@ -344,6 +344,77 @@ def m_grouped_fp8_gemm_nt_contiguous_tensor_wise(
 
 
 # ---------------------------------------------------------------------------
+# WFP4A16 contiguous grouped GEMM
+# ---------------------------------------------------------------------------
+
+def m_grouped_wfp4a16_gemm_nt_contiguous(
+    a: torch.Tensor,
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Grouped contiguous GEMM for packed FP4 E2M1 weights.
+
+    ``a`` is contiguous activation data shaped ``[M, K]``. ``b`` is
+    ``(matrix_b, matrix_b_scale)`` where ``matrix_b`` is plain packed
+    ``[E, N, K//2]`` and ``matrix_b_scale`` is uint8 E8M0 scale data shaped
+    ``[E, N, K//32]``. ``m_indices[row]`` selects the expert for each A row;
+    ``-1`` marks padding rows.
+    """
+    matrix_b, matrix_b_scale = b
+    if matrix_b.dim() != 3:
+        raise ValueError(
+            f"matrix_b must be [E,N,K//2], got shape {tuple(matrix_b.shape)}"
+        )
+    if matrix_b_scale.dim() != 3:
+        raise ValueError(
+            f"matrix_b_scale must be [E,N,K//32], got shape {tuple(matrix_b_scale.shape)}"
+        )
+    if output.dim() != 2:
+        raise ValueError(f"output must be [M,N], got shape {tuple(output.shape)}")
+    if a.dim() != 2:
+        raise ValueError(f"a must be [M,K], got shape {tuple(a.shape)}")
+    if output.shape[0] != a.shape[0]:
+        raise ValueError(f"output.shape[0] ({output.shape[0]}) must match a.shape[0] ({a.shape[0]})")
+    if output.shape[1] != matrix_b.shape[1]:
+        raise ValueError(f"output.shape[1] ({output.shape[1]}) must match matrix_b.shape[1] ({matrix_b.shape[1]})")
+    if matrix_b_scale.shape[0] != matrix_b.shape[0]:
+        raise ValueError("matrix_b_scale.shape[0] must match matrix_b.shape[0]")
+    if matrix_b_scale.shape[1] != matrix_b.shape[1]:
+        raise ValueError("matrix_b_scale.shape[1] must match matrix_b.shape[1]")
+    if matrix_b.shape[2] != a.shape[1] // 2:
+        raise ValueError("matrix_b.shape[2] must be K//2")
+    if matrix_b_scale.shape[2] != a.shape[1] // 32:
+        raise ValueError("matrix_b_scale.shape[2] must be K//32")
+    if m_indices.numel() != a.shape[0]:
+        raise ValueError(f"m_indices length ({m_indices.numel()}) must match M ({a.shape[0]})")
+    if m_indices.dtype != torch.int32:
+        m_indices = m_indices.to(torch.int32)
+    if PRINT_SIZE_ENABLED:
+        print_contiguous_size(
+            "m_grouped_wfp4a16_gemm_nt_contiguous",
+            a,
+            matrix_b,
+            output,
+            None,
+            matrix_b_scale,
+            m_indices,
+            514,
+            block_m=128,
+            block_n=128,
+            n_loop_num=1,
+        )
+    torch.ops.deep_gemm.m_grouped_wfp4a16_gemm_nt_contiguous(
+        a,
+        matrix_b,
+        output,
+        matrix_b_scale,
+        m_indices.contiguous(),
+    )
+    return output
+
+
+# ---------------------------------------------------------------------------
 # BF16 contiguous grouped GEMM
 # ---------------------------------------------------------------------------
 
