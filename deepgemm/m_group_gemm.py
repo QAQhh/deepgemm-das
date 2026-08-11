@@ -447,6 +447,54 @@ def grouped_gemm_w4a16_nt_masked_entry(
     )
 
 
+def grouped_gemm_wfp4a16_nt_masked_entry(
+    matrix_a: torch.Tensor,
+    matrix_b: torch.Tensor,
+    matrix_b_scale: torch.Tensor,
+    matrix_c: torch.Tensor,
+    actual_tokens: torch.Tensor,
+    max_tokens: int,
+):
+    """Grouped masked GEMM for packed FP4 E2M1 weights and fp16/bf16 activations.
+
+    ``matrix_b`` uses the plain packed layout ``[E, N, K//2]`` with two FP4
+    values per byte. ``matrix_b_scale`` is uint8 E8M0 scale data with shape
+    ``[E, N, K//32]``.
+    """
+    experts = int(actual_tokens.numel())
+    if int(matrix_b.shape[0]) != experts:
+        raise ValueError(
+            f"matrix_b.shape[0] ({matrix_b.shape[0]}) != actual_tokens.numel() ({experts})"
+        )
+    if int(matrix_b_scale.shape[0]) != experts:
+        raise ValueError(
+            f"matrix_b_scale.shape[0] ({matrix_b_scale.shape[0]}) != actual_tokens.numel() ({experts})"
+        )
+    if int(matrix_c.shape[0]) != experts:
+        raise ValueError(
+            f"matrix_c.shape[0] ({matrix_c.shape[0]}) != actual_tokens.numel() ({experts})"
+        )
+    if int(matrix_a.shape[0]) < experts:
+        raise ValueError(
+            f"matrix_a.shape[0] ({matrix_a.shape[0]}) must be >= actual_tokens.numel() ({experts})"
+        )
+    if PRINT_SIZE_ENABLED:
+        print_low_latency_masked_size(
+            "low_latency_wfp4a16_gemm",
+            matrix_a,
+            matrix_b,
+            None,
+            matrix_b_scale,
+            actual_tokens,
+            matrix_c,
+            max_tokens,
+            experts,
+        )
+    return torch.ops.deep_gemm.low_latency_wfp4a16_gemm(
+        matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens, experts
+    )
+
+
 if triton is not None:
     @triton.jit
     def _moe_w4a16_groupwise_triton_kernel(
