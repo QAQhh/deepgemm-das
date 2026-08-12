@@ -7,6 +7,9 @@ from . import op
 from .config_deepgemm import gemm_deepgemm_masked_config
 from .config import get_deepgemm_groupgemm_w8a8_config
 from .group_gemm_weight_pack import (
+    BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
+    BF16_MASKED_BM64_BN256_BK128_LAYOUT,
+    BF16_MASKED_BM64_BN256_BK128_MODES,
     I8_LAYOUT_MODE_MASKED_LAYOUT,
     I8_LAYOUT_MODE_W6,
     _get_current_gfx_arch,
@@ -17,6 +20,9 @@ from .group_gemm_weight_pack import (
 
 
 _MASKED_MARLIN2_INTERNAL_MODE = 1002
+
+_BF16_MASKED_BM64_BN256_BK128_MODE = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE
+_BF16_MASKED_BM64_BN256_BK128_MODES = set(BF16_MASKED_BM64_BN256_BK128_MODES)
 
 
 def round_up_to_next_power_of_2(x):
@@ -395,12 +401,18 @@ def m_grouped_bf16_gemm_nt_masked(a: torch.Tensor,
                                   d: torch.Tensor,
                                   masked_m: torch.Tensor,
                                   expected_m_per_group: int,
-                                  config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
+                                  config: Optional[Dict[str, Any]] = None) -> torch.Tensor:
 
-    mode = config['MODE']
+    config = config or {}
+    mode = int(config.get("MODE", _BF16_MASKED_BM64_BN256_BK128_MODE))
+    if mode in _BF16_MASKED_BM64_BN256_BK128_MODES:
+        if config.get("WEIGHT_LAYOUT") != BF16_MASKED_BM64_BN256_BK128_LAYOUT or not config.get("PACKED_WEIGHT", False):
+            raise ValueError(
+                "BF16 masked BM64/BN256/BK128 kernels require pre-packed weights. "
+                "Use pack_bf16_masked_weight(weight, mode) and pass the returned config."
+            )
     op.m_grouped_bf16_gemm_nt_masked(a, b, d, masked_m, expected_m_per_group, mode)
     return d   
-
 
 def m_grouped_bf16_gemm_nt_masked_hipc(a: torch.Tensor,
                                   b: torch.Tensor,
