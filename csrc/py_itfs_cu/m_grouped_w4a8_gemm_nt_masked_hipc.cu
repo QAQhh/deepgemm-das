@@ -1027,6 +1027,7 @@ void launch_moe_w4a8_first_stage_prefill_masked_direct(const GemmParams_w4a8<T,T
     constexpr int GROUP_K = 1;
     constexpr int n_loop_num = N_LOOP_NUM;
     dim3 blockDim(WARP_NUM * 64, 1, 1);
+    // z-expert*blocks_per_expert blocks_per_expert = expected_m_per_expert/blk_m
     dim3 gridDim(1, DIVIDE(params.size_n, BLOCK_SIZE_N * n_loop_num), params.num_tokens_post_pad * params.sorted_token_lens);
     const int shared_mem_size = BLOCK_SIZE_M * WARP_K * 2;
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
@@ -1109,9 +1110,10 @@ void launch_m_grouped_w4a8_aiter_fastpath(
     torch::Tensor b_scale,
     torch::Tensor masked_m,
     int expected_m_per_group) {
-  (void)expected_m_per_group;
   const int size_m = input.size(1);
-  const int blocks_per_expert = DIVIDE(size_m, kAiterBlockM);
+//   const int blocks_per_expert = DIVIDE(size_m, kAiterBlockM);
+
+  const int blocks_per_expert = DIVIDE(expected_m_per_group, kAiterBlockM);
 
   if (output.scalar_type() == at::ScalarType::BFloat16) {
     launch_aiter_prefill<bhalf_t>(
