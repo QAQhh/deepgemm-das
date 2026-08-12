@@ -9,6 +9,7 @@
 
 #include "hip_common.h"
 #include "m_grouped_gemm_nt_masked.h"
+#include "m_grouped_bf16_gemm_nt_masked/dispatch.inc.cuh"
 
 #define DEBUG 0
 
@@ -229,6 +230,11 @@ torch::Tensor m_grouped_bf16_gemm_nt_masked(
 	const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
 
   uint32_t experts_num = b_qweight.sizes()[0];
+  // 2000: auto, 2001: force small_m, 2002: force prefetch.
+  if (mode == 2000 || mode == 2001 || mode == 2002) {
+    return grouped_bf16_gemm_nt_masked_bm64_bn256_bk128::launch(
+      input, b_qweight, output, masked_m, expected_m_per_group, mode);
+  }
   if (mode == 1000) {
     AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half,
