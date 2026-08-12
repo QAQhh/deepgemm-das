@@ -24,6 +24,7 @@ build:deepgemm-wheel:
     # Install DTK, AICC, Torch and Python dependencies.
     - source ci_script/prepare_environment.sh
     - python -m pip install "torch==${TORCH_VERSION}" lmslim
+    - python -m pip install "torch==${TORCH_VERSION}" lightop
     # Configure non-interactive Git authentication without changing remote URL.
     - |
       cat > /tmp/git-askpass.sh << 'SCRIPT'
