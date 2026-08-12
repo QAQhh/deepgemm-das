@@ -66,7 +66,7 @@ python -m pip install cmake==3.29.0 -i https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install ninja==1.11.1 -i https://pypi.tuna.tsinghua.edu.cn/simple  
 python -m pip install "setuptools<81" --force-reinstall -i https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install  ciupload auditwheel patchelf
-
+python -m pip install "torch==${TORCH_VERSION}" triton 
 
 
 export PYTHON_VERSION="$(python --version 2>&1 | awk -F '[ .]' '{print $2 "." $3}')"
