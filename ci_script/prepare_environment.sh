@@ -40,18 +40,6 @@ fi
 
 cd "${CI_PROJECT_DIR:?CI_PROJECT_DIR must be set by GitLab}"
 
-DTK_VERSION=$(cat /opt/dtk/.info/rocm_version | tr -d ' \r\n')
-
-cd "${CI_PROJECT_DIR}/3rdparty" || return 1
-if [[ "${DTK_VERSION}" == "26.04" ]]; then
-    tar -zxf hipblaslt-install-dtk2604.tar.gz
-elif [[ "${DTK_VERSION}" == "25.04" ]]; then
-    tar -zxf hipblaslt-install-dtk2504.tar.gz
-else
-    echo "未匹配到 hipblaslt-install 支持的 DTK 版本: ${DTK_VERSION}"
-fi
-
-cd "${CI_PROJECT_DIR:?CI_PROJECT_DIR must be set by GitLab}"
 
 yum install -y epel-release || true
 
