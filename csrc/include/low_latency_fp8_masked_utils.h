@@ -3,10 +3,12 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 
-namespace DEEP_GEMM
+// namespace DEEP_GEMM
+// {
+//   namespace FP8_GROUP_GEMM
+//   {
+namespace deepgemm
 {
-  namespace FP8_GROUP_GEMM
-  {
     namespace MASKED_UTILS
     {
       template <typename scalar_t, size_t len>
@@ -35,6 +37,8 @@ namespace DEEP_GEMM
 #if defined(__gfx938__)
         // v3 = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(v1, v2, v3);
         v3 = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(v1, v2, v3, 1 /* if interleave */, 0 /* if trans*/);
+#elif defined(__gfx92a__)
+        v3 = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(v1, v2, v3);
 #endif
         return v3;
       }
@@ -162,8 +166,6 @@ namespace DEEP_GEMM
   }();
 
     } // end namespace MASKED_UTILS
-
-  } // end namespace FP8_GROUP_GEMM
 
 } // end namespace DEEP_GEMM
 

@@ -77,7 +77,7 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
     if(verify_precision):
         correct = torch.allclose(inter_out_gemm[:,0:math.floor(expected_m_per_group * 0.7),:], gemm_out_cuda[:,0:math.floor(expected_m_per_group * 0.7),:], rtol=1e-2, atol=1e-2)
         if not correct:
-            print("error moe_groupgemm_w4a8 gemm1 精度检查不合格！！！")
+            print("error moe_groupgemm_w16a16 gemm1 精度检查不合格！！！")
             # torch.set_printoptions(profile="full") 
             print("rocblas:", inter_out_gemm)
             print("asm:", gemm_out_cuda)
@@ -102,7 +102,7 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, expected_m_pe
             # print(f'torch_output: {inter_out_gemm1_out_ref}', file=ftorch)
             # ftorch.close
         else:
-            print("success moe_groupgemm_w4a8 gemm1 精度检查合格")
+            print("success moe_groupgemm_w16a16 gemm1 精度检查合格")
         status = "PASS" if correct else "FAILED"
         print(f"[{status}] deepgemm_masked_w16a16_bf16")
     

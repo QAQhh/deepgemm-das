@@ -737,7 +737,7 @@ template<
   bool mul_topk_weight,
   int N_LOOP_NUM = 4,
   bool DIRECT_DWORDX4 = false>
-__global__ void __launch_bounds__(512,1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PREFILL_UP(
+__global__ void __launch_bounds__(256,1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PREFILL_UP(
   const Element* __restrict__ input,
   const Element* __restrict__ qweight,
   scalar_t* __restrict__ output,

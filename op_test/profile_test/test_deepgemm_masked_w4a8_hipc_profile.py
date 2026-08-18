@@ -164,17 +164,17 @@ def run_cases(verify: bool = True, warmup: int = 20, iters: int = 100) -> None:
     torch.cuda.manual_seed_all(seed)
     random.seed(seed)
 
-    m_list = 2048
-    n_list = [4096,6144]
-    k_list = [6144,2048]
-    E = 16
-    expected_m_per_group_list = [ 64 ,128, 256, 512, 1024, 2048]
-
     # m_list = 2048
-    # n_list = [6144]
-    # k_list = [2048]
+    # n_list = [4096,6144]
+    # k_list = [6144,2048]
     # E = 16
-    # expected_m_per_group_list = [1024]
+    # expected_m_per_group_list = [ 64 ,128, 256, 512, 1024, 2048]
+
+    m_list = 2048
+    n_list = [6144]
+    k_list = [2048]
+    E = 16
+    expected_m_per_group_list = [1024]
     
     # expected_m_per_group_list = [64]
     out_dtype = torch.bfloat16

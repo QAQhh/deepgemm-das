@@ -105,7 +105,9 @@ def deepgemm_masked_impl_bf16_correctness(input, weight, masked_m, max_m, expect
     # save_tensor(inter_out_gemm, "torch_ref_output")
 
     # save_tensor(weight, "weight_before")
+    print("weight before: ", weight.shape)
     weight = marlin_bf16_masked_weight(weight)
+    print("weight after: ", weight.shape)
     # save_tensor(weight, "weight_after")
   
     m_grouped_bf16_gemm_nt_masked_hipc(input, 
@@ -160,7 +162,7 @@ def main():
     # expected_m_per_group_list=[32,64,128,256,512,1024]
 
     m = 2048
-    n_list = [4096]
+    n_list = [6144]
     k_list = [4096]
     E = 8
     expected_m_per_group_list=[256]

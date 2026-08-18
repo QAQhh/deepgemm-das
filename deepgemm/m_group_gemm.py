@@ -3,6 +3,8 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 from .print_size import PRINT_SIZE_ENABLED, print_low_latency_masked_size
 
+from . import op
+
 try:
     import triton
     from triton import language as tl
@@ -344,7 +346,22 @@ def grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
             over_lap=over_lap,
             signal=signal,
         )
-    return torch.ops.deep_gemm.low_latency_grouped_gemm(
+
+    # return torch.ops.deep_gemm.low_latency_grouped_gemm(
+    #     matrix_a,
+    #     matrix_b,
+    #     matrix_a_scale,
+    #     matrix_b_scale,
+    #     actual_tokens,
+    #     matrix_c,
+    #     max_tokens,
+    #     experts,
+    #     cu,
+    #     block_wise,
+    #     over_lap,
+    #     signal,
+    # )
+    return op.deep_gemm.low_latency_grouped_gemm(
         matrix_a,
         matrix_b,
         matrix_a_scale,
@@ -390,7 +407,20 @@ def grouped_gemm_fp8_fp8_bf16_nt_masked_tensor_wise_entry(
             over_lap=over_lap,
             signal=signal,
         )
-    return torch.ops.deep_gemm.low_latency_grouped_gemm_tensor_wise(
+    # return torch.ops.deep_gemm.low_latency_grouped_gemm_tensor_wise(
+    #     matrix_a,
+    #     matrix_b,
+    #     matrix_a_scale,
+    #     matrix_b_scale,
+    #     actual_tokens,
+    #     matrix_c,
+    #     max_tokens,
+    #     experts,
+    #     cu,
+    #     over_lap,
+    #     signal,
+    # )
+    return op.low_latency_grouped_gemm_tensor_wise(
         matrix_a,
         matrix_b,
         matrix_a_scale,

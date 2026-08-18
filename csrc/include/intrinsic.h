@@ -535,14 +535,27 @@ __device__ typename vec<int, 4>::type mmac_int8(const typename vec<Element, 8>::
 template<class Element>
 __device__ typename vec<float, 4>::type mmac_fp8(const typename vec<Element, 8>::type &v1, const typename vec<Element, 8>::type &v2, typename vec<float, 4>::type &v3)
 {
-    #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
+    #if defined(__gfx936__) || defined(__gfx928__)
         return v3;
+    #elif defined(__gfx92a__)
+        const intx2 A = *(reinterpret_cast<const intx2 *>(&v1));
+        const intx2 B = *(reinterpret_cast<const intx2 *>(&v2));
+        v3 =__builtin_hcu_mmac_f32_16x16x32_fp8_fp8(A, B, v3);  //fp8->e4m3 bf8->e5m2
     #elif defined(__gfx938__)
         const intx2 A = *(reinterpret_cast<const intx2 *>(&v1));
         const intx2 B = *(reinterpret_cast<const intx2 *>(&v2));
         v3 =__builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(A, B, v3, false, false);  //fp8->e4m3 bf8->e5m2
     #endif
     return v3;
+}
+
+#define YY_USE_MPERMUTE
+template<typename VEC>
+__forceinline__ __device__ void ds_mpermute_kdim_for_mmac(VEC& data) {
+    asm volatile(
+        "ds_mpermute_dwordx2 %0, %0 offset:6\n"
+        : "+v"(data)
+        : );
 }
 
 template<>

@@ -5,6 +5,8 @@
 #include <c10/cuda/CUDAStream.h>
 #include "low_latency_fp8_masked_utils.h"
 
+#include "m_grouped_gemm_nt_masked.h"
+
 // template <typename T>
 // __forceinline__ __device__ void buffer_load_reg_dwordx4___(const T *ptr, vec<int, 4> &rsrc, const int vindex, int offset)
 // { // const int offset
@@ -26,12 +28,8 @@
 /*
 namespace DEEP_GEMM -> FP8_GROUP_GEMM -> MASKED/CONTIGUOUS
 */
-namespace DEEP_GEMM
+namespace deepgemm
 {
-  namespace FP8_GROUP_GEMM
-  {
-    namespace MASKED
-    {
       using bhalf_t = __hip_bfloat16;
       using namespace MASKED_UTILS;
 
@@ -859,6 +857,7 @@ namespace DEEP_GEMM
           bool b_overlap,
           const c10::optional<torch::Tensor> &signal)
       {
+        printf("Hello new version! HK\n");
         // check basic info
         TORCH_CHECK(matri_a_scale.is_contiguous(), "expect tensor matri_a_scale is_contiguous which is not");
         TORCH_CHECK(matrix_a.dim() == 3, "expect tensor matrix_a is 3 which is ", matrix_a.dim());
@@ -960,8 +959,4 @@ namespace DEEP_GEMM
                                    actual_tokens, matrix_c, max_tokens, experts, cu_s,
                                    false, b_overlap, signal);
       }
-    } // end namespace MASKED
-
-  } // end namespace FP8_GROUP_GEMM
-
-} // end namespace DEEP_GEMM
+} // end namespace deepgemm

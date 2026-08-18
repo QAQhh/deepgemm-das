@@ -1,5 +1,5 @@
 // Low-latency grouped FP8 masked GEMM — fragment of ``deep_gemm`` (see 000_deep_gemm_torch_library_root.cu).
-#include "low_latency_fp8_masked.h"
+#include "m_grouped_gemm_nt_masked.h"
 
 torch::Tensor group_gemm_fp8_masked(
     const torch::Tensor &matrix_a,
@@ -15,7 +15,10 @@ torch::Tensor group_gemm_fp8_masked(
     bool b_overlap,
     const c10::optional<torch::Tensor> &signal)
 {
-  DEEP_GEMM::FP8_GROUP_GEMM::MASKED::masked_fp8_gemm(
+    // DEEP_GEMM::FP8_GROUP_GEMM::MASKED::masked_fp8_gemm(
+    //     matrix_a, matrix_b, matri_a_scale, matrixb_scale, actual_tokens, matrix_c,
+    //     max_tokens, experts, cu_s, block_wise, b_overlap, signal);
+  deepgemm::masked_fp8_gemm(
       matrix_a, matrix_b, matri_a_scale, matrixb_scale, actual_tokens, matrix_c,
       max_tokens, experts, cu_s, block_wise, b_overlap, signal);
   return matrix_c;
@@ -35,9 +38,12 @@ torch::Tensor group_gemm_fp8_masked_tensor_wise(
     bool b_overlap,
     const c10::optional<torch::Tensor> &signal)
 {
-  DEEP_GEMM::FP8_GROUP_GEMM::MASKED::masked_fp8_gemm_tensor_wise(
-      matrix_a, matrix_b, matri_a_scale, matrixb_scale, actual_tokens, matrix_c,
-      max_tokens, experts, cu_s, b_overlap, signal);
+    // DEEP_GEMM::FP8_GROUP_GEMM::MASKED::masked_fp8_gemm_tensor_wise(
+    //     matrix_a, matrix_b, matri_a_scale, matrixb_scale, actual_tokens, matrix_c,
+    //     max_tokens, experts, cu_s, b_overlap, signal);
+    deepgemm::masked_fp8_gemm_tensor_wise(
+        matrix_a, matrix_b, matri_a_scale, matrixb_scale, actual_tokens, matrix_c,
+        max_tokens, experts, cu_s, b_overlap, signal);
   return matrix_c;
 }
 

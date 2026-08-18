@@ -325,7 +325,8 @@ template<bool Is_store_A,
             }
         }
 
-        lgkmcnt_wait_barrier(0);
+        // lgkmcnt_wait_barrier(0);
+        lgkmcnt_wait(0);
 
         #pragma unroll
         for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -362,7 +363,8 @@ template<bool Is_store_A,
             }
         }
 
-        lgkmcnt_wait_barrier(0);
+        // lgkmcnt_wait_barrier(0);
+        lgkmcnt_wait(0);
 
         #pragma unroll
         for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -397,7 +399,8 @@ template<bool Is_store_A,
         }
     }
 
-    lgkmcnt_wait_barrier(0);
+    // lgkmcnt_wait_barrier(0);
+    lgkmcnt_wait(0);
 
     #pragma unroll
     for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -585,7 +588,8 @@ __forceinline__ __device__ void  MOE_W16A16_MARLIN_HIP_NT_prefill_kernel_remaind
             }
         }
 
-        lgkmcnt_wait_barrier(0);
+        // lgkmcnt_wait_barrier(0);
+        lgkmcnt_wait(0);
 
         #pragma unroll
         for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -622,7 +626,8 @@ __forceinline__ __device__ void  MOE_W16A16_MARLIN_HIP_NT_prefill_kernel_remaind
             }
         }
 
-        lgkmcnt_wait_barrier(0);
+        // lgkmcnt_wait_barrier(0);
+        lgkmcnt_wait(0);
 
         #pragma unroll
         for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -655,7 +660,8 @@ __forceinline__ __device__ void  MOE_W16A16_MARLIN_HIP_NT_prefill_kernel_remaind
         }
     }
 
-    lgkmcnt_wait_barrier(0);
+    // lgkmcnt_wait_barrier(0);
+    lgkmcnt_wait(0);
 
     #pragma unroll
     for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
