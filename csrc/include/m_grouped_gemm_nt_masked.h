@@ -82,6 +82,7 @@ void masked_fp8_gemm(
     bool b_block_wise,
     bool b_overlap,
     const c10::optional<torch::Tensor> &signal);
+    
 torch::Tensor group_gemm_fp8_masked(
     const torch::Tensor &matrix_a,
     const torch::Tensor &matrix_b,
