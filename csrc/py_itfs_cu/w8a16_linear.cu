@@ -9,6 +9,14 @@
 
 #include "moe_marlin/w8a16_linear_kernels.h"
 
+#ifndef DEEPGEMM_KERNEL_LAUNCH_CHECK
+#if defined(C10_HIP_KERNEL_LAUNCH_CHECK)
+#define DEEPGEMM_KERNEL_LAUNCH_CHECK C10_HIP_KERNEL_LAUNCH_CHECK
+#else
+#define DEEPGEMM_KERNEL_LAUNCH_CHECK C10_CUDA_KERNEL_LAUNCH_CHECK
+#endif
+#endif
+
 namespace deepgemm {
 
 template <typename Element, typename Scale>
@@ -271,7 +279,7 @@ torch::Tensor w8a16_linear(
                          reinterpret_cast<const half_t*>(scale.data_ptr()));
     }
 
-    C10_HIP_KERNEL_LAUNCH_CHECK();
+    DEEPGEMM_KERNEL_LAUNCH_CHECK();
     return out;
 }
 
@@ -359,7 +367,7 @@ torch::Tensor w8a16_dequant_weight_to_dtype(
                 K / 4);
         }
     }
-    C10_HIP_KERNEL_LAUNCH_CHECK();
+    DEEPGEMM_KERNEL_LAUNCH_CHECK();
     return out;
 }
 

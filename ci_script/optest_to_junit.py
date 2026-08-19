@@ -28,10 +28,11 @@ _FATAL_CONTEXT = 100
 
 RESULTS_ROOT = Path("/op_test_output/deepgemm")
 LOG_ROOT = Path("/op_test_log/deepgemm")
+_RUNNER_TAG = sys.argv[2] if len(sys.argv) >= 3 else "unknown"
 JUNIT_OUTPUT = (
-    Path(sys.argv[1]) / "op_test/deepgemm_performance_output.xml"
+    Path(sys.argv[1]) / f"op_test/{_RUNNER_TAG}_deepgemm_performance_output.xml"
     if len(sys.argv) > 1
-    else Path("op_test/deepgemm_performance_output.xml")
+    else Path(f"op_test/{_RUNNER_TAG}_deepgemm_performance_output.xml")
 )
 
 
@@ -44,11 +45,11 @@ def find_latest_results() -> Path | None:
 
 def make_error_suite(message: str) -> str:
     testsuite = Element(
-        "testsuite", name="deepgemm.performance",
+        "testsuite", name=f"{_RUNNER_TAG}.deepgemm.performance",
         tests="1", failures="1", errors="0", skipped="0",
     )
     tc = SubElement(testsuite, "testcase",
-                    classname="deepgemm.performance", name="no_results")
+                    classname=f"{_RUNNER_TAG}.deepgemm.performance", name="no_results")
     SubElement(tc, "failure", message=message)
     return xml.dom.minidom.parseString(tostring(testsuite)).toprettyxml()
 
@@ -101,7 +102,7 @@ def _read_error_context(log_dir: Path, log_rel: str) -> str:
 
 def build_junit(data: dict, log_dir: Path) -> str:
     testsuite = Element(
-        "testsuite", name="deepgemm.performance",
+        "testsuite", name=f"{_RUNNER_TAG}.deepgemm.performance",
         tests="0", failures="0", errors="0", skipped="0",
     )
     total = 0
@@ -114,7 +115,7 @@ def build_junit(data: dict, log_dir: Path) -> str:
         total += 1
         name = test["name"]
         duration = test.get("duration_s")
-        attrs = {"classname": "deepgemm.per", "name": name}
+        attrs = {"classname": f"{_RUNNER_TAG}.deepgemm.per", "name": name}
         if duration is not None:
             attrs["time"] = str(duration)
         tc = SubElement(testsuite, "testcase", **attrs)
@@ -143,7 +144,7 @@ def build_junit(data: dict, log_dir: Path) -> str:
 
         tc = SubElement(
             testsuite, "testcase",
-            classname="deepgemm.acc",
+            classname=f"{_RUNNER_TAG}.deepgemm.acc",
             name=f"{name} (p:{row_passed} f:{row_failed} s:{row_skipped})",
         )
         if row_failed > 0:

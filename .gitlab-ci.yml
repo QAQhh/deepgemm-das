@@ -13,13 +13,18 @@ variables:
 build:deepgemm-wheel:
   stage: build
   timeout: 3h
+  parallel:
+    matrix:
+      - RUNNER_TAG: [nmz, bw]
   tags:
-    - nmz
+    - ${RUNNER_TAG}
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "develop"'
   before_script:
     # Install DTK, AICC, Torch and Python dependencies.
     - source ci_script/prepare_environment.sh
+    - python -m pip install "torch==${TORCH_VERSION}" lmslim
+    - python -m pip install "torch==${TORCH_VERSION}" lightop
     # Configure non-interactive Git authentication without changing remote URL.
     - |
       cat > /tmp/git-askpass.sh << 'SCRIPT'
@@ -45,14 +50,14 @@ build:deepgemm-wheel:
     - bash ci_script/build_wheel_and_manylinux.sh
     - python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
     - optest --op_name deepgemm --test_mode all --test_dir "${CI_PROJECT_DIR}" || true
-    - python ci_script/optest_to_junit.py "${CI_PROJECT_DIR}"
+    - python ci_script/optest_to_junit.py "${CI_PROJECT_DIR}" "${RUNNER_TAG}"
   artifacts:
     when: always
     paths:
       - dist/*manylinux*.whl
-      - op_test/deepgemm_performance_output.xml
+      - op_test/${RUNNER_TAG}_deepgemm_performance_output.xml
     reports:
-      junit: op_test/deepgemm_performance_output.xml
+      junit: op_test/${RUNNER_TAG}_deepgemm_performance_output.xml
     expire_in: 7 days
 
 publish:
@@ -62,6 +67,9 @@ publish:
     - nmz
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME == "develop"'
+  parallel:
+    matrix:
+      - TORCH_VERSION: ["2.10.0", "2.11.0"]
   before_script:
     # Install DTK, AICC, Torch and Python dependencies.
     - source ci_script/prepare_environment.sh
@@ -81,9 +89,9 @@ publish:
   script:
     - bash ci_script/build_wheel_and_manylinux.sh
     - DTK_VER="$(echo "${DTK_PKG}" | grep -oP 'dtk\K[0-9]+\.[0-9]+' | tr -d '.')"
-    - TORCH_VER="$(echo "${TORCH_VERSION}" | tr -d '.')"
-    - LOCAL_VER="dtk${DTK_VER}.torch${TORCH_VER}.$(date +%y%m%d%H%M).g$(git rev-parse --short=6 HEAD)"
-    - CIUpload --repair --torch_version "${TORCH_VERSION}" --set_local_version "${LOCAL_VER}" --outputdir output -f dist/*manylinux*.whl
+    - TORCH_VER="${TORCH_VERSION}"
+    - COMMIT_ID="$(git rev-parse --short=6 HEAD)"
+    - CIUpload REPAIR --dtk_version ${DTK_VER} --torch_version ${TORCH_VER} --git_commit ${COMMIT_ID} --outputdir output -f dist/*manylinux*.whl
     - CIUpload --devpi_url "${DEVPI_URL}" --devpi_user "${devpi_nightly_user}" --devpi_password "${devpi_nightly_password}" --dtk_pkg_name "$(basename "${DTK_PKG}")" -f output/*.whl
   artifacts:
     paths:

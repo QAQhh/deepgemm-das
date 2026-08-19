@@ -15,6 +15,18 @@ I8_LAYOUT_MODE_MASKED_LAYOUT = 2
 I8_LAYOUT_MODE_DEFAULT = I8_LAYOUT_MODE_W6
 _I8_LAYOUT_MODES = (I8_LAYOUT_MODE_W6, I8_LAYOUT_MODE_MASKED_LAYOUT)
 
+BF16_MASKED_BM64_BN256_BK128_AUTO_MODE = 2000
+BF16_MASKED_BM64_BN256_BK128_SMALL_M_MODE = 2001
+BF16_MASKED_BM64_BN256_BK128_PREFETCH_MODE = 2002
+BF16_MASKED_BM64_BN256_BK128_MODES = (
+    BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
+    BF16_MASKED_BM64_BN256_BK128_SMALL_M_MODE,
+    BF16_MASKED_BM64_BN256_BK128_PREFETCH_MODE,
+)
+BF16_MASKED_BM64_BN256_BK128_LAYOUT = "bm64_bn256_bk128"
+BF16_MASKED_ASM_MODES = (1000, 1001)
+BF16_MASKED_ASM_LAYOUT = "native_nt"
+
 
 def _normalize_gfx_arch(arch: Any) -> str:
     arch = str(arch).strip().lower()
@@ -37,6 +49,69 @@ def _get_current_gfx_arch() -> str:
 
 def _resolve_arch(arch: Optional[str]) -> str:
     return _get_current_gfx_arch() if arch is None else _normalize_gfx_arch(arch)
+
+
+@lru_cache(maxsize=8)
+def _bf16_masked_bm64_bn256_bk128_n32_order(device: str) -> torch.Tensor:
+    return torch.tensor(
+        [
+            0, 8, 16, 24, 2, 10, 18, 26,
+            4, 12, 20, 28, 6, 14, 22, 30,
+            1, 9, 17, 25, 3, 11, 19, 27,
+            5, 13, 21, 29, 7, 15, 23, 31,
+        ],
+        dtype=torch.long,
+        device=torch.device(device),
+    )
+
+
+def _pack_bf16_masked_bm64_bn256_bk128_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Pack [E, N, K] BF16 weights for BM64/BN256/BK128 masked kernels."""
+    if weight.dim() != 3:
+        raise ValueError(f"weight must be [E, N, K], got dim={weight.dim()}")
+    if weight.dtype != torch.bfloat16:
+        raise TypeError(f"weight must be torch.bfloat16, got {weight.dtype}")
+    if not weight.is_cuda:
+        raise ValueError("weight must be a CUDA/HIP tensor")
+    experts, size_n, size_k = weight.shape
+    if size_n % 256 != 0:
+        raise ValueError(f"N must be divisible by 256, got {size_n}")
+    if size_k % 128 != 0:
+        raise ValueError(f"K must be divisible by 128, got {size_k}")
+    weight = weight.contiguous()
+    order = _bf16_masked_bm64_bn256_bk128_n32_order(str(weight.device))
+    packed = weight.reshape(experts, size_n // 32, 32, size_k // 32, 4, 2, 4)
+    packed = packed.index_select(2, order)
+    packed = packed.reshape(experts, size_n // 16, 16, size_k // 32, 4, 2, 4)
+    packed = packed.permute(0, 3, 1, 4, 2, 5, 6).contiguous()
+    return packed.view_as(weight)
+
+
+def _get_bf16_masked_bm64_bn256_bk128_config(
+    mode: int = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
+    *,
+    packed_weight: bool = False,
+) -> dict[str, Any]:
+    mode = int(mode)
+    if mode not in BF16_MASKED_BM64_BN256_BK128_MODES:
+        raise ValueError(
+            "BF16 masked BM64/BN256/BK128 mode must be 2000 (auto), "
+            f"2001 (small_m), or 2002 (prefetch), got {mode}"
+        )
+    return {
+        "MODE": mode,
+        "WEIGHT_LAYOUT": BF16_MASKED_BM64_BN256_BK128_LAYOUT,
+        "PACKED_WEIGHT": bool(packed_weight),
+    }
+
+
+def _prepare_bf16_masked_bm64_bn256_bk128_weight(
+    weight: torch.Tensor,
+    mode: int = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    packed_weight = _pack_bf16_masked_bm64_bn256_bk128_weight(weight)
+    config = _get_bf16_masked_bm64_bn256_bk128_config(mode, packed_weight=True)
+    return packed_weight, config
 
 
 def _resolve_shuffle_unique(shuffle_unique: int) -> int:
@@ -298,7 +373,7 @@ def pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight_enk: torch.Tensor) -> t
     )
 
 
-def pack_bf16_masked_weight(
+def _pack_bf16_masked_asm_weight_2d(
     weight: torch.Tensor
 ) -> torch.Tensor:
     def _w16a16_marlin_weight_perm(device: torch.device) -> torch.Tensor:
@@ -326,6 +401,26 @@ def pack_bf16_masked_weight(
 
     weight_perm = _w16a16_marlin_weight_perm(weight.device)
     return _w16a16_marlin_weights_npack2(weight.T.contiguous(), weight_perm)
+
+
+def pack_bf16_masked_weight(
+    weight: torch.Tensor,
+    mode: int = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Prepare BF16 masked GEMM weight and matching config for the front-end."""
+    mode = int(mode)
+    if mode in BF16_MASKED_BM64_BN256_BK128_MODES:
+        return _prepare_bf16_masked_bm64_bn256_bk128_weight(weight, mode)
+    if mode in BF16_MASKED_ASM_MODES:
+        return weight.contiguous(), {
+            "MODE": mode,
+            "WEIGHT_LAYOUT": BF16_MASKED_ASM_LAYOUT,
+            "PACKED_WEIGHT": False,
+        }
+    raise ValueError(
+        "BF16 masked mode must be 1000/1001 for asm layout or "
+        f"2000/2001/2002 for BM64/BN256/BK128 layout, got {mode}"
+    )
 
     
 def marlin_i8_contiguous_weight(
@@ -397,7 +492,7 @@ def marlin_bf16_masked_weight(
 ) -> torch.Tensor:
     return torch.stack(
         [
-            pack_bf16_masked_weight(weight[i])
+            _pack_bf16_masked_asm_weight_2d(weight[i])
             for i in range(weight.shape[0])
         ]
     )
