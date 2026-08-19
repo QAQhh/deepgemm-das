@@ -321,6 +321,57 @@ def pack_i8_masked_weight_gfx936_asm_inplace(
 
     raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
 
+def pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight_enk: torch.Tensor) -> torch.Tensor:
+    if weight_enk.dim() != 3:
+        raise ValueError(
+            f"weight_enk must be [E,N,K], got dim {weight_enk.dim()} shape {tuple(weight_enk.shape)}"
+        )
+    if weight_enk.element_size() != 1:
+        raise ValueError("weight_enk must be an 8-bit tensor")
+    if not weight_enk.is_contiguous():
+        raise ValueError("low-memory gfx92a W6 pack requires contiguous [E,N,K] weight input")
+    experts = int(weight_enk.size(0))
+    n = int(weight_enk.size(1))
+    k = int(weight_enk.size(2))
+    if n % _CUSTOMER_N_TILE != 0 or k % _CUSTOMER_K_PACK != 0:
+        raise ValueError(
+            f"N={n}, K={k} must satisfy N%{_CUSTOMER_N_TILE}==0 and K%{_CUSTOMER_K_PACK}==0"
+        )
+    n_out_band = n // _CUSTOMER_N_TILE
+    k_out_band = k // _CUSTOMER_K_PACK
+    stride_n, stride_k = weight_enk.stride()[1:]
+    packed_shape = (
+        n_out_band,
+        _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
+        _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
+        k_out_band,
+        _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
+        _CUSTOMER_K_TILE,
+    )
+    packed_stride = (
+        _CUSTOMER_N_TILE * stride_n,
+        4 * stride_n,
+        stride_n,
+        _CUSTOMER_K_PACK * stride_k,
+        _CUSTOMER_K_TILE * stride_k,
+        stride_k,
+    )
+    for expert_idx in range(experts):
+        packed = torch.as_strided(
+            weight_enk[expert_idx],
+            size=packed_shape,
+            stride=packed_stride,
+        ).permute(3, 0, 4, 2, 1, 5).contiguous()
+        weight_enk[expert_idx].view(-1).copy_(packed.view(-1))
+    return weight_enk.view(
+        experts,
+        k_out_band,
+        n_out_band,
+        _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
+        _CUSTOMER_N_TILE,
+        _CUSTOMER_K_TILE,
+    )
+
 
 def _pack_bf16_masked_asm_weight_2d(
     weight: torch.Tensor
@@ -455,6 +506,8 @@ def marlin_fp8_masked_weight(
     arch = _resolve_arch(arch)
     if arch == "gfx938":
         return pack_int8_weight_enk_to_w6_low_latency(weight)
+    if arch == "gfx92a":
+        return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
     raise RuntimeError(f"marlin_fp8_masked_weight does not support GPU arch {arch}; expected gfx938")
 
 

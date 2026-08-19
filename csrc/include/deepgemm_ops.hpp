@@ -82,6 +82,44 @@
         py::arg("enable_overlap"), \
         py::arg("signal"), \
         py::arg("mode")); \
+    m.def("low_latency_grouped_gemm", &deepgemm::group_gemm_fp8_masked, "group_gemm_fp8_masked", \
+        py::arg("matrix_a"), \
+        py::arg("matrix_b"), \
+        py::arg("matrix_a_scale"), \
+        py::arg("matrix_b_scale"), \
+        py::arg("actual_tokens"), \
+        py::arg("matrix_c"),  \
+        py::arg("max_tokens"),  \
+        py::arg("experts"),  \
+        py::arg("cu_s"),  \
+        py::arg("block_wise"),  \
+        py::arg("b_overlap"),  \
+        py::arg("signal"));  \
+    m.def("m_grouped_w8a8_gemm_nt_masked_gfx936", &deepgemm::group_gemm_fp8_masked, "group_gemm_fp8_masked", \
+        py::arg("matrix_a"), \
+        py::arg("matrix_b"), \
+        py::arg("matrix_a_scale"), \
+        py::arg("matrix_b_scale"), \
+        py::arg("actual_tokens"), \
+        py::arg("matrix_c"),  \
+        py::arg("max_tokens"),  \
+        py::arg("experts"),  \
+        py::arg("cu_s"),  \
+        py::arg("block_wise"),  \
+        py::arg("b_overlap"),  \
+        py::arg("signal"));  \
+    m.def("low_latency_grouped_gemm_tensor_wise", &deepgemm::group_gemm_fp8_masked_tensor_wise, "group_gemm_fp8_masked_tensor_wise", \
+        py::arg("matrix_a"), \
+        py::arg("matrix_b"), \
+        py::arg("matrix_a_scale"), \
+        py::arg("matrix_b_scale"), \
+        py::arg("actual_tokens"), \
+        py::arg("matrix_c"),  \
+        py::arg("max_tokens"),  \
+        py::arg("experts"),  \
+        py::arg("cu_s"),  \
+        py::arg("b_overlap"),  \
+        py::arg("signal"));  \
     m.def("m_grouped_bf16_gemm_nt_masked", &deepgemm::m_grouped_bf16_gemm_nt_masked, "m_grouped_bf16_gemm_nt_masked", \
         py::arg("input"), \
         py::arg("b_qweight"), \

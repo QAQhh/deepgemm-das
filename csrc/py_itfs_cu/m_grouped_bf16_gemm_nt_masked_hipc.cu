@@ -124,7 +124,8 @@ struct GemmParams3 {
                 uint32_t sorted_token_lens,
                 uint32_t top_k,
                 uint32_t delta,
-                uint32_t expert_num)
+                uint32_t expert_num,
+                uint32_t expected_m_per_group)
         : ptr_A(ptr_A),
           ptr_B0(ptr_B0),
           ptr_C(ptr_C),
@@ -140,7 +141,8 @@ struct GemmParams3 {
           sorted_token_lens(sorted_token_lens),
           top_k(top_k),
           delta(delta),
-          expert_num(expert_num) {}
+          expert_num(expert_num),
+          expected_m_per_group(expected_m_per_group) {}
 
     const T* ptr_A;
     const T* ptr_B0;
@@ -158,6 +160,7 @@ struct GemmParams3 {
     uint32_t top_k;
     uint32_t delta;
     uint32_t expert_num;
+    uint32_t expected_m_per_group;
 };
 
 template<bool Is_store_A,
@@ -322,7 +325,8 @@ template<bool Is_store_A,
             }
         }
 
-        lgkmcnt_wait_barrier(0);
+        // lgkmcnt_wait_barrier(0);
+        lgkmcnt_wait(0);
 
         #pragma unroll
         for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -359,7 +363,8 @@ template<bool Is_store_A,
             }
         }
 
-        lgkmcnt_wait_barrier(0);
+        // lgkmcnt_wait_barrier(0);
+        lgkmcnt_wait(0);
 
         #pragma unroll
         for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -394,7 +399,8 @@ template<bool Is_store_A,
         }
     }
 
-    lgkmcnt_wait_barrier(0);
+    // lgkmcnt_wait_barrier(0);
+    lgkmcnt_wait(0);
 
     #pragma unroll
     for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -582,7 +588,8 @@ __forceinline__ __device__ void  MOE_W16A16_MARLIN_HIP_NT_prefill_kernel_remaind
             }
         }
 
-        lgkmcnt_wait_barrier(0);
+        // lgkmcnt_wait_barrier(0);
+        lgkmcnt_wait(0);
 
         #pragma unroll
         for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -619,7 +626,8 @@ __forceinline__ __device__ void  MOE_W16A16_MARLIN_HIP_NT_prefill_kernel_remaind
             }
         }
 
-        lgkmcnt_wait_barrier(0);
+        // lgkmcnt_wait_barrier(0);
+        lgkmcnt_wait(0);
 
         #pragma unroll
         for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -652,7 +660,8 @@ __forceinline__ __device__ void  MOE_W16A16_MARLIN_HIP_NT_prefill_kernel_remaind
         }
     }
 
-    lgkmcnt_wait_barrier(0);
+    // lgkmcnt_wait_barrier(0);
+    lgkmcnt_wait(0);
 
     #pragma unroll
     for(int min_tile_k=0; min_tile_k<WARP_K/MFMA_K; min_tile_k++) {
@@ -701,7 +710,8 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
   uint32_t sorted_token_lens, // 重要 被用作了direct_blocks_per_expert，重要得改buffer_load_lds_tile_pad_sorted_token_dwordx2中有使用，有用到 原意：M*top_k (+ padding)
   uint32_t top_k, // 1 重要-带topk的地方得改 原意：每个token对应的专家数量
   uint32_t delta, // 1 一个expert对应的block数量
-  uint32_t expert_num
+  uint32_t expert_num,
+  uint32_t expected_m_per_group
 ) {
     // 原aiter-w16a16代码理解:
     // input: [m, size_k]，每个元素是一个 token 的 embedding。
@@ -724,10 +734,17 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     // 我的修改
     const bool direct_masked = sorted_token_ids == nullptr;
     const int32_t* masked_m = expert_ids;
-    const int direct_blocks_per_expert = DIVIDE(size_m, BLOCK_SIZE_M); // 向上取整？
+    // 方案一
+    // const int direct_blocks_per_expert = DIVIDE(size_m, BLOCK_SIZE_M);
+    // 方案二
+    const int direct_blocks_per_expert = DIVIDE(expected_m_per_group, BLOCK_SIZE_M); 
     const int blocks_per_expert = direct_masked ? direct_blocks_per_expert : 0;
     const int expert_id = direct_masked ? (bidx / blocks_per_expert) : expert_ids[bidx];
     const int block_in_expert = direct_masked ? (bidx - expert_id * blocks_per_expert) : bidx;
+    // 方案三
+    // const int expert_id = direct_masked ? expert_ids_of_blk[bidx] : expert_ids[bidx];
+    // const int block_in_expert = direct_masked ? blk_ids_in_expert[bidx] : bidx;
+
     const int block_m_base = direct_masked ? block_in_expert * BLOCK_SIZE_M : 0; //当前block在专家内的M方向起始位置
     const int valid_m = direct_masked ? masked_m[expert_id] : 0;
 
@@ -912,8 +929,10 @@ void launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(const GemmParams3<T>& params) {
     blockDim.z = 1;
     constexpr int bytes_per_element = 2;
     const int real_size_n = (params.size_n * params.size_kofb) / params.size_k; // size_n和size_kof来自weight的shape，真实n，k可能在shuffle中打乱了，所以这样计算
-    const uint32_t blocks_per_expert = DIVIDE(params.size_m, BLOCK_SIZE_M);
+
+    const uint32_t blocks_per_expert = DIVIDE(params.expected_m_per_group, BLOCK_SIZE_M);
     gridDim.z = params.expert_num * blocks_per_expert; // m方向 
+
     gridDim.y = DIV_ceil(real_size_n , BLOCK_SIZE_N); // n方向 16大小分块 320/128数量为2余64
     gridDim.x = 1; // k方向
 
@@ -942,7 +961,8 @@ void launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(const GemmParams3<T>& params) {
       params.sorted_token_lens,
       params.top_k,
       params.delta,
-      params.expert_num
+      params.expert_num,
+      params.expected_m_per_group
       );
     });
       auto err = cudaGetLastError();
@@ -959,7 +979,7 @@ const torch::Tensor& input,
 const torch::Tensor& b_qweight,
 torch::Tensor& output,
 const torch::Tensor& masked_m,
-int direct_blocks_per_expert) {
+int expected_m_per_group) {
     const int experts = input.size(0);
     const int size_m = input.size(1);
     const int size_k = input.size(2);
@@ -983,10 +1003,12 @@ int direct_blocks_per_expert) {
       size_n,
       size_k,
       size_kb, // kofb
-      direct_blocks_per_expert, //sorted_token_lens
+      0, //sorted_token_lens
       1, //topk
       1, //delta
-      experts);
+      experts,
+      expected_m_per_group
+    );
 
     //   模板参数正确性确认 TODO
 
@@ -1006,9 +1028,6 @@ int direct_blocks_per_expert) {
         32, 128, 128, 16, 32, 64, scalar_t>(params);
 }
 
-constexpr int kAiterBlockM = 16;
-
-
 // launch_m_grouped_w16a16_aiter_fastpath =对应=> moe_c_moe_gemm_marlin_w16a16
 void launch_m_grouped_w16a16_aiter_fastpath(
     torch::Tensor input,
@@ -1016,14 +1035,11 @@ void launch_m_grouped_w16a16_aiter_fastpath(
     torch::Tensor output,
     torch::Tensor masked_m,
     int expected_m_per_group) {
-  (void)expected_m_per_group;
   const int size_m = input.size(1);
-  const int blocks_per_expert = DIVIDE(size_m, kAiterBlockM);
-
 
   if (output.scalar_type() == at::ScalarType::BFloat16) {
     dispatch_w16a16_marlin_gemm<bhalf_t>(
-        input, b_qweight, output, masked_m, blocks_per_expert);
+        input, b_qweight, output, masked_m, expected_m_per_group);
   } else {
     TORCH_CHECK(false, "HIPC W4A8 fastpath supports bf16 output only");
   }
