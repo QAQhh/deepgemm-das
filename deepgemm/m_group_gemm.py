@@ -361,7 +361,7 @@ def grouped_gemm_fp8_fp8_bf16_nt_masked_entry(
     #     over_lap,
     #     signal,
     # )
-    return op.deep_gemm.low_latency_grouped_gemm(
+    return op.low_latency_grouped_gemm(
         matrix_a,
         matrix_b,
         matrix_a_scale,

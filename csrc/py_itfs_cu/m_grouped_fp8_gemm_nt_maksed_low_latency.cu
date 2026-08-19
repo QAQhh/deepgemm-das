@@ -857,7 +857,6 @@ namespace deepgemm
           bool b_overlap,
           const c10::optional<torch::Tensor> &signal)
       {
-        printf("Hello new version! HK\n");
         // check basic info
         TORCH_CHECK(matri_a_scale.is_contiguous(), "expect tensor matri_a_scale is_contiguous which is not");
         TORCH_CHECK(matrix_a.dim() == 3, "expect tensor matrix_a is 3 which is ", matrix_a.dim());
