@@ -40,6 +40,7 @@ from .group_gemm_weight_pack import (
     pack_w8a8_gfx936_weight_to_w6,
     pack_w4a8_moe_hipc_weight,
     pack_w4a8_moe_hipc_weight_inplace,
+    view_w4a8_moe_hipc_weight_n32_layout,
     pack_bf16_masked_weight,
 )
 from .moe_marlin_prefill import (
