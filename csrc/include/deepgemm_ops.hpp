@@ -23,6 +23,14 @@
         py::arg("b_scale"), \
         py::arg("m_indices"), \
         py::arg("mode"));  \
+    m.def("m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc", &deepgemm::m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc, "m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("m_indices"), \
+        py::arg("mode"));  \
     m.def("m_grouped_fp8_gemm_nt_contiguous", &deepgemm::m_grouped_fp8_gemm_nt_contiguous, "m_grouped_fp8_gemm_nt_contiguous", \
         py::arg("input"), \
         py::arg("b_qweight"), \
