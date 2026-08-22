@@ -25,6 +25,62 @@ from .configs.contiguous import (
 # INT8 contiguous grouped GEMM
 # ---------------------------------------------------------------------------
 
+def _normalize_contiguous_w4a8_a_scale(a_scale: torch.Tensor) -> torch.Tensor:
+    if a_scale.dim() == 2:
+        if a_scale.size(1) != 1:
+            raise ValueError(
+                "contiguous W4A8 a_scale must be [M] or [M,1], "
+                f"got {tuple(a_scale.shape)}"
+            )
+        return a_scale
+    if a_scale.dim() != 1:
+        raise ValueError(
+            "contiguous W4A8 a_scale must be [M] or [M,1], "
+            f"got {tuple(a_scale.shape)}"
+        )
+    return a_scale
+
+
+def _normalize_contiguous_w4a8_b_scale(b_scale: torch.Tensor) -> torch.Tensor:
+    if b_scale.dim() == 3:
+        if b_scale.size(-1) != 1:
+            raise ValueError(
+                "contiguous W4A8 b_scale must be [E,N] or [E,N,1], "
+                f"got {tuple(b_scale.shape)}"
+            )
+        return b_scale
+    if b_scale.dim() != 2:
+        raise ValueError(
+            "contiguous W4A8 b_scale must be [E,N] or [E,N,1], "
+            f"got {tuple(b_scale.shape)}"
+        )
+    return b_scale
+
+
+def m_grouped_w4a8_gemm_nt_contiguous_hipc(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
+    config: Optional[Dict[str, Any]] = None,
+) -> torch.Tensor:
+    input, a_scale = a
+    b_qweight, b_scale = b
+    mode = int(config.get("MODE", 1002)) if config is not None else 1002
+    a_scale = _normalize_contiguous_w4a8_a_scale(a_scale)
+    b_scale = _normalize_contiguous_w4a8_b_scale(b_scale)
+    if m_indices.dtype != torch.int32:
+        m_indices = m_indices.to(torch.int32)
+    return op.m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc(
+        input,
+        b_qweight,
+        output,
+        a_scale.contiguous(),
+        b_scale.contiguous(),
+        m_indices.contiguous(),
+        mode,
+    )
+
 def _normalize_contiguous_i8_b_scale(b_scale: torch.Tensor) -> torch.Tensor:
     if b_scale.dim() == 3:
         if b_scale.size(-1) != 1:

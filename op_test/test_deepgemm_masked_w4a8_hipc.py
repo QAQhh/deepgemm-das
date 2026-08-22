@@ -85,11 +85,25 @@ def run_case_impl(
             cur_max_abs = diff.max().item()
             if torch.isnan(diff).any():
                 cur_max_abs = float("nan")
-            if not torch.allclose(valid, ref_valid, rtol=1e-2, atol=1e-2):
+            close = torch.isclose(valid, ref_valid, rtol=1e-2, atol=1e-2)
+            if not bool(close.all()):
                 valid_check = False
-                print("run error index:", expert_idx, "cur_valid_m:", cur_valid_m, "max_abs:", cur_max_abs)
-                print("ref:", ref)
-                print("hipc:", out)
+                mismatch = int((~close).sum().item())
+                total = close.numel()
+                print(
+                    "run error index:",
+                    expert_idx,
+                    "cur_valid_m:",
+                    cur_valid_m,
+                    "max_abs:",
+                    cur_max_abs,
+                    "mismatch:",
+                    mismatch,
+                    "total:",
+                    total,
+                    "ratio:",
+                    mismatch / total,
+                )
                 break
             max_abs = max(max_abs, cur_max_abs)
         if valid_check:

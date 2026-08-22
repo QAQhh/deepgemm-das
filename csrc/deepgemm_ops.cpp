@@ -3,6 +3,7 @@
 #ifndef DEEPGEMM_BUILD_ONLY_W8A16
 #include "asm_m_grouped_w8a8_gemm_nt_contiguous.h"
 #include "asm_m_grouped_w16a16_gemm_nt_contiguous.h"
+#include "m_grouped_w4a8_gemm_nt_contiguous.h"
 #include "m_grouped_gemm_nt_masked.h"
 #include "mqa_logits.h"
 #include "paged_mqa_logits.h"

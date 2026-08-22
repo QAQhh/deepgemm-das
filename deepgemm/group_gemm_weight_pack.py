@@ -561,30 +561,8 @@ def repack_w4a8_weight_contiguous_to_blocked(packed_k_contiguous: torch.Tensor) 
     return ((weight_low << 4) | weight_high).to(torch.int8)
 
 
-def w4a8_moe_layout_shuffle_gemm1(weight: torch.Tensor) -> torch.Tensor:
-    return _w4a8_moe_layout_shuffle(weight)
 
-
-def _w4a8_evenodd_n_reorder(weight: torch.Tensor) -> torch.Tensor:
-    n_dim = 0 if weight.dim() == 2 else 1
-    n = weight.size(n_dim)
-    if n % 256 != 0:
-        raise ValueError(f"N must be divisible by 256 for W4A8 even/odd layout, got {n}")
-    arange_n = torch.arange(n, device=weight.device)
-    local = arange_n % 32
-    reg_id = local >> 3
-    col_id = (local >> 1) & 3
-    it = local & 1
-    physical_local = col_id * 8 + reg_id * 2 + it
-    physical_n = (arange_n // 32) * 32 + physical_local
-    return weight.index_select(n_dim, physical_n).contiguous()
-
-
-def w4a8_moe_layout_shuffle_gemm1_evenodd(weight: torch.Tensor) -> torch.Tensor:
-    return _w4a8_moe_layout_shuffle(_w4a8_evenodd_n_reorder(weight))
-
-
-def _w4a8_moe_layout_shuffle(weight: torch.Tensor) -> torch.Tensor:
+def _w4a8_moe_layout_shuffle_n256(weight: torch.Tensor) -> torch.Tensor:
     if weight.dim() != 2:
         raise ValueError(f"weight must be [N,K/2] blocked W4 bytes, got shape {tuple(weight.shape)}")
     full_weight = weight.T
@@ -609,9 +587,85 @@ def _w4a8_moe_layout_shuffle(weight: torch.Tensor) -> torch.Tensor:
     return full_weight.permute(0, 1, 2, 4, 3, 5).contiguous()
 
 
-def pack_w4a8_moe_hipc_weight_from_unpacked(weight_u4: torch.Tensor) -> torch.Tensor:
-    packed = pack_w4a8_weight_k_contiguous(weight_u4)
-    return pack_w4a8_moe_hipc_weight(packed)
+def w4a8_moe_layout_shuffle_gemm1(weight: torch.Tensor) -> torch.Tensor:
+    return _w4a8_moe_layout_shuffle_n256(weight)
+
+
+def _w4a8_evenodd_n_reorder(weight: torch.Tensor) -> torch.Tensor:
+    n_dim = 0 if weight.dim() == 2 else 1
+    n = weight.size(n_dim)
+    if n % 32 != 0:
+        raise ValueError(f"N must be divisible by 32 for W4A8 even/odd layout, got {n}")
+    arange_n = torch.arange(n, device=weight.device)
+    local = arange_n % 32
+    reg_id = local >> 3
+    col_id = (local >> 1) & 3
+    it = local & 1
+    physical_local = col_id * 8 + reg_id * 2 + it
+    physical_n = (arange_n // 32) * 32 + physical_local
+    return weight.index_select(n_dim, physical_n).contiguous()
+
+
+def w4a8_moe_layout_shuffle_gemm1_evenodd(weight: torch.Tensor) -> torch.Tensor:
+    return _w4a8_moe_layout_shuffle_n256(_w4a8_evenodd_n_reorder(weight))
+
+
+def w4a8_moe_layout_shuffle_gemm1_evenodd_n32(weight: torch.Tensor) -> torch.Tensor:
+    if weight.dim() != 2:
+        raise ValueError(f"weight must be [N,K/2] blocked W4 bytes, got shape {tuple(weight.shape)}")
+    full_weight = _w4a8_evenodd_n_reorder(weight).T
+    k_tile = 32
+    n_tile = 32
+    size_k, size_n = full_weight.shape
+    if size_k % k_tile != 0 or size_n % n_tile != 0:
+        raise ValueError(
+            f"transposed weight shape [K/2,N]=[{size_k},{size_n}] must satisfy "
+            f"K/2%{k_tile}==0 and N%{n_tile}==0"
+        )
+    full_weight = full_weight.reshape(size_k // k_tile, k_tile, size_n // n_tile, n_tile)
+    full_weight = full_weight.permute(0, 2, 3, 1).contiguous()
+    full_weight = full_weight.reshape(size_k // k_tile, size_n // n_tile, 32, k_tile // 8, 8)
+    return full_weight.permute(0, 1, 3, 2, 4).contiguous()
+
+
+
+def pack_w4a8_moe_hipc_weight_inplace(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
+    if packed_k_contiguous.element_size() != 1:
+        raise ValueError("packed_k_contiguous must be an 8-bit tensor")
+    if packed_k_contiguous.dim() != 3:
+        raise ValueError(
+            f"packed_k_contiguous must be [E,N,K/2], got shape {tuple(packed_k_contiguous.shape)}"
+        )
+    if not packed_k_contiguous.is_contiguous():
+        packed_k_contiguous = packed_k_contiguous.contiguous()
+
+    original_shape = packed_k_contiguous.shape
+    experts, n, k_half = original_shape
+    if k_half % 32 != 0:
+        raise ValueError(f"K/2 must be divisible by 32 for W4A8 HIPC N32 layout, got {k_half}")
+    if n % 32 != 0:
+        raise ValueError(f"N must be divisible by 32 for W4A8 HIPC N32 layout, got {n}")
+
+    for expert_idx in range(experts):
+        blocked = repack_w4a8_weight_contiguous_to_blocked(
+            packed_k_contiguous[expert_idx : expert_idx + 1]
+        )[0]
+        shuffled = w4a8_moe_layout_shuffle_gemm1_evenodd_n32(blocked)
+        packed_k_contiguous[expert_idx].view(-1).copy_(shuffled.view(-1))
+    return packed_k_contiguous.view(original_shape)
+
+
+def view_w4a8_moe_hipc_weight_n32_layout(packed_hipc_weight: torch.Tensor) -> torch.Tensor:
+    if packed_hipc_weight.dim() != 3:
+        raise ValueError(
+            f"packed_hipc_weight must be [E,N,K/2], got shape {tuple(packed_hipc_weight.shape)}"
+        )
+    experts, n, k_half = packed_hipc_weight.shape
+    if k_half % 32 != 0 or n % 32 != 0:
+        raise ValueError(
+            f"packed_hipc_weight shape [E,N,K/2]={tuple(packed_hipc_weight.shape)} must satisfy N%32==0 and K/2%32==0"
+        )
+    return packed_hipc_weight.view(experts, k_half // 32, n // 32, 4, 32, 8)
 
 
 def pack_w4a8_moe_hipc_weight_evenodd(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
@@ -625,7 +679,7 @@ def pack_w4a8_moe_hipc_weight_evenodd(packed_k_contiguous: torch.Tensor) -> torc
     if k_half % 32 != 0:
         raise ValueError(f"K/2 must be divisible by 32 for W4A8 HIPC layout, got {k_half}")
     if n % 256 != 0:
-        raise ValueError(f"N must be divisible by 256 for W4A8 HIPC layout, got {n}")
+        raise ValueError(f"N must be divisible by 256 for W4A8 HIPC legacy layout, got {n}")
 
     output = torch.empty(
         (experts, k_half // 32, n // 256, 8, 4, 32, 8),
@@ -640,38 +694,6 @@ def pack_w4a8_moe_hipc_weight_evenodd(packed_k_contiguous: torch.Tensor) -> torc
     return output.contiguous()
 
 
-def pack_w4a8_moe_hipc_weight_inplace(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
-    """Pack framework W4A8 weights for HIPC in-place.
-
-    This rewrites ``packed_k_contiguous`` storage. Callers that still need the
-    original [E,N,K/2] packed values should pass a clone. The returned tensor is
-    a view on the same storage with shape [E,K/64,N/256,8,4,32,8].
-    """
-    if packed_k_contiguous.element_size() != 1:
-        raise ValueError("packed_k_contiguous must be an 8-bit tensor")
-    if packed_k_contiguous.dim() != 3:
-        raise ValueError(
-            f"packed_k_contiguous must be [E,N,K/2], got shape {tuple(packed_k_contiguous.shape)}"
-        )
-    if not packed_k_contiguous.is_contiguous():
-        packed_k_contiguous = packed_k_contiguous.contiguous()
-
-    experts, n, k_half = packed_k_contiguous.shape
-    if k_half % 32 != 0:
-        raise ValueError(f"K/2 must be divisible by 32 for W4A8 HIPC layout, got {k_half}")
-    if n % 256 != 0:
-        raise ValueError(f"N must be divisible by 256 for W4A8 HIPC layout, got {n}")
-
-    hipc_shape = (experts, k_half // 32, n // 256, 8, 4, 32, 8)
-    for expert_idx in range(experts):
-        blocked = repack_w4a8_weight_contiguous_to_blocked(
-            packed_k_contiguous[expert_idx : expert_idx + 1]
-        )[0]
-        shuffled = w4a8_moe_layout_shuffle_gemm1_evenodd(blocked)
-        packed_k_contiguous[expert_idx].view(-1).copy_(shuffled.view(-1))
-    return packed_k_contiguous.view(hipc_shape)
-
-
 def pack_w4a8_moe_hipc_weight(packed_k_contiguous: torch.Tensor) -> torch.Tensor:
     """Pack framework W4A8 weights for the HIPC masked GEMM path in-place.
 
@@ -682,6 +704,7 @@ def pack_w4a8_moe_hipc_weight(packed_k_contiguous: torch.Tensor) -> torch.Tensor
 
     This API rewrites ``packed_k_contiguous`` storage to reduce peak memory.
     Callers that still need the original [E,N,K/2] packed values should pass a
-    clone. The returned tensor is a HIPC layout view on the same storage.
+    clone. The returned tensor keeps the original [E,N,K/2] shape; its storage
+    is rewritten to the HIPC N32 layout consumed by the kernel.
     """
     return pack_w4a8_moe_hipc_weight_inplace(packed_k_contiguous)
