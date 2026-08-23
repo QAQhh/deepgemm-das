@@ -69,8 +69,35 @@ def m_grouped_w4a8_gemm_nt_contiguous_hipc(
     mode = int(config.get("MODE", 1002)) if config is not None else 1002
     a_scale = _normalize_contiguous_w4a8_a_scale(a_scale)
     b_scale = _normalize_contiguous_w4a8_b_scale(b_scale)
+    if input.dim() != 2:
+        raise ValueError(f"contiguous W4A8 input must be [M,K], got {tuple(input.shape)}")
+    if output.dim() != 2:
+        raise ValueError(f"contiguous W4A8 output must be [M,N], got {tuple(output.shape)}")
+    if b_qweight.dim() != 3:
+        raise ValueError(
+            "contiguous W4A8 packed weight must be [E,N/32,K*16] "
+            "from pack_w4a8_moe_hipc_weight"
+        )
+    if output.size(0) != input.size(0):
+        raise ValueError("contiguous W4A8 output M must match input M")
+    if m_indices.numel() != input.size(0):
+        raise ValueError("contiguous W4A8 m_indices length must match input M")
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
+    if PRINT_SIZE_ENABLED:
+        print_contiguous_size(
+            "m_grouped_w4a8_gemm_nt_contiguous_hipc",
+            input,
+            b_qweight,
+            output,
+            a_scale,
+            b_scale,
+            m_indices,
+            mode,
+            block_m=64,
+            block_n=128,
+            n_loop_num=4,
+        )
     return op.m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc(
         input,
         b_qweight,

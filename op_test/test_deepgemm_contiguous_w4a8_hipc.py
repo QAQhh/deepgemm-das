@@ -30,9 +30,11 @@ def _build_case(
     dtype: torch.dtype,
     device: str = "cuda",
 ) -> dict:
-    actual_per_group = align((total_m + e - 1) // e, 64)
-    aligned_per_group = align(actual_per_group, 64)
-    size_m = e * aligned_per_group
+    base_m = total_m // e
+    remainder_m = total_m % e
+    actual_ms = [base_m + (1 if expert < remainder_m else 0) for expert in range(e)]
+    aligned_ms = [align(actual_m, 128) for actual_m in actual_ms]
+    size_m = sum(aligned_ms)
 
     q_a = torch.randint(-8, 8, (size_m, k), device=device, dtype=torch.int8).contiguous()
     a_scale = torch.rand((size_m, 1), device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
@@ -44,12 +46,13 @@ def _build_case(
     w_ref = torch.where(weight_u4 > 7, weight_u4 - 16, weight_u4)
 
     m_indices = torch.empty((size_m,), device=device, dtype=torch.int32)
-    for expert in range(e):
-        start = expert * aligned_per_group
-        actual_end = start + actual_per_group
-        end = start + aligned_per_group
+    start = 0
+    for expert, (actual_m, aligned_m) in enumerate(zip(actual_ms, aligned_ms)):
+        actual_end = start + actual_m
+        end = start + aligned_m
         m_indices[start:actual_end] = expert
         m_indices[actual_end:end] = -1
+        start = end
 
     out = torch.empty((size_m, n), device=device, dtype=dtype)
     ref = torch.zeros((size_m, n), device=device, dtype=dtype)
@@ -67,8 +70,11 @@ def _build_case(
         "m_indices": m_indices,
         "out": out,
         "ref": ref,
-        "actual_per_group": actual_per_group,
-        "aligned_per_group": aligned_per_group,
+        "actual_ms": actual_ms,
+        "aligned_ms": aligned_ms,
+        "actual_per_group": total_m / e,
+        "aligned_per_group": size_m / e,
+        "valid_m": total_m,
     }
 
 
@@ -102,7 +108,6 @@ def run_case(
         (data["packed_w"], data["w_scale"]),
         data["out"],
         data["m_indices"],
-        {"MODE": 1002},
     )
     fn()
     torch.cuda.synchronize()
@@ -154,6 +159,7 @@ def run_case(
         "total_m": total_m,
         "actual_m_per_group": data["actual_per_group"],
         "aligned_m_per_group": data["aligned_per_group"],
+        "valid_m": data["valid_m"],
         "N": n,
         "K": k,
         "dtype": str(dtype).replace("torch.", ""),
@@ -233,7 +239,7 @@ def main() -> None:
             if not args.no_verify:
                 passed_cases += 1
 
-            valid_m = args.e * result["actual_m_per_group"]
+            valid_m = result["valid_m"]
             df_E.append(args.e)
             df_total_m.append(m)
             df_n.append(n)
