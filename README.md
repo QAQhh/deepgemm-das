@@ -217,10 +217,9 @@ HIPC 性能/正确性测试脚本：
         (weight_hipc, w_scale),
         out,
         m_indices,
-        config,
     )
 
-其中 `m_indices` 是 `[M]` 的 int32 tensor，表示每一行 token 属于哪个 expert；padding 行使用 `-1` 标记。contiguous HIPC 路径要求框架侧将每个 expert 的 token 按连续区间排布，并建议按 128 行粒度 padding。
+其中 `m_indices` 是 `[M]` 的 int32 tensor，表示每一行 token 属于哪个 expert；padding 行使用 `-1` 标记。contiguous HIPC 路径要求框架侧将每个 expert 的 token 按连续区间排布，并建议按 128 行粒度 padding。`config` 是可选参数，通常无需传入；内部调试时可以显式传入例如 `{"MODE": 1002}`。
 
 #### HIPC contiguous 接口调用方式
 
@@ -259,7 +258,7 @@ HIPC contiguous 接口要求 weight 使用 HIPC 专用 layout。框架通常传�
     # w_scale:    [E, N] or [E, N, 1], float32
     # out:        [M, N], bf16/fp16
     # m_indices:  [M], int32, padding row uses -1
-    # config:     {"MODE": 1003}
+    # config:     optional, e.g. {"MODE": 1002}
 
     weight_hipc = pack_w4a8_moe_hipc_weight(weight_raw)
     m_grouped_w4a8_gemm_nt_contiguous_hipc(
@@ -267,7 +266,6 @@ HIPC contiguous 接口要求 weight 使用 HIPC 专用 layout。框架通常传�
         (weight_hipc, w_scale),
         out,
         m_indices,
-        {"MODE": 1003},
     )
 
 计算语义：
@@ -283,21 +281,14 @@ shape 约束：
 3. `out` 必须是 2D bf16/fp16 tensor，shape 为 `[M, N]`；
 4. `m_indices` 必须是 `[M]` int32 tensor，padding 行填 `-1`；
 5. `K / 2` 需要是 32 的倍数，即 `K` 需要是 64 的倍数；
-6. `N` 需要是 16 的倍数；推荐 `N` 是 256 的倍数以使用 `MODE=1003`；
+6. `N` 需要是 16 的倍数；
 7. contiguous 场景建议每个 expert 按 128 行粒度 padding。
 
 常用 mode：
 
 1. `MODE=1002`
    - BM64/BN128/N_LOOP4 路径；
-   - 保留为 fallback。
-
-2. `MODE=1003`
-   - BM128/BN128/N_LOOP2 路径；
-   - 同样 128 padding 下通常优于 `MODE=1002`；
-   - 推荐作为 W4A8 contiguous prefill 主路径。
-
-当前 W4A8 HIPC contiguous kernel 使用 runtime `K`，没有 `K=3584/8192` 等 size_k 特化。
+   - 当前分支的 W4A8 contiguous HIPC 默认路径。
 
 HIPC contiguous 性能/正确性测试脚本：
 
@@ -305,7 +296,7 @@ HIPC contiguous 性能/正确性测试脚本：
 
 常用单 case 性能测试命令：
 
-    python3 op_test/test_deepgemm_contiguous_w4a8_hipc.py --e 32 --m 32768 65536 131072 262144 --shapes 2048x8192 --mode 1003 --no-verify
+    python3 op_test/test_deepgemm_contiguous_w4a8_hipc.py --e 32 --m 32768 65536 131072 262144 --shapes 2048x8192 --mode 1002 --no-verify
 
 ## 差异
 与官方DeepGemm仓库中的相比：
