@@ -12,17 +12,6 @@
 #include "hipc_w4a8/w4a8_intrinsics.h"
 #include "m_grouped_gemm_config.h"
 #define DEBUG 0
-namespace c10 {
-namespace hip {
-void c10_hip_check_implementation(
-    int err, const char* file, const char* func, unsigned int line, bool abort);
-void c10_hip_check_implementation(
-    int err, const char* file, const char* func, int line, bool abort) {
-  c10_hip_check_implementation(
-      err, file, func, static_cast<unsigned int>(line), abort);
-}
-}  // namespace hip
-}  // namespace c10
 
 using half_t = __half;
 using bhalf_t = __hip_bfloat16;
@@ -920,7 +909,7 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc(
     launch_w4a8_hipc_contiguous_prefill<half_t>(
         input, b_qweight, output, a_scale, b_scale, m_indices);
   }
-  HIP_CALL(hipGetLastError());
+  DG_HIP_CHECK(hipGetLastError());
   return output;
 }
 

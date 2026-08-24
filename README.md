@@ -28,7 +28,7 @@ INT8/FP8 group GEMM 的权重布局按算子路径区分：masked marlin 路径�
     <tr>
         <td>m_grouped_w4a8_gemm_nt_masked_hipc</td>
         <td>input 为 int8，weight 为 int4，输出 bf16，masked group GEMM，weight 需要先使用 pack_w4a8_moe_hipc_weight 转成 HIPC 专用 layout</td>
-        <td>gfx936 HIPC 路径</td>
+        <td>gfx936 / gfx938 HIPC 路径</td>
     </tr>
     <tr>
         <td>m_grouped_w8a8_gemm_nt_masked</td>
@@ -59,6 +59,11 @@ INT8/FP8 group GEMM 的权重布局按算子路径区分：masked marlin 路径�
         <td>m_grouped_i8_gemm_nt_contiguous</td>
         <td>input 为 int8，weight 为 int8，输出 bf16，contiguous group GEMM；weight 使用 pack_i8_contiguous_weight 预处理，shuffle_unique=1 默认走 shuffle-unique/HIPC 路径，shuffle_unique=0 在 gfx936/gfx92a 上走 ASM 路径；gfx938 不区分 0/1</td>
         <td>gfx936 / gfx92a / gfx938 contiguous 路径</td>
+    </tr>
+    <tr>
+        <td>m_grouped_w4a8_gemm_nt_contiguous_hipc</td>
+        <td>input 为 int8，weight 为 int4，输出 bf16/fp16，contiguous group GEMM；weight 需要先使用 pack_w4a8_moe_hipc_weight 转成 HIPC 专用 layout，m_indices 使用 -1 标记 padding 行</td>
+        <td>gfx936 / gfx938 HIPC contiguous 路径</td>
     </tr>
     <tr>
         <td>m_grouped_fp8_gemm_nt_contiguous</td>
@@ -194,6 +199,113 @@ HIPC 性能/正确性测试脚本：
 常用单 case 性能测试命令：
 
     python3 op_test/test_deepgemm_masked_w4a8_hipc.py --single --e 16 --m 2048 --n 4096 --k 7168 --masked 2048 --expected 2048 --bench --no-verify
+
+### W4A8 contiguous GEMM 状态说明
+
+当前 DeepGEMM 中 W4A8 contiguous GEMM 提供一条推荐 Python 对外接口：
+
+1. `m_grouped_w4a8_gemm_nt_contiguous_hipc`
+   - HIPC contiguous 路径接口；
+   - input 使用 int8 activation，weight 使用 int4 packed weight，输出 bf16/fp16；
+   - weight 必须使用 HIPC 专用 layout；
+   - 适合框架侧 contiguous MoE prefill 场景接入。
+
+算子参数形式：
+
+    m_grouped_w4a8_gemm_nt_contiguous_hipc(
+        (a_q, a_scale),
+        (weight_hipc, w_scale),
+        out,
+        m_indices,
+        config,
+    )
+
+其中 `m_indices` 是 `[M]` 的 int32 tensor，表示每一行 token 属于哪个 expert；padding 行使用 `-1` 标记。contiguous HIPC 路径要求框架侧将每个 expert 的 token 按连续区间排布，并建议按 128 行粒度 padding。
+
+#### HIPC contiguous 接口调用方式
+
+HIPC contiguous 接口要求 weight 使用 HIPC 专用 layout。框架通常传入的是普通 K 连续 int4 打包权重：
+
+    packed_weight: int8, shape [E, N, K / 2]
+
+其中每个 int8 byte 存两个 int4 权重，顺序为正常 K 顺序：
+
+    byte0 = (w0, w1), byte1 = (w2, w3), ...
+
+调用 contiguous HIPC 算子前，需要先调用：
+
+    from deepgemm import pack_w4a8_moe_hipc_weight
+
+    weight_hipc = pack_w4a8_moe_hipc_weight(packed_weight)
+
+`pack_w4a8_moe_hipc_weight` 内部会完成完整的 HIPC weight layout 转换：
+
+1. 将普通 K 连续 int4 packed weight 重新整理为 HIPC blocked layout；
+2. 按 HIPC dwordx4 写回路径要求做 N 维 even/odd 列重排；
+3. 对每个 expert 做 HIPC weight shuffle，得到 kernel 需要的最终物理 layout。
+
+框架侧只需要调用 `pack_w4a8_moe_hipc_weight` 这一个 API，不需要也不应该自己拆分 blocked、列重排或 shuffle 步骤。
+
+算子调用示例：
+
+    from deepgemm import (
+        m_grouped_w4a8_gemm_nt_contiguous_hipc,
+        pack_w4a8_moe_hipc_weight,
+    )
+
+    # a_q:        [M, K], int8
+    # a_scale:    [M] or [M, 1], float32
+    # weight_raw: [E, N, K / 2], int8, normal K-contiguous int4 packed weight
+    # w_scale:    [E, N] or [E, N, 1], float32
+    # out:        [M, N], bf16/fp16
+    # m_indices:  [M], int32, padding row uses -1
+    # config:     {"MODE": 1003}
+
+    weight_hipc = pack_w4a8_moe_hipc_weight(weight_raw)
+    m_grouped_w4a8_gemm_nt_contiguous_hipc(
+        (a_q, a_scale),
+        (weight_hipc, w_scale),
+        out,
+        m_indices,
+        {"MODE": 1003},
+    )
+
+计算语义：
+
+    out[i] = a_q[i] @ weight[m_indices[i]].T * a_scale[i] * w_scale[m_indices[i]]
+
+`m_indices[i] == -1` 的 padding 行不保证输出有效。
+
+shape 约束：
+
+1. `a_q` 必须是 2D int8 tensor，shape 为 `[M, K]`；
+2. `packed_weight` 必须是 3D int8 tensor，shape 为 `[E, N, K / 2]`；
+3. `out` 必须是 2D bf16/fp16 tensor，shape 为 `[M, N]`；
+4. `m_indices` 必须是 `[M]` int32 tensor，padding 行填 `-1`；
+5. `K / 2` 需要是 32 的倍数，即 `K` 需要是 64 的倍数；
+6. `N` 需要是 16 的倍数；推荐 `N` 是 256 的倍数以使用 `MODE=1003`；
+7. contiguous 场景建议每个 expert 按 128 行粒度 padding。
+
+常用 mode：
+
+1. `MODE=1002`
+   - BM64/BN128/N_LOOP4 路径；
+   - 保留为 fallback。
+
+2. `MODE=1003`
+   - BM128/BN128/N_LOOP2 路径；
+   - 同样 128 padding 下通常优于 `MODE=1002`；
+   - 推荐作为 W4A8 contiguous prefill 主路径。
+
+当前 W4A8 HIPC contiguous kernel 使用 runtime `K`，没有 `K=3584/8192` 等 size_k 特化。
+
+HIPC contiguous 性能/正确性测试脚本：
+
+    python3 op_test/test_deepgemm_contiguous_w4a8_hipc.py
+
+常用单 case 性能测试命令：
+
+    python3 op_test/test_deepgemm_contiguous_w4a8_hipc.py --e 32 --m 32768 65536 131072 262144 --shapes 2048x8192 --mode 1003 --no-verify
 
 ## 差异
 与官方DeepGemm仓库中的相比：
