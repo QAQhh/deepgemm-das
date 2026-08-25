@@ -819,7 +819,7 @@ constexpr int store_size = WARP_M  / 4;
         for(int reg_id =0; reg_id < 4 ; reg_id ++){
           #pragma unroll
           for (int pair_id = 0; pair_id < 2; pair_id++) {
-            const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+            const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id];
             const float scaled = static_cast<float>(acc) *
                                  a_scale_value *
                                  b_scale_dwordx4[n_loop][reg_id * 2 + pair_id];
@@ -884,7 +884,7 @@ constexpr int store_size = WARP_M  / 4;
                     scalar_t store_pair[2];
                     #pragma unroll
                     for (int pair_id = 0; pair_id < 2; pair_id++) {
-                      const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+                      const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id];
                       const float scaled = static_cast<float>(acc) *
                                            weight_dot_a_scale[min_tile_m][reg_id] *
                                            b_scale[n_loop][min_tile_n * 2 + pair_id];
@@ -902,7 +902,7 @@ constexpr int store_size = WARP_M  / 4;
                       scalar_t store_pair[2];
                       #pragma unroll
                       for (int pair_id = 0; pair_id < 2; pair_id++) {
-                        const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+                        const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id];
                         const float scaled = static_cast<float>(acc) *
                                              weight_dot_a_scale[min_tile_m][reg_id] *
                                              b_scale[n_loop][min_tile_n * 2 + pair_id];

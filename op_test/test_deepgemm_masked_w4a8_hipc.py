@@ -43,6 +43,7 @@ def run_case_impl(
     a_scale = torch.rand((e, m, 1), device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
 
     w_scale = torch.rand((e, n, 1), device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
+    kernel_w_scale = w_scale / 16.0
 
     weight_u4 = torch.randint(0, 15, (e, n, k), device=device, dtype=torch.int8)
     
@@ -64,7 +65,7 @@ def run_case_impl(
 
     m_grouped_w4a8_gemm_nt_masked_hipc(
         (q_a, a_scale),
-        (packed_w, w_scale),
+        (packed_w, kernel_w_scale),
         out,
         masked_m,
         expected_m_per_group,
@@ -116,7 +117,7 @@ def run_case_impl(
         for _ in range(warmup):
             m_grouped_w4a8_gemm_nt_masked_hipc(
                 (q_a, a_scale),
-                (packed_w, w_scale),
+                (packed_w, kernel_w_scale),
                 out,
                 masked_m,
                 expected_m_per_group,
@@ -125,7 +126,7 @@ def run_case_impl(
         cost_us = triton.testing.do_bench(
             lambda: m_grouped_w4a8_gemm_nt_masked_hipc(
                 (q_a, a_scale),
-                (packed_w, w_scale),
+                (packed_w, kernel_w_scale),
                 out,
                 masked_m,
                 expected_m_per_group,
