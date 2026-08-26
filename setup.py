@@ -222,7 +222,10 @@ def _append_unique(target: List[str], values: Sequence[str]) -> None:
             target.append(value)
 
 
-def _validate_source_groups(build_only_w8a16: bool = False) -> None:
+def _validate_source_groups(
+    build_only_w8a16: bool = False,
+    build_only_w4a8_masked: bool = False,
+) -> None:
     seen: Dict[str, str] = {}
     duplicates = []
     expected_sources = set()
@@ -244,6 +247,14 @@ def _validate_source_groups(build_only_w8a16: bool = False) -> None:
         expected_sources = {
             _normalize_source_path('./csrc/common/deepgemm_ops.cpp'),
             _normalize_source_path('./csrc/arch/gfx936_gfx938_shared/w8a16_linear.cu'),
+        }
+        actual_sources = expected_sources
+    elif build_only_w4a8_masked:
+        expected_sources = {
+            _normalize_source_path('./csrc/common/deepgemm_ops.cpp'),
+            _normalize_source_path('./csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked.cu'),
+            _normalize_source_path('./csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked_hipc.cu'),
+            _normalize_source_path('./csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_contiguous_hipc.cu'),
         }
         actual_sources = expected_sources
 
@@ -292,9 +303,13 @@ def _remember_source_group(source: str, group: str, archs: List[str]) -> None:
         _SOURCE_GROUP_BY_PATH[variant] = group
 
 
-def _build_op_sources_and_archs(build_only_w8a16: bool, target_archs: List[str]) -> List[str]:
+def _build_op_sources_and_archs(
+    build_only_w8a16: bool,
+    build_only_w4a8_masked: bool,
+    target_archs: List[str],
+) -> List[str]:
     global _SOURCE_ARCHS_BY_PATH, _SOURCE_GROUP_BY_PATH
-    _validate_source_groups(build_only_w8a16)
+    _validate_source_groups(build_only_w8a16, build_only_w4a8_masked)
     _SOURCE_ARCHS_BY_PATH = {}
     _SOURCE_GROUP_BY_PATH = {}
 
@@ -305,6 +320,17 @@ def _build_op_sources_and_archs(build_only_w8a16: bool, target_archs: List[str])
         ]
         for source in op_files:
             _remember_source_group(source, 'build_only_w8a16', list(target_archs))
+        return op_files
+
+    if build_only_w4a8_masked:
+        op_files = [
+            './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked.cu',
+            './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked_hipc.cu',
+            './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_contiguous_hipc.cu',
+            './csrc/common/deepgemm_ops.cpp',
+        ]
+        for source in op_files:
+            _remember_source_group(source, 'build_only_w4a8_masked', list(target_archs))
         return op_files
 
     _validate_requested_archs(target_archs)
@@ -683,8 +709,11 @@ def get_extensions():
     # 显式设置 TORCH_EXTENSION_NAME 宏，确保编译时正确设置
     define_macros.append(('TORCH_EXTENSION_NAME', 'op'))
     build_only_w8a16 = os.environ.get("DEEPGEMM_BUILD_ONLY_W8A16") == "1"
+    build_only_w4a8_masked = os.environ.get("DEEPGEMM_BUILD_ONLY_W4A8_MASKED") == "1"
     if build_only_w8a16:
         define_macros.append(("DEEPGEMM_BUILD_ONLY_W8A16", "1"))
+    if build_only_w4a8_masked:
+        define_macros.append(("DEEPGEMM_BUILD_ONLY_W4A8_MASKED", "1"))
 
     target_archs = _resolve_rocm_archs()
     enabled_archs = set(target_archs) if build_only_w8a16 else set()
@@ -706,10 +735,13 @@ def get_extensions():
     # 链接选项
     extra_link_args = ['-ldl', '-lrocblas', '-lhipblaslt', '-lhipblas']
     
-    op_files = _build_op_sources_and_archs(build_only_w8a16, target_archs)
+    op_files = _build_op_sources_and_archs(
+        build_only_w8a16, build_only_w4a8_masked, target_archs)
     print(f'DeepGEMM target ROCm archs: {target_archs}')
     if build_only_w8a16:
         print(f'DeepGEMM source group build_only_w8a16: archs={target_archs}, sources={len(op_files)}')
+    elif build_only_w4a8_masked:
+        print(f'DeepGEMM source group build_only_w4a8_masked: archs={target_archs}, sources={len(op_files)}')
     else:
         for group in SOURCE_GROUP_ORDER:
             group_sources = SOURCE_GROUPS[group]
@@ -768,7 +800,8 @@ setup(
             "hsa/*/*",
             "hsa/*/*/*",
             "hsa/*/*/*/*",
-            "hsa/*/*/*/*/*"
+            "hsa/*/*/*/*/*",
+            "configs/*.json",
         ]
     },
     ext_modules=get_extensions(),

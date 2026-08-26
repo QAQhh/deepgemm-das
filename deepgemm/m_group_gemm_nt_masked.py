@@ -16,12 +16,17 @@ from .group_gemm_weight_pack import (
     _resolve_i8_layout_mode_from_config,
     _resolve_shuffle_unique,
 )
+from .configs.w4a8_masked_hipc import select_w4a8_hipc_masked_mode
 
 
 _MASKED_MARLIN2_INTERNAL_MODE = 1002
 
 _BF16_MASKED_BM64_BN256_BK128_MODE = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE
 _BF16_MASKED_BM64_BN256_BK128_MODES = set(BF16_MASKED_BM64_BN256_BK128_MODES)
+
+
+def _select_w4a8_hipc_masked_mode(expected_m: int, n: int, k: int) -> int:
+    return select_w4a8_hipc_masked_mode(expected_m, n, k)
 
 
 def round_up_to_next_power_of_2(x):
@@ -124,9 +129,14 @@ def m_grouped_w4a8_gemm_nt_masked_hipc(a: tuple[torch.Tensor, torch.Tensor],
                                        d: torch.Tensor,
                                        masked_m: torch.Tensor,
                                        expected_m_per_group: int,
-                                       config: Optional[Dict[str, Any]] = {"MODE": 1002,}) -> torch.Tensor:
+                                       config: Optional[Dict[str, Any]] = None) -> torch.Tensor:
 
-    mode = config['MODE']
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
+    else:
+        mode = _select_w4a8_hipc_masked_mode(
+            expected_m_per_group, d.shape[2], a[0].shape[2]
+        )
     input, a_scale = a
     b_qweight, b_scale = b
     output = d

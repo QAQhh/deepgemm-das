@@ -471,7 +471,8 @@ k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (WARP_K * 2 / 2) * siz
    
 }
 
-    n_loop--;   
+    n_loop--;
+    wave_barrier();
     if(kloop <  k_loop_count - 1 ) {
 
         kloop++;

@@ -194,7 +194,7 @@ def main():
     n_list = [4096,6144]
     k_list = [6144,2048]
     E = 16
-    expected_m_per_group_list = [ 64 ,128, 256, 512, 1024, 2048]
+    expected_m_per_group_list = [1, 2, 4, 8, 16, 32, 64 ,128, 256, 512, 1024, 2048]
     out_dtype=torch.bfloat16
     
     df_E = []

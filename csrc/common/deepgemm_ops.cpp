@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
-#ifndef DEEPGEMM_BUILD_ONLY_W8A16
+#if !defined(DEEPGEMM_BUILD_ONLY_W8A16) || defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
+#include "m_grouped_gemm_nt_masked.h"
+#endif
+
+#if !defined(DEEPGEMM_BUILD_ONLY_W8A16) && !defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
 #include "asm_m_grouped_w8a8_gemm_nt_contiguous.h"
 #include "asm_m_grouped_w16a16_gemm_nt_contiguous.h"
 #include "m_grouped_w4a8_gemm_nt_contiguous.h"
-#include "m_grouped_gemm_nt_masked.h"
 #include "gemm.h"
 #include "tf32_hc_pernorm_gemm.h"
 #include "einsum.h"
@@ -119,14 +122,18 @@ void fp8_einsum(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
-#ifndef DEEPGEMM_BUILD_ONLY_W8A16
+#if !defined(DEEPGEMM_BUILD_ONLY_W8A16) && !defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
     M_GROUP_GEMM_NT_CONTIGUOUS_PYBIND;
     M_GROUP_GEMM_NT_MASKED_PYBIND;
     GEMM_NT;
     FP8_GEMM_HIPC_PYBIND;
+#elif defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
+    M_GROUP_GEMM_NT_MASKED_W4A8_ONLY_PYBIND;
 #endif
+#ifndef DEEPGEMM_BUILD_ONLY_W4A8_MASKED
     W8A16_LINEAR_PYBIND;
-#ifndef DEEPGEMM_BUILD_ONLY_W8A16
+#endif
+#if !defined(DEEPGEMM_BUILD_ONLY_W8A16) && !defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
     TF32_HC_PERNORM_GEMM_PYBIND;
     EINSUM_PYBIND;
 #endif
