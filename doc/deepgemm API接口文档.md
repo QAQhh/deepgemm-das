@@ -103,7 +103,7 @@ def m_grouped_i8_gemm_nt_masked(
 - `b`：`(packed_weight, b_scale)`，`packed_weight` 必须使用 `marlin_i8_masked_weight` 生成，`b_scale` 为 `[E, N]` 或 `[E, N, 1]`。
 - `d`：输出 tensor，shape `[E, M_pad, N]`，通常为 bf16/fp16。
 - `masked_m`：shape `[E]`，dtype int32，表示每个 expert 的有效行数。
-- `expected_m_per_group`：kernel launch 使用的 max tokens，通常取 `int(masked_m.max().item())`。
+- `expected_m_per_group`：kernel launch 使用的每个 expert token 上限，通常由框架侧按固定 bucket/capacity 传入，可大于实际 `masked_m`；避免在 GEMM 调用热路径里通过 `masked_m.max().item()` 临时计算。
 - `shuffle_unique`：权重重排格式选择，默认 `1`。`1` 表示统一权重重排格式，`0` 表示非统一权重重排格式。
 
 调用顺序：先重排权重，再调用 GEMM。`marlin_i8_masked_weight` 和 GEMM 的 `shuffle_unique` 必须保持一致。
@@ -233,6 +233,26 @@ def m_grouped_fp8_gemm_nt_contiguous(
     """
 ```
 
+### `marlin_fp8_contiguous_weight`
+
+来源：`deepgemm/group_gemm_weight_pack.py`
+
+contiguous W8A8/FP8 权重重排入口，配套 `m_grouped_fp8_gemm_nt_contiguous` 使用。
+
+```python
+def marlin_fp8_contiguous_weight(
+    weight: torch.Tensor,
+    *,
+    arch: Optional[str] = None,
+) -> torch.Tensor:
+```
+
+参数：
+
+- `weight`：原始 FP8 权重，shape `[E, N, K]`。
+- `arch`：默认 `None`，内部使用当前 GPU 架构；一般不需要显式传入。
+- 返回值：重排后的 `weight_w6`，作为 GEMM 的 `b[0]` 传入。
+
 ### `m_grouped_fp8_gemm_nt_contiguous_tensor_wise`
 
 来源：`test_deepgemm_contiguous_w8a8_fp8_tensor_wise.py`
@@ -291,6 +311,26 @@ def m_grouped_fp8_gemm_nt_masked(
     masked grouped FP8 GEMM，per-channel weight scale。
     """
 ```
+
+### `marlin_fp8_masked_weight`
+
+来源：`deepgemm/group_gemm_weight_pack.py`
+
+masked W8A8/FP8 权重重排入口，配套 `m_grouped_fp8_gemm_nt_masked` 使用。
+
+```python
+def marlin_fp8_masked_weight(
+    weight: torch.Tensor,
+    *,
+    arch: Optional[str] = None,
+) -> torch.Tensor:
+```
+
+参数：
+
+- `weight`：原始 FP8 权重，shape `[E, N, K]`。
+- `arch`：默认 `None`，内部使用当前 GPU 架构；一般不需要显式传入。
+- 返回值：重排后的 `weight_w6`，作为 GEMM 的 `b[0]` 传入。
 
 ### `m_grouped_fp8_gemm_nt_masked_tensor_wise`
 
