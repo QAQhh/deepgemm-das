@@ -76,9 +76,7 @@
         py::arg("b_scale"), \
         py::arg("masked_m"), \
         py::arg("expected_m_per_group"), \
-        py::arg("mode"), \
-        py::arg("enable_overlap") = false, \
-        py::arg("signal") = py::none()); \
+        py::arg("mode")); \
     m.def("m_grouped_marlin_fp8_gemm_nt_masked", &deepgemm::m_grouped_marlin_fp8_gemm_nt_masked, "m_grouped_marlin_fp8_gemm_nt_masked", \
         py::arg("input"), \
         py::arg("b_qweight"), \
