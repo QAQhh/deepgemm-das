@@ -142,35 +142,6 @@
         py::arg("masked_m"), \
         py::arg("expected_m_per_group"), \
         py::arg("mode"));   
-#define MQA_LOGITS_PYBIND \
-    m.def("mqa_logits", &deepgemm::mqa_logits, "mqa_logits", \
-        py::arg("Q"), \
-        py::arg("K"), \
-        py::arg("Weights"), \
-        py::arg("KS"), \
-        py::arg("KE"), \
-        py::arg("q_seq_len"), \
-        py::arg("kv_seq_len"), \
-        py::arg("num_heads"), \
-        py::arg("head_dim"), \
-        py::arg("KV_scale") = py::none(), \
-        py::arg("clean_logits") = true, \
-        py::arg("D_out") = py::none());
-#define PAGED_MQA_LOGITS_PYBIND \
-    m.def("get_paged_mqa_logits_metadata", &deepgemm::get_paged_mqa_logits_metadata, "get_paged_mqa_logits_metadata", \
-        py::arg("context_lens"), \
-        py::arg("block_kv"), \
-        py::arg("num_sms")); \
-    m.def("paged_mqa_logits", &deepgemm::paged_mqa_logits, "paged_mqa_logits", \
-        py::arg("q"), \
-        py::arg("fused_kv_cache"), \
-        py::arg("weights"), \
-        py::arg("context_lens"), \
-        py::arg("block_table"), \
-        py::arg("schedule_meta"), \
-        py::arg("max_context_len"), \
-        py::arg("clean_logits"));
-
 #define GEMM_NT  \
     m.def("fp8_gemm", &deepgemm::fp8_gemm, "fp8_gemm", \
         py::arg("mat_a"), \

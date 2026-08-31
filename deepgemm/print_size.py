@@ -297,66 +297,6 @@ def _format_tf32(A: Any, B: Any, D: Any, sqr_sum: Any, num_splits: Any = None) -
     ]
 
 
-def _format_mqa_logits(
-    Q: Any,
-    K: Any,
-    Weights: Any,
-    KS: Any,
-    KE: Any,
-    q_seq_len: Any,
-    kv_seq_len: Any,
-    num_heads: Any,
-    head_dim: Any,
-    KV_scale: Any = None,
-    clean_logits: Any = True,
-    D_out: Any = None,
-) -> list[str]:
-    return [
-        f"Q={_tensor_desc(Q)}",
-        f"K={_tensor_desc(K)}",
-        f"Weights={_tensor_desc(Weights)}",
-        f"KS={_tensor_desc(KS)}",
-        f"KE={_tensor_desc(KE)}",
-        f"KV_scale={_tensor_desc(KV_scale)}",
-        f"D_out={_tensor_desc(D_out)}",
-        f"q_seq_len={_maybe_int(q_seq_len)}",
-        f"kv_seq_len={_maybe_int(kv_seq_len)}",
-        f"num_heads={_maybe_int(num_heads)}",
-        f"head_dim={_maybe_int(head_dim)}",
-        f"clean_logits={bool(clean_logits)}",
-    ]
-
-
-def _format_paged_mqa_metadata(context_lens: Any, block_kv: Any, num_sms: Any) -> list[str]:
-    return [
-        f"context_lens={_tensor_desc(context_lens)}",
-        f"block_kv={_maybe_int(block_kv)}",
-        f"num_sms={_maybe_int(num_sms)}",
-    ]
-
-
-def _format_paged_mqa_logits(
-    q: Any,
-    fused_kv_cache: Any,
-    weights: Any,
-    context_lens: Any,
-    block_table: Any,
-    schedule_meta: Any,
-    max_context_len: Any,
-    clean_logits: Any = True,
-) -> list[str]:
-    return [
-        f"q={_tensor_desc(q)}",
-        f"fused_kv_cache={_tensor_desc(fused_kv_cache)}",
-        f"weights={_tensor_desc(weights)}",
-        f"context_lens={_tensor_desc(context_lens)}",
-        f"block_table={_tensor_desc(block_table)}",
-        f"schedule_meta={_tensor_desc(schedule_meta)}",
-        f"max_context_len={_maybe_int(max_context_len)}",
-        f"clean_logits={bool(clean_logits)}",
-    ]
-
-
 def _format_einsum(expr: Any, a: Any, b: Any, d: Any, c: Any = None) -> list[str]:
     return [
         f"expr={expr}",
@@ -528,9 +468,6 @@ def install_op_size_printer(op_module: Any) -> None:
         "w8a16_linear": _format_w8a16_linear,
         "w8a16_linear_bias": _format_w8a16_linear_bias,
         "tf32_hc_pernorm_gemm": _format_tf32,
-        "mqa_logits": _format_mqa_logits,
-        "get_paged_mqa_logits_metadata": _format_paged_mqa_metadata,
-        "paged_mqa_logits": _format_paged_mqa_logits,
         "einsum": _format_einsum,
         "fp8_einsum": _format_fp8_einsum,
     }

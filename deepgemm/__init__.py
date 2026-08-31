@@ -49,7 +49,6 @@ from .moe_marlin_prefill import (
 )
 from .m_group_gemm_nt_masked import m_grouped_w4a8_gemm_nt_masked, m_grouped_w4a8_gemm_nt_masked_hipc, m_grouped_fp8_gemm_nt_masked_asm, \
       m_grouped_w8a8_gemm_nt_masked, m_grouped_i8_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_gfx936, m_grouped_w8a8_gemm_nt_masked_gfx936_pack_permute, m_grouped_bf16_gemm_nt_masked, m_grouped_bf16_gemm_nt_masked_hipc, m_grouped_w8a8_gemm_nt_masked_impl, m_grouped_fp8_gemm_nt_masked_impl, m_grouped_w8a8_gemm_nt_compact_masked
-from .mqa_logits import mqa_logits, get_paged_mqa_logits_metadata, paged_mqa_logits
 from .gemm import fp8_gemm
 from .m_group_gemm import m_grouped_fp8_gemm_nt_masked, m_grouped_fp8_gemm_nt_masked_tensor_wise
 if hasattr(op, "einsum") and hasattr(op, "fp8_einsum"):
@@ -92,7 +91,6 @@ else:
     )
     from .m_group_gemm_nt_masked import m_grouped_w4a8_gemm_nt_masked, m_grouped_w4a8_gemm_nt_masked_hipc, m_grouped_fp8_gemm_nt_masked_asm, \
           m_grouped_w8a8_gemm_nt_masked, m_grouped_i8_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_gfx936, m_grouped_w8a8_gemm_nt_masked_gfx936_pack_permute, m_grouped_bf16_gemm_nt_masked, m_grouped_w8a8_gemm_nt_masked_impl, m_grouped_fp8_gemm_nt_masked_impl, m_grouped_w8a8_gemm_nt_compact_masked
-    from .mqa_logits import mqa_logits, get_paged_mqa_logits_metadata, paged_mqa_logits
     from .gemm import fp8_gemm
     from .m_group_gemm import m_grouped_fp8_gemm_nt_masked, m_grouped_fp8_gemm_nt_masked_tensor_wise
     from .w8a16_linear import (
