@@ -77,17 +77,6 @@
         py::arg("masked_m"), \
         py::arg("expected_m_per_group"), \
         py::arg("mode")); \
-    m.def("m_grouped_marlin_fp8_gemm_nt_masked", &deepgemm::m_grouped_marlin_fp8_gemm_nt_masked, "m_grouped_marlin_fp8_gemm_nt_masked", \
-        py::arg("input"), \
-        py::arg("b_qweight"), \
-        py::arg("output"), \
-        py::arg("a_scale"), \
-        py::arg("b_scale"), \
-        py::arg("masked_m"), \
-        py::arg("expected_m_per_group"), \
-        py::arg("enable_overlap"), \
-        py::arg("signal"), \
-        py::arg("mode")); \
     m.def("low_latency_grouped_gemm", &deepgemm::group_gemm_fp8_masked, "group_gemm_fp8_masked", \
         py::arg("matrix_a"), \
         py::arg("matrix_b"), \

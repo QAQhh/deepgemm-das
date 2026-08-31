@@ -19,8 +19,6 @@ from .m_group_gemm import (
     pack_int8_weight_enk_to_w6_low_latency,
 )
 from .m_group_gemm_nt_masked import (
-    m_grouped_fp8_gemm_nt_masked_asm,
-    m_grouped_fp8_gemm_nt_masked_impl,
     m_grouped_w8a8_gemm_nt_masked,
     m_grouped_w8a8_gemm_nt_masked_gfx936,
     m_grouped_w8a8_gemm_nt_masked_gfx936_pack_permute,
@@ -59,8 +57,6 @@ __all__ = [
     "pack_i8_contiguous_weight",
     "pack_i8_masked_weight",
     "pack_int8_weight_enk_to_w6_low_latency",
-    "m_grouped_fp8_gemm_nt_masked_asm",
-    "m_grouped_fp8_gemm_nt_masked_impl",
     "m_grouped_fp8_gemm_nt_masked_ll",
     "m_grouped_fp8_gemm_nt_masked_ll_tensor_wise",
     "m_grouped_w8a8_gemm_nt_masked",

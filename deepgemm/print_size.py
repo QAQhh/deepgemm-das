@@ -197,27 +197,6 @@ def _format_bf16_masked(
     return _format_masked(input, b_qweight, output, None, None, masked_m, expected_m, mode)
 
 
-def _format_fp8_masked(
-    input: Any,
-    b_qweight: Any,
-    output: Any,
-    a_scale: Any,
-    b_scale: Any,
-    masked_m: Any,
-    expected_m: Any,
-    enable_overlap: Any = None,
-    signal: Any = None,
-    mode: Any = None,
-) -> list[str]:
-    if mode is None and signal is None and not isinstance(enable_overlap, bool):
-        mode = enable_overlap
-        enable_overlap = False
-    fields = _format_masked(input, b_qweight, output, a_scale, b_scale, masked_m, expected_m, mode)
-    fields.append(f"enable_overlap={bool(enable_overlap)}")
-    if signal is not None:
-        fields.append(f"signal={_tensor_desc(signal)}")
-    return fields
-
 
 def _format_fp8_gemm(
     mat_a: Any,
@@ -462,7 +441,6 @@ def install_op_size_printer(op_module: Any) -> None:
         "m_grouped_fp8_gemm_nt_contiguous": _format_contiguous,
         "m_grouped_marlin_w4a8_gemm_nt_masked": _format_masked,
         "m_grouped_marlin_w8a8_gemm_nt_masked": _format_masked,
-        "m_grouped_marlin_fp8_gemm_nt_masked": _format_fp8_masked,
         "m_grouped_bf16_gemm_nt_masked": _format_bf16_masked,
         "fp8_gemm": _format_fp8_gemm,
         "w8a16_linear": _format_w8a16_linear,
