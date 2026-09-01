@@ -197,27 +197,6 @@ def _format_bf16_masked(
     return _format_masked(input, b_qweight, output, None, None, masked_m, expected_m, mode)
 
 
-def _format_fp8_masked(
-    input: Any,
-    b_qweight: Any,
-    output: Any,
-    a_scale: Any,
-    b_scale: Any,
-    masked_m: Any,
-    expected_m: Any,
-    enable_overlap: Any = None,
-    signal: Any = None,
-    mode: Any = None,
-) -> list[str]:
-    if mode is None and signal is None and not isinstance(enable_overlap, bool):
-        mode = enable_overlap
-        enable_overlap = False
-    fields = _format_masked(input, b_qweight, output, a_scale, b_scale, masked_m, expected_m, mode)
-    fields.append(f"enable_overlap={bool(enable_overlap)}")
-    if signal is not None:
-        fields.append(f"signal={_tensor_desc(signal)}")
-    return fields
-
 
 def _format_fp8_gemm(
     mat_a: Any,
@@ -294,66 +273,6 @@ def _format_tf32(A: Any, B: Any, D: Any, sqr_sum: Any, num_splits: Any = None) -
         f"N={_maybe_int(_dim(B, -1))}",
         f"K={_maybe_int(_dim(A, -1))}",
         f"num_splits={_maybe_int(num_splits)}",
-    ]
-
-
-def _format_mqa_logits(
-    Q: Any,
-    K: Any,
-    Weights: Any,
-    KS: Any,
-    KE: Any,
-    q_seq_len: Any,
-    kv_seq_len: Any,
-    num_heads: Any,
-    head_dim: Any,
-    KV_scale: Any = None,
-    clean_logits: Any = True,
-    D_out: Any = None,
-) -> list[str]:
-    return [
-        f"Q={_tensor_desc(Q)}",
-        f"K={_tensor_desc(K)}",
-        f"Weights={_tensor_desc(Weights)}",
-        f"KS={_tensor_desc(KS)}",
-        f"KE={_tensor_desc(KE)}",
-        f"KV_scale={_tensor_desc(KV_scale)}",
-        f"D_out={_tensor_desc(D_out)}",
-        f"q_seq_len={_maybe_int(q_seq_len)}",
-        f"kv_seq_len={_maybe_int(kv_seq_len)}",
-        f"num_heads={_maybe_int(num_heads)}",
-        f"head_dim={_maybe_int(head_dim)}",
-        f"clean_logits={bool(clean_logits)}",
-    ]
-
-
-def _format_paged_mqa_metadata(context_lens: Any, block_kv: Any, num_sms: Any) -> list[str]:
-    return [
-        f"context_lens={_tensor_desc(context_lens)}",
-        f"block_kv={_maybe_int(block_kv)}",
-        f"num_sms={_maybe_int(num_sms)}",
-    ]
-
-
-def _format_paged_mqa_logits(
-    q: Any,
-    fused_kv_cache: Any,
-    weights: Any,
-    context_lens: Any,
-    block_table: Any,
-    schedule_meta: Any,
-    max_context_len: Any,
-    clean_logits: Any = True,
-) -> list[str]:
-    return [
-        f"q={_tensor_desc(q)}",
-        f"fused_kv_cache={_tensor_desc(fused_kv_cache)}",
-        f"weights={_tensor_desc(weights)}",
-        f"context_lens={_tensor_desc(context_lens)}",
-        f"block_table={_tensor_desc(block_table)}",
-        f"schedule_meta={_tensor_desc(schedule_meta)}",
-        f"max_context_len={_maybe_int(max_context_len)}",
-        f"clean_logits={bool(clean_logits)}",
     ]
 
 
@@ -522,15 +441,11 @@ def install_op_size_printer(op_module: Any) -> None:
         "m_grouped_fp8_gemm_nt_contiguous": _format_contiguous,
         "m_grouped_marlin_w4a8_gemm_nt_masked": _format_masked,
         "m_grouped_marlin_w8a8_gemm_nt_masked": _format_masked,
-        "m_grouped_marlin_fp8_gemm_nt_masked": _format_fp8_masked,
         "m_grouped_bf16_gemm_nt_masked": _format_bf16_masked,
         "fp8_gemm": _format_fp8_gemm,
         "w8a16_linear": _format_w8a16_linear,
         "w8a16_linear_bias": _format_w8a16_linear_bias,
         "tf32_hc_pernorm_gemm": _format_tf32,
-        "mqa_logits": _format_mqa_logits,
-        "get_paged_mqa_logits_metadata": _format_paged_mqa_metadata,
-        "paged_mqa_logits": _format_paged_mqa_logits,
         "einsum": _format_einsum,
         "fp8_einsum": _format_fp8_einsum,
     }

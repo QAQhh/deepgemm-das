@@ -5,8 +5,6 @@
 #include "asm_m_grouped_w16a16_gemm_nt_contiguous.h"
 #include "m_grouped_w4a8_gemm_nt_contiguous.h"
 #include "m_grouped_gemm_nt_masked.h"
-#include "mqa_logits.h"
-#include "paged_mqa_logits.h"
 #include "gemm.h"
 #include "tf32_hc_pernorm_gemm.h"
 #include "einsum.h"
@@ -21,8 +19,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 #ifndef DEEPGEMM_BUILD_ONLY_W8A16
     M_GROUP_GEMM_NT_CONTIGUOUS_PYBIND;
     M_GROUP_GEMM_NT_MASKED_PYBIND;
-    MQA_LOGITS_PYBIND;
-    PAGED_MQA_LOGITS_PYBIND;
     GEMM_NT;
 #endif
     W8A16_LINEAR_PYBIND;

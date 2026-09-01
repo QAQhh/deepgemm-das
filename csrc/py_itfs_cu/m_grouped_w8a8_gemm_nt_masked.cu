@@ -6,7 +6,6 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <hip/hip_hcc.h>
 #include <vector>
-#include <cstddef>
 
 #include "hip_common.h"
 #include "m_grouped_gemm_nt_masked.h"
@@ -50,7 +49,6 @@ struct HipFunctionArgs {
   uint32_t wgmRemainder1;
   uint32_t magicNumberWgmRemainder1;
   void *debugBuffer;
-  const int32_t* signal;
 };
 
 namespace deepgemm {
@@ -65,8 +63,7 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   torch::Tensor masked_m,
   uint32_t expected_m_per_group, 
   uint32_t experts_num,
-  const torch::Tensor* expert_offsets = nullptr,
-  const torch::Tensor* signal = nullptr) {
+  const torch::Tensor* expert_offsets = nullptr) {
 
   const int size_m = input.size(1); 
   const int size_n = b_scale.size(1);
@@ -78,14 +75,9 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   /* grid sizes */
   size_t localWorkSize[3] = {BLOCKDIM, 1, 1};
   size_t globalWorkSize[3] = {1, 1, 1};
-  const bool overlap = signal != nullptr;
   const bool compact_layout = expert_offsets != nullptr;
   auto need_size_m = std::min(size_m, static_cast<int>(expected_m_per_group * 1.3));
-  if (overlap) {
-    globalWorkSize[0] = 128;
-    globalWorkSize[1] = 1;
-    globalWorkSize[2] = 1;
-  } else if (!compact_layout && BLOCKM == 256 && BLOCKN == 64 && BLOCKK == 128) {
+  if (!compact_layout && BLOCKM == 256 && BLOCKN == 64 && BLOCKK == 128) {
     globalWorkSize[0] = DIVIDE(need_size_m, BLOCKN);
     globalWorkSize[1] = DIVIDE(size_n, BLOCKM);
     globalWorkSize[2] = experts_num;
@@ -150,11 +142,7 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   #endif
   hipFunctionArgs.debugBuffer =
       expert_offsets == nullptr ? debug_device : expert_offsets->data_ptr();
-  hipFunctionArgs.signal =
-      signal == nullptr ? nullptr : signal->data_ptr<int32_t>();
-  size_t argsSize = overlap
-      ? sizeof(hipFunctionArgs)
-      : offsetof(HipFunctionArgs<OutputType>, signal);
+  size_t argsSize = sizeof(hipFunctionArgs);
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   char funcName[1024], funcName_alt[1024], w8a8_groupgemm_co_file[1024];
@@ -166,9 +154,6 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
     if (compact_layout) {
       sprintf(funcName, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_COMPACT_MASKED", BLOCKM, BLOCKN, BLOCKK);
       sprintf(w8a8_groupgemm_co_file, "deepgemm_groupgemm_compact_masked_w8a8_marlin_%dx%dx%d_TN_BF16_WGM8.co", BLOCKM, BLOCKN, BLOCKK);
-    } else if (overlap) {
-      sprintf(funcName, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED_OVERLAP", BLOCKM, BLOCKN, BLOCKK);
-      sprintf(w8a8_groupgemm_co_file, "deepgemm_groupgemm_masked_w8a8_marlin_%dx%dx%d_TN_BF16_WGM8_OVERLAP.co", BLOCKM, BLOCKN, BLOCKK);
     } else {
       sprintf(funcName, "DEEPGEMM_W8A8_I8_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
       sprintf(funcName_alt, "DEEPGEMM_I8_I8_BF16_PERCHANNEL_MARLIN_ASM_TN_MT%dx%dx%d_WGM8_GROUPGEMM_MASKED", BLOCKM, BLOCKN, BLOCKK);
@@ -195,9 +180,6 @@ void _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl(
   if (compact_layout) {
     static AiterAsmKernel compact_kernel(funcName, w8a8_groupgemm_co_file);
     launch_kernel(compact_kernel);
-  } else if (overlap) {
-    static AiterAsmKernel overlap_kernel(funcName, w8a8_groupgemm_co_file);
-    launch_kernel(overlap_kernel);
   } else {
     static AiterAsmKernel dense_kernel(funcName, w8a8_groupgemm_co_file, funcName_alt);
     launch_kernel(dense_kernel);
@@ -1722,30 +1704,13 @@ torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
   torch::Tensor b_scale,
   torch::Tensor masked_m, 
   int expected_m_per_group,
-  int mode,
-  bool enable_overlap,
-  std::optional<torch::Tensor> signal) {
+  int mode) {
   
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   uint32_t experts_num = b_qweight.sizes()[0];
   const int size_m = input.size(1); 
   const int size_n = b_qweight.size(1) * 16;  // 因为重排的原因 * 16
   const int size_k = input.size(2);
-  if (enable_overlap) {
-    TORCH_CHECK(mode == 1002, "W8A8 overlap only supports ASM mode 1002");
-    TORCH_CHECK(signal.has_value(), "enable_overlap is true but signal is not provided");
-    TORCH_CHECK(
-        signal->is_cuda() && signal->is_contiguous() &&
-            signal->scalar_type() == torch::kInt32,
-        "signal must be a contiguous CUDA int32 tensor");
-    TORCH_CHECK(
-        signal->device() == input.device(),
-        "signal and input must be on the same device");
-    TORCH_CHECK(
-        signal->numel() >= experts_num * DIVIDE(size_m, 64),
-        "signal must have at least experts * ceil(size_m / 64) elements");
-  }
-
   // debug调试
   // GroupGemmParams<int8_t, bhalf_t> params(
   //   input.data_ptr<int8_t>(),
@@ -1784,8 +1749,7 @@ torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
         } else if(mode == 1002) {
           _m_grouped_marlin_w8a8_gemm_nt_masked_asm_impl<256, 64, 128, scalar_t, 512>(
             input, b_qweight, output, a_scale, b_scale,
-            masked_m, expected_m_per_group, experts_num, nullptr,
-            enable_overlap ? &*signal : nullptr);
+            masked_m, expected_m_per_group, experts_num);
         } else {
           TORCH_CHECK(false, mode, " ASM mode error.");
         }

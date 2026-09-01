@@ -2,7 +2,6 @@ import torch
 from typing import Optional, Dict, Any, List, NamedTuple
 import functools
 import os
-import math
 from . import op
 from .config_deepgemm import gemm_deepgemm_masked_config
 from .config import get_deepgemm_groupgemm_w8a8_config
@@ -37,9 +36,6 @@ def round_up_to_next_power_of_2(x):
     x |= x >> 16
     return x + 1
 
-
-def ceil_div(a, b):
-    return (a + b - 1) // b
 
 
 @functools.lru_cache(maxsize=128)
@@ -139,41 +135,6 @@ def m_grouped_w4a8_gemm_nt_masked_hipc(a: tuple[torch.Tensor, torch.Tensor],
     return output
 
 
-def m_grouped_fp8_gemm_nt_masked_asm(a: tuple[torch.Tensor, torch.Tensor],
-                                  b: tuple[torch.Tensor, torch.Tensor],
-                                  d: torch.Tensor,
-                                  masked_m: torch.Tensor,
-                                  expected_m_per_group: int,
-                                  enable_overlap: bool = False,
-                                  signal: Optional[torch.Tensor] = None,
-                                  config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
-
-    size_k = a[0].shape[2]
-    size_n = b[1].shape[1]
-    mode = deepgemm_masked_config_i8fp8(expected_m_per_group, size_k)
-    threshold = ceil_div(size_n, gemm_deepgemm_masked_config.get_deepgemm_block_n(mode))
-    block_m = gemm_deepgemm_masked_config.get_deepgemm_block_m(mode)
-    input, a_scale = a
-    b_qweight, b_scale = b
-    output = d
-    op.m_grouped_marlin_fp8_gemm_nt_masked(input, b_qweight, output, a_scale, b_scale,
-                                        masked_m, expected_m_per_group, enable_overlap, signal, mode)
-    return block_m, threshold
-
-def m_grouped_fp8_gemm_nt_masked_impl(a: tuple[torch.Tensor, torch.Tensor],
-                                  b: tuple[torch.Tensor, torch.Tensor],
-                                  d: torch.Tensor,
-                                  masked_m: torch.Tensor,
-                                  expected_m_per_group: int,
-                                  mode) -> torch.Tensor:
-
-    input, a_scale = a
-    b_qweight, b_scale = b
-    output = d
-    op.m_grouped_marlin_fp8_gemm_nt_masked(input, b_qweight, output, a_scale, b_scale,
-                                        masked_m, expected_m_per_group, mode)
-    return output
-
 
 def m_grouped_w8a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                   b: tuple[torch.Tensor, torch.Tensor],
@@ -184,8 +145,12 @@ def m_grouped_w8a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
                                   *,
                                   enable_overlap: bool = False,
                                   signal: Optional[torch.Tensor] = None) -> torch.Tensor:
-    if config is not None and 'MODE' in config:
-        mode = config['MODE']
+    if enable_overlap:
+        raise RuntimeError("m_grouped_w8a8_gemm_nt_masked overlap mode has been removed")
+    if signal is not None:
+        raise RuntimeError("signal is only valid for the removed m_grouped_w8a8_gemm_nt_masked overlap mode")
+    if config is not None and "MODE" in config:
+        mode = config["MODE"]
     else:
         size_k = a[0].shape[2]
         mode = deepgemm_masked_config_i8fp8(expected_m_per_group, size_k)  # topk*(bs*ep16) / 256  -> bs / 2
@@ -193,7 +158,7 @@ def m_grouped_w8a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
     b_qweight, b_scale = b
     output = d
     op.m_grouped_marlin_w8a8_gemm_nt_masked(input, b_qweight, output, a_scale, b_scale,
-                                        masked_m, expected_m_per_group, mode, enable_overlap, signal)
+                                        masked_m, expected_m_per_group, mode)
     return output
 
 def m_grouped_w8a8_gemm_nt_masked_impl(a: tuple[torch.Tensor, torch.Tensor],
