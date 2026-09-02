@@ -286,7 +286,9 @@ def main():
 
     df = pd.DataFrame({'E':df_E, 'm':df_m,'n':df_n,'k':df_k,'expected_m':df_expected_m,'asm deepgemm latency(us)': deepgemm_asm_costs,'asm deepgemm TFlops':df_tflops,'asm deepgemm Bandwidth(GB/s)':df_bandwidth, 'status':df_status})
     df.to_csv(Path(__file__).parent / "test_deepgemm_masked_w8a8_fp8_tensor_wise.csv", index=False)
-        # 将 DataFrame 写入 Excel 文件
+    if any(status == "FAILED" for status in df_status):
+        raise AssertionError("FP8 masked tensor-wise has failed cases")
+    # 将 DataFrame 写入 Excel 文件
     excel_name="DeepGEMM_masked_groupgemm_fp8.xlsx"
     print(df)
     # df.to_excel(excel_name, index=False)

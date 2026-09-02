@@ -231,7 +231,9 @@ def main():
 
     df = pd.DataFrame({'E':df_E, 'm':df_m,'n':df_n,'k':df_k,'expected_m':df_expected_m,'hipc deepgemm latency(us)': deepgemm_hipc_costs,'hipc deepgemm TFlops':df_tflops,'hipc deepgemm Bandwidth(GB/s)':df_bandwidth, 'status':df_status})
     df.to_csv(Path(__file__).parent / "test_deepgemm_masked_w16a16_bf16.csv", index=False)
-        # 将 DataFrame 写入 Excel 文件
+    if any(status == "FAILED" for status in df_status):
+        raise AssertionError("BF16 masked HIPC has failed cases")
+    # 将 DataFrame 写入 Excel 文件
     # excel_name="DeepGEMM_masked_groupgemm_bf16.xlsx"
         
     # df.to_excel(excel_name, index=False)

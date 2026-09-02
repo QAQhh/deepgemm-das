@@ -314,6 +314,8 @@ def main() -> None:
                 rows.append(row)
                 pd.DataFrame(rows).to_csv(CSV_PATH, index=False)
     print(f"WFP4A16 contiguous results saved to {CSV_PATH}")
+    if ACC_CHECK and any(row.get("status") == "FAILED" for row in rows):
+        raise AssertionError("WFP4A16 contiguous has failed cases")
 
 
 if __name__ == "__main__":

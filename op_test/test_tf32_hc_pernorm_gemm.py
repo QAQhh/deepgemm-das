@@ -83,6 +83,11 @@ def main():
     pd.DataFrame([{"m": m, "n": n, "k": k, "num_splits": num_splits,
                    "s_max_diff": s_max_diff, "d_max_diff": d_max_diff}]).to_csv(
         Path(__file__).parent / "test_tf32_hc_pernorm_gemm.csv", index=False)
+    if s_max_diff >= 1e-5 or d_max_diff >= 1e-3:
+        raise AssertionError(
+            f"tf32_hc_pernorm_gemm precision failed: s_max_diff={s_max_diff:.10f}, "
+            f"d_max_diff={d_max_diff:.10f}"
+        )
     print()
 
 

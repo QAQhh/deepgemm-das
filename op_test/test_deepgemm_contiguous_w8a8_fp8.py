@@ -159,6 +159,9 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
                 rows.append(row)
                 pd.DataFrame(rows).to_csv(Path(__file__).parent / "test_deepgemm_contiguous_w8a8_fp8.csv", index=False)
 
+    if acc_check and any(row.get("status") == "FAILED" for row in rows):
+        raise AssertionError("FP8 contiguous has failed cases")
+
 
 if __name__ == "__main__":
     test_m_grouped_prefill_down_fp8_contiguous(acc_check=True)

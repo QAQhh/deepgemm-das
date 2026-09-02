@@ -258,6 +258,8 @@ def main():
         'status': df_status,
     })
     df.to_csv(Path(__file__).parent / "test_deepgemm_masked_w4a8.csv", index=False)
+    if any(status == "FAILED" for status in df_status):
+        raise AssertionError("W4A8 masked has failed cases")
     excel_name="DeepGEMM_masked_groupgemm_w4a8.xlsx"
 
     # df.to_excel(excel_name, index=False)
