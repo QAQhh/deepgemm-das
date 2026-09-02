@@ -277,11 +277,7 @@ def _resolve_group_archs(group: str, target_archs: List[str]) -> List[str]:
     allowed_archs = SOURCE_GROUP_ARCHS[group]
     if allowed_archs is None:
         return list(target_archs)
-    matched_archs = [arch for arch in target_archs if arch in allowed_archs]
-    if matched_archs:
-        return matched_archs
-    fallback_archs = [arch for arch in allowed_archs if _can_compile_rocm_arch(arch)]
-    return fallback_archs or list(target_archs)
+    return [arch for arch in target_archs if arch in allowed_archs]
 
 
 def _remember_source_group(source: str, group: str, archs: List[str]) -> None:
@@ -312,6 +308,8 @@ def _build_op_sources_and_archs(build_only_w8a16: bool, target_archs: List[str])
         if not group_sources:
             continue
         group_archs = _resolve_group_archs(group, target_archs)
+        if not group_archs:
+            continue
         _append_unique(op_files, group_sources)
         for source in group_sources:
             _remember_source_group(source, group, group_archs)
@@ -695,9 +693,13 @@ def get_extensions():
             group_sources = SOURCE_GROUPS[group]
             if not group_sources:
                 continue
+            group_archs = _resolve_group_archs(group, target_archs)
+            if not group_archs:
+                print(f'DeepGEMM source group {group}: skipped, sources={len(group_sources)}')
+                continue
             print(
                 f'DeepGEMM source group {group}: '
-                f'archs={_resolve_group_archs(group, target_archs)}, sources={len(group_sources)}'
+                f'archs={group_archs}, sources={len(group_sources)}'
             )
     extension = CUDAExtension
     rocm_home=_find_rocm_home()
