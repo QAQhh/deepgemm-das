@@ -5,7 +5,7 @@ import pandas as pd
 import random
 import triton
 from typing import Type
-from lmslim.layers.gemm.int8_utils import per_token_quant_int8
+from quant_utils import per_token_quant_int8
 from deepgemm import m_grouped_w4a8_gemm_nt_masked
 from deepgemm_marlin_quant import weight4bit_nt_kpack2_marlin2_qqq_from_packed   # pyright: ignore[reportMissingImports]
 
@@ -258,6 +258,8 @@ def main():
         'status': df_status,
     })
     df.to_csv(Path(__file__).parent / "test_deepgemm_masked_w4a8.csv", index=False)
+    if any(status == "FAILED" for status in df_status):
+        raise AssertionError("W4A8 masked has failed cases")
     excel_name="DeepGEMM_masked_groupgemm_w4a8.xlsx"
 
     # df.to_excel(excel_name, index=False)

@@ -777,6 +777,23 @@ void launch_wfp4a16_masked_prefill_gemm1_arch(
 #endif
 }
 
+template <typename T, int32_t PACK_SCALES, bool INTERLEAVE, bool DEQUANT_16BIT>
+void launch_wfp4a16_masked_prefill_gemm1_explicit(
+    const torch::Tensor& matrix_a,
+    const torch::Tensor& matrix_b,
+    const torch::Tensor& matrix_b_scale,
+    const torch::Tensor& actual_tokens,
+    torch::Tensor& matrix_c,
+    int64_t max_tokens,
+    int64_t experts,
+    const T* matrix_a_ptr,
+    T* matrix_c_ptr) {
+  launch_wfp4a16_masked_prefill_gemm1_kernel<
+      T, PACK_SCALES, INTERLEAVE, DEQUANT_16BIT>(
+      matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens,
+      experts, matrix_a_ptr, matrix_c_ptr);
+}
+
 template <typename T>
 void launch_wfp4a16_masked_optimized(
     const torch::Tensor& matrix_a,
@@ -809,6 +826,44 @@ void launch_wfp4a16_masked_optimized(
         experts, matrix_a_ptr, matrix_c_ptr);
   } else {
     launch_wfp4a16_masked_prefill_gemm1_arch<T, 8>(
+        matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens,
+        experts, matrix_a_ptr, matrix_c_ptr);
+  }
+}
+
+
+template <typename T, bool INTERLEAVE, bool DEQUANT_16BIT>
+void launch_wfp4a16_masked_optimized_explicit(
+    const torch::Tensor& matrix_a,
+    const torch::Tensor& matrix_b,
+    const torch::Tensor& matrix_b_scale,
+    const torch::Tensor& actual_tokens,
+    torch::Tensor& matrix_c,
+    int64_t max_tokens,
+    int64_t experts,
+    const T* matrix_a_ptr,
+    T* matrix_c_ptr) {
+  TORCH_CHECK(wfp4a16_optimized_supported(matrix_a.size(2)),
+              "AITER WFP4A16 prefill/gemm1 mode 514 requires K divisible by 64");
+  const int64_t size_k = matrix_a.size(2);
+  if (size_k == 192) {
+    launch_wfp4a16_masked_prefill_gemm1_explicit<T, 3, INTERLEAVE, DEQUANT_16BIT>(
+        matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens,
+        experts, matrix_a_ptr, matrix_c_ptr);
+  } else if (size_k == 256) {
+    launch_wfp4a16_masked_prefill_gemm1_explicit<T, 4, INTERLEAVE, DEQUANT_16BIT>(
+        matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens,
+        experts, matrix_a_ptr, matrix_c_ptr);
+  } else if (size_k == 384) {
+    launch_wfp4a16_masked_prefill_gemm1_explicit<T, 6, INTERLEAVE, DEQUANT_16BIT>(
+        matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens,
+        experts, matrix_a_ptr, matrix_c_ptr);
+  } else if (size_k == 768) {
+    launch_wfp4a16_masked_prefill_gemm1_explicit<T, 6, INTERLEAVE, DEQUANT_16BIT>(
+        matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens,
+        experts, matrix_a_ptr, matrix_c_ptr);
+  } else {
+    launch_wfp4a16_masked_prefill_gemm1_explicit<T, 8, INTERLEAVE, DEQUANT_16BIT>(
         matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens,
         experts, matrix_a_ptr, matrix_c_ptr);
   }

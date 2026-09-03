@@ -2,7 +2,7 @@ import random
 from typing import Type
 
 import torch
-from lmslim.layers.gemm.int8_utils import per_token_quant_int8
+from quant_utils import per_token_quant_int8
 
 seed = 0
 random.seed(seed)

@@ -1,5 +1,5 @@
 import torch
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Sequence, Union
 import glob
 import os
 import shutil
@@ -13,8 +13,86 @@ from pkg_resources import packaging  # type: ignore[attr-defined]
 from get_version import get_version, get_dtk_version
 
 dtk_version = get_dtk_version(ROCM_HOME)
-GFX936_CONTIG_SOURCE = './csrc/py_itfs_cu/m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu'
-GFX936_CONTIG_ARCHS = {'gfx936', 'gfx92a', 'gfx928'}
+COMMON_SOURCES = [
+    './csrc/common/deepgemm_ops.cpp',
+    './csrc/common/000_deep_gemm_torch_library_root.cu',
+]
+
+GFX936_GFX938_SHARED_SOURCES = [
+    './csrc/arch/gfx936_gfx938_shared/asm_m_grouped_w16a16_gemm_nt_contiguous.cu',
+    './csrc/arch/gfx936_gfx938_shared/asm_m_grouped_w8a8_gemm_nt_contiguous.cu',
+    './csrc/arch/gfx936_gfx938_shared/low_latency_grouped_gemm.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_fp8_gemm_nt_maksed_low_latency.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_bf16_gemm_nt_masked.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_bf16_gemm_nt_masked_hipc.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a16_nt_masked.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_contiguous_hipc.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked_hipc.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_w8a8_gemm_nt_masked.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_wfp4a16_nt_contiguous.cu',
+    './csrc/arch/gfx936_gfx938_shared/m_grouped_wfp4a16_nt_masked.cu',
+    './csrc/arch/gfx936_gfx938_shared/w8a16_linear.cu',
+]
+
+
+GFX936_SOURCES = [
+    './csrc/arch/gfx936/wfp4a16_contiguous_launch.cu',
+    './csrc/arch/gfx936/wfp4a16_masked_launch.cu',
+]
+
+
+GFX938_SOURCES = [
+    './csrc/arch/gfx938/asm_m_grouped_fp8_gemm_nt_contiguous.cu',
+    './csrc/arch/gfx938/einsum.cu',
+    './csrc/arch/gfx938/fp8_gemm.cu',
+    './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous.cu',
+    './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_optimized.cu',
+    './csrc/arch/gfx938/m_grouped_i8_gemm_nt_contiguous_optimized.cu',
+    './csrc/arch/gfx938/moe_w8a8_marlin_prefill_down_fp8.cu',
+    './csrc/arch/gfx938/tf32_hc_pernorm_gemm.cu',
+    './csrc/arch/gfx938/wfp4a16_contiguous_launch.cu',
+    './csrc/arch/gfx938/wfp4a16_masked_launch.cu',
+]
+
+GFX94X_SOURCES: List[str] = []
+
+SOURCE_SCAN_PATTERNS = [
+    './csrc/*.cpp',
+    './csrc/common/*.cpp',
+    './csrc/common/*.cu',
+    './csrc/arch/*/*.cpp',
+    './csrc/arch/*/*.cu',
+]
+
+SOURCE_GROUP_ORDER = [
+    'common',
+    'gfx936_gfx938_shared',
+    'gfx936',
+    'gfx938',
+    'gfx94x',
+]
+
+SOURCE_GROUPS: Dict[str, List[str]] = {
+    'common': COMMON_SOURCES,
+    'gfx936_gfx938_shared': GFX936_GFX938_SHARED_SOURCES,
+    'gfx936': GFX936_SOURCES,
+    'gfx938': GFX938_SOURCES,
+    'gfx94x': GFX94X_SOURCES,
+}
+
+SOURCE_GROUP_ARCHS: Dict[str, Optional[Sequence[str]]] = {
+    'common': None,
+    'gfx936_gfx938_shared': ('gfx936', 'gfx938'),
+    'gfx936': ('gfx936',),
+    'gfx938': ('gfx938',),
+    'gfx94x': ('gfx946',),
+}
+
+_SOURCE_ARCHS_BY_PATH: Dict[str, List[str]] = {}
+_SOURCE_GROUP_BY_PATH: Dict[str, str] = {}
+
 
 def _find_rocm_home() -> Optional[str]:
     rocm_home = os.environ.get('ROCM_HOME') or os.environ.get('ROCM_PATH')
@@ -53,15 +131,17 @@ def _current_rocm_arch() -> Optional[str]:
 
 def _default_rocm_archs() -> List[str]:
     dtk_ver = int(str(dtk_version)[:4])
+    supported_archs = ['gfx936']
+    if dtk_ver >= 2604:  # dtk>=2604 can support gfx938
+        supported_archs.append('gfx938')
     current_arch = _current_rocm_arch()
+    if current_arch == 'gfx92a':
+        print('Current ROCm arch is gfx92a; building DeepGEMM default target archs '
+              f'{supported_archs} instead.')
+        return supported_archs
     if current_arch:
         return [current_arch]
-    archs = ['gfx936']
-    if dtk_ver >= 2604:  # dtk>=2604 can support gfx938
-        archs.append('gfx938')
-    archs.append('gfx92a')
-    return archs
-
+    return supported_archs
 
 def _arch_probe_compiler() -> Optional[str]:
     rocm_home = ROCM_HOME or _find_rocm_home()
@@ -114,19 +194,157 @@ def _resolve_rocm_archs() -> List[str]:
     return archs
 
 
-def _builds_gfx936_contiguous(archs: List[str]) -> bool:
-    return any(arch in GFX936_CONTIG_ARCHS for arch in archs)
+def _normalize_source_path(path: str) -> str:
+    return os.path.normpath(path).replace(os.sep, '/')
+
+
+def _source_path_variants(path: str) -> List[str]:
+    abs_path = os.path.abspath(path)
+    variants = [_normalize_source_path(abs_path)]
+    root, ext = os.path.splitext(abs_path)
+    if ext == '.cu':
+        variants.append(_normalize_source_path(root + '.hip'))
+    elif ext == '.hip':
+        variants.append(_normalize_source_path(root + '.cu'))
+    return variants
+
+
+def _append_unique(target: List[str], values: Sequence[str]) -> None:
+    for value in values:
+        if value not in target:
+            target.append(value)
+
+
+def _validate_source_groups(build_only_w8a16: bool = False) -> None:
+    seen: Dict[str, str] = {}
+    duplicates = []
+    expected_sources = set()
+    for group in SOURCE_GROUP_ORDER:
+        for source in SOURCE_GROUPS[group]:
+            norm_source = _normalize_source_path(source)
+            if norm_source in seen:
+                duplicates.append(f'{norm_source} in {seen[norm_source]} and {group}')
+            seen[norm_source] = group
+            expected_sources.add(norm_source)
+
+    actual_sources = set(
+        _normalize_source_path(source)
+        for pattern in SOURCE_SCAN_PATTERNS
+        for source in glob.glob(pattern)
+    )
+
+    if build_only_w8a16:
+        expected_sources = {
+            _normalize_source_path('./csrc/common/deepgemm_ops.cpp'),
+            _normalize_source_path('./csrc/arch/gfx936_gfx938_shared/w8a16_linear.cu'),
+        }
+        actual_sources = expected_sources
+
+    missing_sources = sorted(actual_sources - expected_sources)
+    stale_sources = sorted(expected_sources - actual_sources)
+    if duplicates or missing_sources or stale_sources:
+        details = []
+        if duplicates:
+            details.append('duplicate sources: ' + ', '.join(duplicates))
+        if missing_sources:
+            details.append('unclassified sources: ' + ', '.join(missing_sources))
+        if stale_sources:
+            details.append('missing source files: ' + ', '.join(stale_sources))
+        raise RuntimeError('DeepGEMM source groups are out of sync; ' + '; '.join(details))
+
+
+def _active_kernel_archs() -> set:
+    active_archs = set()
+    for group in SOURCE_GROUP_ORDER:
+        if group == 'common' or not SOURCE_GROUPS[group]:
+            continue
+        allowed_archs = SOURCE_GROUP_ARCHS[group]
+        if allowed_archs is not None:
+            active_archs.update(allowed_archs)
+    return active_archs
+
+
+def _validate_requested_archs(target_archs: List[str]) -> None:
+    active_archs = _active_kernel_archs()
+    if not any(arch in active_archs for arch in target_archs):
+        raise RuntimeError(
+            f'DeepGEMM has no active kernel source group for target archs {target_archs}. '
+            'gfx94x/gfx946 is reserved but has no sources in this tree yet.'
+        )
+    if any(arch.startswith('gfx94') for arch in target_archs) and not GFX94X_SOURCES:
+        print('Warning: gfx94x/gfx946 target requested, but GFX94X_SOURCES is empty; no gfx946 kernels will be built.')
+
+
+def _resolve_group_archs(group: str, target_archs: List[str]) -> List[str]:
+    allowed_archs = SOURCE_GROUP_ARCHS[group]
+    if allowed_archs is None:
+        return list(target_archs)
+    return [arch for arch in target_archs if arch in allowed_archs]
+
+
+def _remember_source_group(source: str, group: str, archs: List[str]) -> None:
+    for variant in _source_path_variants(source):
+        _SOURCE_ARCHS_BY_PATH[variant] = list(archs)
+        _SOURCE_GROUP_BY_PATH[variant] = group
+
+
+def _build_op_sources_and_archs(build_only_w8a16: bool, target_archs: List[str]) -> List[str]:
+    global _SOURCE_ARCHS_BY_PATH, _SOURCE_GROUP_BY_PATH
+    _validate_source_groups(build_only_w8a16)
+    _SOURCE_ARCHS_BY_PATH = {}
+    _SOURCE_GROUP_BY_PATH = {}
+
+    if build_only_w8a16:
+        op_files = [
+            './csrc/arch/gfx936_gfx938_shared/w8a16_linear.cu',
+            './csrc/common/deepgemm_ops.cpp',
+        ]
+        for source in op_files:
+            _remember_source_group(source, 'build_only_w8a16', list(target_archs))
+        return op_files
+
+    _validate_requested_archs(target_archs)
+    op_files: List[str] = []
+    for group in SOURCE_GROUP_ORDER:
+        group_sources = SOURCE_GROUPS[group]
+        if not group_sources:
+            continue
+        group_archs = _resolve_group_archs(group, target_archs)
+        if not group_archs:
+            continue
+        _append_unique(op_files, group_sources)
+        for source in group_sources:
+            _remember_source_group(source, group, group_archs)
+    return op_files
+
+
+def _get_source_archs(path: str) -> List[str]:
+    for variant in _source_path_variants(path):
+        if variant in _SOURCE_ARCHS_BY_PATH:
+            return _SOURCE_ARCHS_BY_PATH[variant]
+    return _resolve_rocm_archs()
+
+
+def _get_source_group(path: str) -> str:
+    for variant in _source_path_variants(path):
+        if variant in _SOURCE_GROUP_BY_PATH:
+            return _SOURCE_GROUP_BY_PATH[variant]
+    return 'default'
+
+
+def _get_rocm_arch_flags_for_archs(archs: Sequence[str], cflags: Optional[List[str]] = None) -> List[str]:
+    if cflags is not None:
+        for flag in cflags:
+            if 'amdgpu-target' in flag or 'offload-arch' in flag:
+                return ['-fno-gpu-rdc', '--gpu-max-threads-per-block=1024']
+    flags = ['--offload-arch=%s' % arch for arch in archs]
+    flags += ['-fno-gpu-rdc']
+    flags += ['--gpu-max-threads-per-block=1024']
+    return flags
 
 
 def _get_rocm_arch_flags(cflags: Optional[List[str]] = None) -> List[str]:
-    if cflags is not None:
-        for flag in cflags:
-            if 'amdgpu-target' in flag:
-                return ['-fno-gpu-rdc']
-    flags = ['--offload-arch=%s' % arch for arch in _resolve_rocm_archs()]
-    flags += ['-fno-gpu-rdc']
-    flags +=['--gpu-max-threads-per-block=1024']
-    return flags
+    return _get_rocm_arch_flags_for_archs(_resolve_rocm_archs(), cflags)
 
 def _get_rocm_arch_flags_marlin(cflags: Optional[List[str]] = None) -> List[str]:
     flags = ['--offload-arch=%s' % arch for arch in _resolve_rocm_archs()]
@@ -188,7 +406,8 @@ def _find_hip_compiler() -> str:
     return _join_rocm_home('bin', 'hipcc')
 
 def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, sources,
-                      objects, ldflags, library_target, with_cuda) -> None:
+                      objects, ldflags, library_target, with_cuda,
+                      cuda_arch_flags_by_source: Optional[Dict[str, List[str]]] = None) -> None:
     def sanitize_flags(flags):
         if flags is None:
             return []
@@ -199,6 +418,10 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
     post_cflags = sanitize_flags(post_cflags)
     cuda_cflags = sanitize_flags(cuda_cflags)
     cuda_post_cflags = sanitize_flags(cuda_post_cflags)
+    cuda_arch_flags_by_source = {
+        _normalize_source_path(source): sanitize_flags(flags)
+        for source, flags in (cuda_arch_flags_by_source or {}).items()
+    }
     ldflags = sanitize_flags(ldflags)
     assert len(sources) == len(objects)
     assert len(sources) > 0
@@ -229,14 +452,20 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
             cuda_compile_rule.append('  depfile = $out.d')
             cuda_compile_rule.append('  deps = gcc')
         cuda_compile_rule.append(
-            f'  command = $nvcc {nvcc_gendeps} $cuda_cflags -c $in -o $out $cuda_post_cflags')
+            f'  command = $nvcc {nvcc_gendeps} $cuda_cflags -c $in -o $out $cuda_post_cflags $cuda_arch_flags')
     build = []
     for source_file, object_file in zip(sources, objects):
-        is_cuda_source = _is_cuda_file(source_file) and with_cuda
+        source_file_abs = source_file
+        is_cuda_source = _is_cuda_file(source_file_abs) and with_cuda
         rule = 'cuda_compile' if is_cuda_source else 'compile'
-        source_file = source_file.replace(" ", "$ ")
+        source_file = source_file_abs.replace(" ", "$ ")
         object_file = object_file.replace(" ", "$ ")
         build.append(f'build {object_file}: {rule} {source_file}')
+        if is_cuda_source:
+            norm_source = _normalize_source_path(source_file_abs)
+            arch_flags = cuda_arch_flags_by_source.get(norm_source, [])
+            build.append(f'  cuda_arch_flags = {" ".join(arch_flags)}')
+            build.append(f'  source_group = {_get_source_group(source_file_abs)}')
     if library_target is not None:
         link_rule = ['rule link']
         link_rule.append('  command = $cxx $in $ldflags -o $out')
@@ -284,7 +513,8 @@ def _run_ninja_build(build_directory: str, verbose: bool, error_prefix: str) -> 
 
 def _write_ninja_file_and_compile_objects(sources: List[str], objects, cflags, post_cflags, cuda_cflags,
                                           cuda_post_cflags, build_directory: str, verbose: bool,
-                                          with_cuda: Optional[bool]) -> None:
+                                          with_cuda: Optional[bool],
+                                          cuda_arch_flags_by_source: Optional[Dict[str, List[str]]] = None) -> None:
     verify_ninja_availability()
     compiler = os.environ.get('CXX', 'c++')
     if with_cuda is None:
@@ -294,7 +524,8 @@ def _write_ninja_file_and_compile_objects(sources: List[str], objects, cflags, p
         print(f'Emitting ninja build file {build_file_path}...')
     _write_ninja_file(path=build_file_path, cflags=cflags, post_cflags=post_cflags, cuda_cflags=cuda_cflags,
                       cuda_post_cflags=cuda_post_cflags, sources=sources, objects=objects, ldflags=None,
-                      library_target=None, with_cuda=with_cuda)
+                      library_target=None, with_cuda=with_cuda,
+                      cuda_arch_flags_by_source=cuda_arch_flags_by_source)
     if verbose:
         print('Compiling objects...')
     _run_ninja_build(
@@ -388,15 +619,27 @@ class BuildReleaseExtension(BuildExtension):
                 append_std17_if_no_std_present(post_cflags)
                 
                 cuda_post_cflags = None
+                cuda_arch_flags_by_source = None
                 if with_cuda:
                     if isinstance(extra_postargs, dict):
                         cuda_post_cflags = extra_postargs['nvcc']
                     else:
                         cuda_post_cflags = list(extra_postargs)
                     if IS_HIP_EXTENSION:
-                        cuda_post_cflags = cuda_post_cflags + _get_rocm_arch_flags(cuda_post_cflags)
                         cuda_post_cflags = COMMON_HIP_FLAGS + COMMON_HIPCC_FLAGS + cuda_post_cflags
                     append_std17_if_no_std_present(cuda_post_cflags)
+                    if IS_HIP_EXTENSION:
+                        cuda_arch_flags_by_source = {}
+                        for source in other_sources:
+                            if not _is_cuda_file(source):
+                                continue
+                            source_archs = _get_source_archs(source)
+                            arch_flags = [
+                                shlex.quote(flag)
+                                for flag in _get_rocm_arch_flags_for_archs(source_archs, cuda_post_cflags)
+                            ]
+                            for variant in _source_path_variants(source):
+                                cuda_arch_flags_by_source[variant] = arch_flags
                     cuda_cflags = [shlex.quote(f) for f in common_cflags]
                     cuda_post_cflags = [shlex.quote(f) for f in cuda_post_cflags]
                 
@@ -409,7 +652,8 @@ class BuildReleaseExtension(BuildExtension):
                     cuda_post_cflags=cuda_post_cflags if with_cuda else None,
                     build_directory=output_dir,
                     verbose=True,
-                    with_cuda=with_cuda
+                    with_cuda=with_cuda,
+                    cuda_arch_flags_by_source=cuda_arch_flags_by_source
                 )
             
             # 返回所有目标文件
@@ -434,6 +678,17 @@ def get_extensions():
         define_macros.append(("DEEPGEMM_BUILD_ONLY_W8A16", "1"))
 
     target_archs = _resolve_rocm_archs()
+    enabled_archs = set(target_archs) if build_only_w8a16 else set()
+    if not build_only_w8a16:
+        for group in SOURCE_GROUP_ORDER:
+            if SOURCE_GROUPS[group]:
+                enabled_archs.update(_resolve_group_archs(group, target_archs))
+    if "gfx936" in enabled_archs:
+        define_macros.append(("DEEPGEMM_ENABLE_GFX936", "1"))
+    if "gfx938" in enabled_archs:
+        define_macros.append(("DEEPGEMM_ENABLE_GFX938", "1"))
+    if any(arch.startswith("gfx94") for arch in enabled_archs):
+        define_macros.append(("DEEPGEMM_ENABLE_GFX94X", "1"))
     # 全局默认编译选项（移除链接选项，链接选项应该在 extra_link_args 中）
     extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w', '-mllvm', '-support-768-vgprs=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
     if torch_version_over110():
@@ -442,16 +697,23 @@ def get_extensions():
     # 链接选项
     extra_link_args = ['-ldl', '-lrocblas', '-lhipblaslt', '-lhipblas']
     
+    op_files = _build_op_sources_and_archs(build_only_w8a16, target_archs)
+    print(f'DeepGEMM target ROCm archs: {target_archs}')
     if build_only_w8a16:
-        op_files = [
-            './csrc/py_itfs_cu/w8a16_linear.cu',
-            './csrc/deepgemm_ops.cpp',
-        ]
+        print(f'DeepGEMM source group build_only_w8a16: archs={target_archs}, sources={len(op_files)}')
     else:
-        op_files = glob.glob('./csrc/py_itfs_cu/*.cu') + glob.glob('./csrc/*.cpp')
-        if not _builds_gfx936_contiguous(target_archs):
-            print(f"Skipping {GFX936_CONTIG_SOURCE}: target archs {target_archs} do not need the gfx936 contiguous kernel.")
-            op_files = [path for path in op_files if path != GFX936_CONTIG_SOURCE]
+        for group in SOURCE_GROUP_ORDER:
+            group_sources = SOURCE_GROUPS[group]
+            if not group_sources:
+                continue
+            group_archs = _resolve_group_archs(group, target_archs)
+            if not group_archs:
+                print(f'DeepGEMM source group {group}: skipped, sources={len(group_sources)}')
+                continue
+            print(
+                f'DeepGEMM source group {group}: '
+                f'archs={group_archs}, sources={len(group_sources)}'
+            )
     extension = CUDAExtension
     rocm_home=_find_rocm_home()
     include_dirs.append(rocm_home+'/hiprand/include')
@@ -460,6 +722,7 @@ def get_extensions():
     include_dirs.append(os.path.abspath('./3rdparty/hipblaslt-install/include'))
     include_dirs.append(rocm_home+'/hipblas/include')
     include_dirs.append(os.path.abspath('./csrc/include/'))
+    include_dirs.append(os.path.abspath('./csrc/arch/gfx936_gfx938_shared/include/'))
     
     # 添加库目录
     library_dirs.append(os.path.abspath('./3rdparty/hipblaslt-install/include'))
