@@ -131,15 +131,17 @@ def _current_rocm_arch() -> Optional[str]:
 
 def _default_rocm_archs() -> List[str]:
     dtk_ver = int(str(dtk_version)[:4])
+    supported_archs = ['gfx936']
+    if dtk_ver >= 2604:  # dtk>=2604 can support gfx938
+        supported_archs.append('gfx938')
     current_arch = _current_rocm_arch()
+    if current_arch == 'gfx92a':
+        print('Current ROCm arch is gfx92a; building DeepGEMM default target archs '
+              f'{supported_archs} instead.')
+        return supported_archs
     if current_arch:
         return [current_arch]
-    archs = ['gfx936']
-    if dtk_ver >= 2604:  # dtk>=2604 can support gfx938
-        archs.append('gfx938')
-    archs.append('gfx92a')
-    return archs
-
+    return supported_archs
 
 def _arch_probe_compiler() -> Optional[str]:
     rocm_home = ROCM_HOME or _find_rocm_home()
@@ -676,6 +678,17 @@ def get_extensions():
         define_macros.append(("DEEPGEMM_BUILD_ONLY_W8A16", "1"))
 
     target_archs = _resolve_rocm_archs()
+    enabled_archs = set(target_archs) if build_only_w8a16 else set()
+    if not build_only_w8a16:
+        for group in SOURCE_GROUP_ORDER:
+            if SOURCE_GROUPS[group]:
+                enabled_archs.update(_resolve_group_archs(group, target_archs))
+    if "gfx936" in enabled_archs:
+        define_macros.append(("DEEPGEMM_ENABLE_GFX936", "1"))
+    if "gfx938" in enabled_archs:
+        define_macros.append(("DEEPGEMM_ENABLE_GFX938", "1"))
+    if any(arch.startswith("gfx94") for arch in enabled_archs):
+        define_macros.append(("DEEPGEMM_ENABLE_GFX94X", "1"))
     # 全局默认编译选项（移除链接选项，链接选项应该在 extra_link_args 中）
     extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w', '-mllvm', '-support-768-vgprs=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
     if torch_version_over110():
