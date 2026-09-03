@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 
 import torch
-from lmslim.layers.gemm.int8_utils import per_token_quant_int8
+from quant_utils import per_token_quant_int8
 
 from deepgemm import (
     m_grouped_w8a8_gemm_nt_compact_masked,

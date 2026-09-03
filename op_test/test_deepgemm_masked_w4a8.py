@@ -5,7 +5,7 @@ import pandas as pd
 import random
 import triton
 from typing import Type
-from lmslim.layers.gemm.int8_utils import per_token_quant_int8
+from quant_utils import per_token_quant_int8
 from deepgemm import m_grouped_w4a8_gemm_nt_masked
 from deepgemm_marlin_quant import weight4bit_nt_kpack2_marlin2_qqq_from_packed   # pyright: ignore[reportMissingImports]
 
