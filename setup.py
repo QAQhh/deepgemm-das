@@ -56,14 +56,18 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/wfp4a16_masked_launch.cu',
 ]
 
-GFX94X_SOURCES: List[str] = []
+GFX946_SOURCES: List[str] = [
+    './csrc/arch/gfx946/w8a8_fp8/ops/w8a8_fp8_contiguous_op.cu',
+    './csrc/arch/gfx946/w8a8_fp8/ops/w8a8_fp8_masked_op.cu',
+    './csrc/arch/gfx946/w8a8_fp8/masked/kernels/w8a8_fp8_masked_kernel.cu',
+]
 
 SOURCE_SCAN_PATTERNS = [
     './csrc/*.cpp',
     './csrc/common/*.cpp',
     './csrc/common/*.cu',
-    './csrc/arch/*/*.cpp',
-    './csrc/arch/*/*.cu',
+    './csrc/arch/**/*.cpp',
+    './csrc/arch/**/*.cu',
 ]
 
 SOURCE_GROUP_ORDER = [
@@ -71,7 +75,7 @@ SOURCE_GROUP_ORDER = [
     'gfx936_gfx938_shared',
     'gfx936',
     'gfx938',
-    'gfx94x',
+    'gfx946',
 ]
 
 SOURCE_GROUPS: Dict[str, List[str]] = {
@@ -79,7 +83,7 @@ SOURCE_GROUPS: Dict[str, List[str]] = {
     'gfx936_gfx938_shared': GFX936_GFX938_SHARED_SOURCES,
     'gfx936': GFX936_SOURCES,
     'gfx938': GFX938_SOURCES,
-    'gfx94x': GFX94X_SOURCES,
+    'gfx946': GFX946_SOURCES,
 }
 
 SOURCE_GROUP_ARCHS: Dict[str, Optional[Sequence[str]]] = {
@@ -87,7 +91,7 @@ SOURCE_GROUP_ARCHS: Dict[str, Optional[Sequence[str]]] = {
     'gfx936_gfx938_shared': ('gfx936', 'gfx938'),
     'gfx936': ('gfx936',),
     'gfx938': ('gfx938',),
-    'gfx94x': ('gfx946',),
+    'gfx946': ('gfx946',),
 }
 
 _SOURCE_ARCHS_BY_PATH: Dict[str, List[str]] = {}
@@ -230,7 +234,7 @@ def _validate_source_groups(build_only_w8a16: bool = False) -> None:
     actual_sources = set(
         _normalize_source_path(source)
         for pattern in SOURCE_SCAN_PATTERNS
-        for source in glob.glob(pattern)
+        for source in glob.glob(pattern, recursive=True)
     )
 
     if build_only_w8a16:
@@ -269,10 +273,10 @@ def _validate_requested_archs(target_archs: List[str]) -> None:
     if not any(arch in active_archs for arch in target_archs):
         raise RuntimeError(
             f'DeepGEMM has no active kernel source group for target archs {target_archs}. '
-            'gfx94x/gfx946 is reserved but has no sources in this tree yet.'
+            'gfx946 is reserved but has no sources in this tree yet.'
         )
-    if any(arch.startswith('gfx94') for arch in target_archs) and not GFX94X_SOURCES:
-        print('Warning: gfx94x/gfx946 target requested, but GFX94X_SOURCES is empty; no gfx946 kernels will be built.')
+    if 'gfx946' in target_archs and not GFX946_SOURCES:
+        print('Warning: gfx946 target requested, but GFX946_SOURCES is empty; no gfx946 kernels will be built.')
 
 
 def _resolve_group_archs(group: str, target_archs: List[str]) -> List[str]:
@@ -687,8 +691,8 @@ def get_extensions():
         define_macros.append(("DEEPGEMM_ENABLE_GFX936", "1"))
     if "gfx938" in enabled_archs:
         define_macros.append(("DEEPGEMM_ENABLE_GFX938", "1"))
-    if any(arch.startswith("gfx94") for arch in enabled_archs):
-        define_macros.append(("DEEPGEMM_ENABLE_GFX94X", "1"))
+    if "gfx946" in enabled_archs:
+        define_macros.append(("DEEPGEMM_ENABLE_GFX946", "1"))
     # 全局默认编译选项（移除链接选项，链接选项应该在 extra_link_args 中）
     extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w', '-mllvm', '-support-768-vgprs=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
     if torch_version_over110():
