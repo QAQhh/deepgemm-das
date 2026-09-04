@@ -22,9 +22,9 @@
 #ifndef DEEPGEMM_ENABLE_GFX938
 namespace deepgemm {
 namespace {
-[[noreturn]] void unsupported_gfx938_only_op(const char* op_name) {
+[[noreturn]] void unsupported_unbuilt_op(const char* op_name) {
     TORCH_CHECK(false, op_name, " was not built for this DeepGEMM extension; "
-                       "rebuild with PYTORCH_ROCM_ARCH including gfx938");
+                       "rebuild with PYTORCH_ROCM_ARCH including the matching source group");
 }
 }  // namespace
 
@@ -45,7 +45,7 @@ void fp8_gemm(
     (void)mat_a; (void)mat_b; (void)scale_a; (void)scale_b; (void)output;
     (void)m; (void)n; (void)k; (void)batch; (void)transpose_flag;
     (void)alpha; (void)beta; (void)bias;
-    unsupported_gfx938_only_op("fp8_gemm");
+    unsupported_unbuilt_op("fp8_gemm");
 }
 
 torch::Tensor m_grouped_fp8_gemm_nt_contiguous(
@@ -58,7 +58,7 @@ torch::Tensor m_grouped_fp8_gemm_nt_contiguous(
     int mode) {
     (void)input; (void)b_qweight; (void)output; (void)a_scale;
     (void)b_scale; (void)m_indices; (void)mode;
-    unsupported_gfx938_only_op("m_grouped_fp8_gemm_nt_contiguous");
+    unsupported_unbuilt_op("m_grouped_fp8_gemm_nt_contiguous");
 }
 
 void tf32_hc_pernorm_gemm(
@@ -68,7 +68,7 @@ void tf32_hc_pernorm_gemm(
     const torch::Tensor& sqr_sum,
     const std::optional<int>& num_splits) {
     (void)A; (void)B; (void)D; (void)sqr_sum; (void)num_splits;
-    unsupported_gfx938_only_op("tf32_hc_pernorm_gemm");
+    unsupported_unbuilt_op("tf32_hc_pernorm_gemm");
 }
 
 namespace einsum {
@@ -79,7 +79,7 @@ void einsum(
     const torch::Tensor& d,
     const std::optional<torch::Tensor>& c) {
     (void)expr; (void)a; (void)b; (void)d; (void)c;
-    unsupported_gfx938_only_op("einsum");
+    unsupported_unbuilt_op("einsum");
 }
 
 void fp8_einsum(
@@ -90,9 +90,170 @@ void fp8_einsum(
     const std::optional<torch::Tensor>& c,
     const std::tuple<int, int, int>& recipe) {
     (void)expr; (void)a; (void)b; (void)d; (void)c; (void)recipe;
-    unsupported_gfx938_only_op("fp8_einsum");
+    unsupported_unbuilt_op("fp8_einsum");
 }
 }  // namespace einsum
+}  // namespace deepgemm
+#endif
+
+
+#if !defined(DEEPGEMM_BUILD_ONLY_W8A16) && defined(DEEPGEMM_ENABLE_GFX946) && !defined(DEEPGEMM_ENABLE_GFX936) && !defined(DEEPGEMM_ENABLE_GFX938)
+namespace deepgemm {
+
+// Keeps pybind importable while gfx946 kernels are migrated one family at a time.
+torch::Tensor m_grouped_w8a8_gemm_nt_nopad_contiguous(
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor) {
+    unsupported_unbuilt_op("m_grouped_w8a8_gemm_nt_nopad_contiguous");
+}
+
+torch::Tensor m_grouped_w8a8_gemm_nt_contiguous(
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    int) {
+    unsupported_unbuilt_op("m_grouped_w8a8_gemm_nt_contiguous");
+}
+
+torch::Tensor m_grouped_w16a16_gemm_nt_contiguous(
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    int) {
+    unsupported_unbuilt_op("m_grouped_w16a16_gemm_nt_contiguous");
+}
+
+torch::Tensor m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc(
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    int) {
+    unsupported_unbuilt_op("m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc");
+}
+
+torch::Tensor m_grouped_marlin_w8a8_gemm_nt_compact_masked(
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    int) {
+    unsupported_unbuilt_op("m_grouped_marlin_w8a8_gemm_nt_compact_masked");
+}
+
+torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked(
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    int,
+    int) {
+    unsupported_unbuilt_op("m_grouped_marlin_w4a8_gemm_nt_masked");
+}
+
+torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    int,
+    int) {
+    unsupported_unbuilt_op("m_grouped_marlin_w4a8_gemm_nt_masked_hipc");
+}
+
+torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    int,
+    int) {
+    unsupported_unbuilt_op("m_grouped_marlin_w8a8_gemm_nt_masked");
+}
+
+torch::Tensor m_grouped_bf16_gemm_nt_masked(
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    int,
+    int) {
+    unsupported_unbuilt_op("m_grouped_bf16_gemm_nt_masked");
+}
+
+torch::Tensor m_grouped_bf16_gemm_nt_masked_hipc(
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    int,
+    int) {
+    unsupported_unbuilt_op("m_grouped_bf16_gemm_nt_masked_hipc");
+}
+
+torch::Tensor w8a16_linear(
+    const torch::Tensor&,
+    const torch::Tensor&,
+    const torch::Tensor&,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int) {
+    unsupported_unbuilt_op("w8a16_linear");
+}
+
+torch::Tensor w8a16_linear_bias(
+    const torch::Tensor&,
+    const torch::Tensor&,
+    const torch::Tensor&,
+    const torch::Tensor&,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int) {
+    unsupported_unbuilt_op("w8a16_linear_bias");
+}
+
+torch::Tensor w8a16_dequant_weight(
+    const torch::Tensor&,
+    const torch::Tensor&) {
+    unsupported_unbuilt_op("w8a16_dequant_weight");
+}
+
+torch::Tensor w8a16_dequant_weight_bf16(
+    const torch::Tensor&,
+    const torch::Tensor&) {
+    unsupported_unbuilt_op("w8a16_dequant_weight_bf16");
+}
+
 }  // namespace deepgemm
 #endif
 
