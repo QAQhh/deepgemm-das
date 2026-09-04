@@ -131,6 +131,38 @@ gemm_w8a16_int8_kernel(
         }
     }
 
+    if constexpr (!MARLIN_LAYOUT && NPerWarp == 32) {
+        if ((N == 12288 || N == 9216) && K == 2048) {
+            // A/C target shapes are full N tiles; keep the LDS transpose for
+            // coalesced half4 stores and skip tail predicates in the epilogue.
+            if (warp_idx == 0 && row_valid) {
+                #pragma unroll
+                for (int nn = 0; nn < NLoop; nn++) {
+                    const int base = nn * NSizePerWarp * lds_M;
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        const int n_col = block_n + nn * NSizePerWarp + i * 4 + col_id;
+                        out_smem_w16[base + row_id * NSizePerWarp + i * 4 + col_id] =
+                            float_to_w16<Element>(d_vec[nn][i] * static_cast<float>(scale[n_col]));
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (row_valid) {
+                for (int nn = warp_idx; nn < NLoop; nn += NUM_K_WARPS) {
+                    const int smem_off = nn * NSizePerWarp * lds_M
+                                         + row_id * NSizePerWarp + col_id * 4;
+                    const int out_off  = row_id * N
+                                         + nn * NSizePerWarp + col_id * 4;
+                    *reinterpret_cast<w16_vec4_t<Element>*>(d + out_off) =
+                        *reinterpret_cast<w16_vec4_t<Element>*>(out_smem_w16 + smem_off);
+                }
+            }
+            return;
+        }
+    }
+
     // warp 0 converts fp32 accumulators → fp16 into LDS
     if (warp_idx == 0 && row_valid) {
         #pragma unroll
@@ -690,6 +722,130 @@ gemm_w8a16_int8_splitk_kernel(
                 }
             }
             __syncthreads();
+        }
+    }
+
+    if constexpr (!MARLIN_LAYOUT && NPerWarp == 32) {
+        if (gridDim.x == 1 && N == 2048 && K == 4096 && SplitKBatch <= 8
+            && (size_t)SplitKBatch * BlockM * N * sizeof(float) <= 100000000ull) {
+            constexpr size_t split_stride = (size_t)BlockM * 2048;
+            float* partial_ws = splitk_ws + (size_t)bidz * split_stride;
+            if (warp_idx == 0 && row_valid) {
+                #pragma unroll
+                for (int nn = 0; nn < NLoop; nn++) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        partial_ws[nn * NSizePerWarp + i * 4 + col_id + row_id * 2048] = d_vec[nn][i];
+                    }
+                }
+            }
+
+            if (warp_idx == 0) __threadfence();
+
+            int order = -1;
+            if (warp_idx == 0 && tid == 0)
+                order = atomicAdd(semaphores + bwid, 1);
+            order = __shfl(order, 0);
+
+            if (order == SplitKBatch - 1) {
+                if (tid == 0) semaphores[bwid] = 0;
+                const int total = M * 32;
+                for (int i = tid * 4; i < total; i += 4 * 64 * NUM_K_WARPS) {
+                    const int local_n = i & 31;
+                    const int off = (i >> 5) * 2048 + local_n;
+                    float4_t fval = {0.f, 0.f, 0.f, 0.f};
+                    if (SplitKBatch == 4) {
+                        #pragma unroll
+                        for (int sk = 0; sk < 4; sk++) {
+                            float4_t part = *(float4_t*)(splitk_ws + (size_t)sk * split_stride + off);
+                            #pragma unroll
+                            for (int ii = 0; ii < 4; ii++) fval[ii] += part[ii];
+                        }
+                    } else if (SplitKBatch == 8) {
+                        #pragma unroll
+                        for (int sk = 0; sk < 8; sk++) {
+                            float4_t part = *(float4_t*)(splitk_ws + (size_t)sk * split_stride + off);
+                            #pragma unroll
+                            for (int ii = 0; ii < 4; ii++) fval[ii] += part[ii];
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int sk = 0; sk < 8; sk++) {
+                            if (sk < SplitKBatch) {
+                                float4_t part = *(float4_t*)(splitk_ws + (size_t)sk * split_stride + off);
+                                #pragma unroll
+                                for (int ii = 0; ii < 4; ii++) fval[ii] += part[ii];
+                            }
+                        }
+                    }
+                    w16_vec4_t<Element> hval;
+                    Element* hval_elem = reinterpret_cast<Element*>(&hval);
+                    #pragma unroll
+                    for (int ii = 0; ii < 4; ii++) {
+                        const int n_col = block_n + local_n + ii;
+                        const float sc = static_cast<float>(scale[n_col]);
+                        hval_elem[ii] = float_to_w16<Element>(fval[ii] * sc);
+                    }
+                    *reinterpret_cast<w16_vec4_t<Element>*>(d + off) = hval;
+                }
+            }
+            return;
+        }
+    } else if constexpr (!MARLIN_LAYOUT) {
+        if (gridDim.x == 1 && N == 2048 && K == 4096 && SplitKBatch <= 8
+            && (size_t)SplitKBatch * BlockM * N * sizeof(float) <= 100000000ull) {
+            const size_t split_stride = (size_t)BlockM * N;
+            float* partial_ws = splitk_ws + (size_t)bidz * split_stride;
+            if (n_active && warp_idx == 0 && row_valid) {
+                #pragma unroll
+                for (int nn = 0; nn < NLoop; nn++) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        if (nn * NSizePerWarp + col_id * 4 + i < N_len) {
+                            partial_ws[nn * NSizePerWarp + i * 4 + col_id + row_id * N] = d_vec[nn][i];
+                        }
+                    }
+                }
+            }
+
+            if (warp_idx == 0) __threadfence();
+            __syncthreads();
+
+            if (n_active) {
+                int order = -1;
+                if (warp_idx == 0 && tid == 0)
+                    order = atomicAdd(semaphores + bwid, 1);
+                order = __shfl(order, 0);
+
+                if (order == SplitKBatch - 1) {
+                    if (tid == 0) semaphores[bwid] = 0;
+                    const int total = M * NPerWarp;
+                    for (int i = tid * 4; i < total; i += 4 * 64 * NUM_K_WARPS) {
+                        if (i % NPerWarp < N_len) {
+                            const int off = (i / NPerWarp) * N + (i % NPerWarp);
+                            float4_t fval = {0.f, 0.f, 0.f, 0.f};
+                            #pragma unroll
+                            for (int sk = 0; sk < 8; sk++) {
+                                if (sk < SplitKBatch) {
+                                    float4_t part = *(float4_t*)(splitk_ws + (size_t)sk * split_stride + off);
+                                    #pragma unroll
+                                    for (int ii = 0; ii < 4; ii++) fval[ii] += part[ii];
+                                }
+                            }
+                            w16_vec4_t<Element> hval;
+                            Element* hval_elem = reinterpret_cast<Element*>(&hval);
+                            #pragma unroll
+                            for (int ii = 0; ii < 4; ii++) {
+                                const int n_col = block_n + (i % NPerWarp) + ii;
+                                const float sc = (n_col < N) ? static_cast<float>(scale[n_col]) : 1.0f;
+                                hval_elem[ii] = float_to_w16<Element>(fval[ii] * sc);
+                            }
+                            *reinterpret_cast<w16_vec4_t<Element>*>(d + off) = hval;
+                        }
+                    }
+                }
+            }
+            return;
         }
     }
 

@@ -171,7 +171,118 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
             "KERNEL_TYPE": 0,
         }
     )
-    if size_n <= 2048 and size_k >= 4096 and 10 <= size_m <= 16:
+    if size_n == 2048 and size_k == 4096 and size_m <= 16:
+        # Keep the small-M hot path on the native W8A16 kernel.  The previous
+        # splitK=8 default over-parallelized K and paid extra reduction cost.
+        if size_m == 1:
+            config.update(
+                {
+                    "NUM_K_WARPS": 4,
+                    "N_PER_WARP": 32,
+                    "K_PER_WARP": 64,
+                    "NUM_N_WARPS": 2,
+                    "SPLITK": 4,
+                    "BLOCK_M": 16,
+                    "KERNEL_TYPE": 0,
+                }
+            )
+        elif size_m == 2:
+            config.update(
+                {
+                    "NUM_K_WARPS": 2,
+                    "N_PER_WARP": 32,
+                    "K_PER_WARP": 256,
+                    "NUM_N_WARPS": 2,
+                    "SPLITK": 4,
+                    "BLOCK_M": 16,
+                    "KERNEL_TYPE": 0,
+                }
+            )
+        elif size_m <= 8:
+            config.update(
+                {
+                    "NUM_K_WARPS": 2,
+                    "N_PER_WARP": 32,
+                    "K_PER_WARP": 64,
+                    "NUM_N_WARPS": 2,
+                    "SPLITK": 4,
+                    "BLOCK_M": 16,
+                    "KERNEL_TYPE": 0,
+                }
+            )
+        else:
+            config.update(
+                {
+                    "NUM_K_WARPS": 1,
+                    "N_PER_WARP": 32,
+                    "K_PER_WARP": 128,
+                    "NUM_N_WARPS": 4,
+                    "SPLITK": 8,
+                    "BLOCK_M": 16,
+                    "KERNEL_TYPE": 0,
+                }
+            )
+    elif size_n == 12288 and size_k == 2048 and size_m <= 4:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 128,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 12288 and size_k == 2048 and 5 <= size_m <= 16:
+        config.update(
+            {
+                "NUM_K_WARPS": 1,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 128,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 9216 and size_k == 2048 and 2 <= size_m <= 8:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 256,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 9216 and size_k == 2048 and size_m == 9:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 256,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 9216 and size_k == 2048 and 10 <= size_m <= 16:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 64,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n <= 2048 and size_k >= 4096 and 10 <= size_m <= 16:
         config["KERNEL_TYPE"] = 2
     elif size_n > 2048 and size_k <= 2048 and size_m == 1:
         config.update(
@@ -314,7 +425,7 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
         or (size_m >= 256 and size_n > 2048 and size_k <= 2048)
         or (
             _w8a16_cache_can_hold_dequant(size_n, size_k)
-            and size_m >= 18
+            and size_m > 16
             and (
                 (size_n <= 2048 and size_k >= 4096)
                 or (size_n > 2048 and size_k <= 2048)
