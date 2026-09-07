@@ -3,6 +3,7 @@
 """Einsum 测试：BF16 走 bmm，FP8 走 fp8_gemm。"""
 from __future__ import annotations
 
+import os
 import random
 import time
 from pathlib import Path
@@ -105,37 +106,29 @@ def cast_fp8_bhd(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
 def cast_fp8_hdr_scale_hr(y: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """y: [h, d, r] fp8; scale [h, r] for fp8_einsum bhd,hdr->bhr (GEMM n=r)."""
-    h, d, r = y.shape
+    """y: [h, d, r] fp8; scale [h, r] for fp8_einsum bhd,hdr->bhr (GEMM n=r).
+
+    向量化：scale[h,r] = 沿 d 维的 max|.|（原先逐列 python 循环较慢）。
+    """
     fp8_info = torch.finfo(torch.float8_e4m3fn)
-    q = torch.empty((h, d, r), device=y.device, dtype=torch.float8_e4m3fn)
-    s = torch.empty((h, r), device=y.device, dtype=torch.float32)
-    for hi in range(h):
-        for ri in range(r):
-            col = y[hi, :, ri]
-            scale = col.float().abs().max().clamp(min=1e-4) / fp8_info.max
-            s[hi, ri] = scale
-            q[hi, :, ri] = (col.float() / scale).clamp(
-                min=fp8_info.min, max=fp8_info.max
-            ).to(torch.float8_e4m3fn)
-    return q, s
+    scale = y.float().abs().amax(dim=1).clamp(min=1e-4) / fp8_info.max  # [h, r]
+    q = (y.float() / scale.unsqueeze(1)).clamp(
+        min=fp8_info.min, max=fp8_info.max
+    ).to(torch.float8_e4m3fn)
+    return q, scale
 
 
 def cast_fp8_bhd_scale_hd(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """x: [b, h, d] fp8; scale [h, d] for fp8_einsum bhd,bhr->hdr (GEMM m=d)."""
-    b, h, d = x.shape
+    """x: [b, h, d] fp8; scale [h, d] for fp8_einsum bhd,bhr->hdr (GEMM m=d).
+
+    向量化：scale[h,d] = 沿 b 维的 max|.|（原先逐列 python 循环较慢）。
+    """
     fp8_info = torch.finfo(torch.float8_e4m3fn)
-    q = torch.empty((b, h, d), device=x.device, dtype=torch.float8_e4m3fn)
-    s = torch.empty((h, d), device=x.device, dtype=torch.float32)
-    for hi in range(h):
-        for di in range(d):
-            col = x[:, hi, di]
-            scale = col.float().abs().max().clamp(min=1e-4) / fp8_info.max
-            s[hi, di] = scale
-            q[:, hi, di] = (col.float() / scale).clamp(
-                min=fp8_info.min, max=fp8_info.max
-            ).to(torch.float8_e4m3fn)
-    return q, s
+    scale = x.float().abs().amax(dim=0).clamp(min=1e-4) / fp8_info.max  # [h, d]
+    q = (x.float() / scale.unsqueeze(0)).clamp(
+        min=fp8_info.min, max=fp8_info.max
+    ).to(torch.float8_e4m3fn)
+    return q, scale
 
 
 def ref_fp8_bhr_hdr_bhd(
@@ -188,20 +181,16 @@ def ref_fp8_bhd_bhr_hdr(
 
 
 def cast_fp8_bhr_scale_hr(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """x: [b, h, r] fp8; scale [h, r] for fp8_einsum bhd,bhr->hdr (GEMM n=r)."""
-    b, h, r = x.shape
+    """x: [b, h, r] fp8; scale [h, r] for fp8_einsum bhd,bhr->hdr (GEMM n=r).
+
+    向量化：scale[h,r] = 沿 b 维的 max|.|（原先逐列 python 循环较慢）。
+    """
     fp8_info = torch.finfo(torch.float8_e4m3fn)
-    q = torch.empty((b, h, r), device=x.device, dtype=torch.float8_e4m3fn)
-    s = torch.empty((h, r), device=x.device, dtype=torch.float32)
-    for hi in range(h):
-        for ri in range(r):
-            col = x[:, hi, ri]
-            scale = col.float().abs().max().clamp(min=1e-4) / fp8_info.max
-            s[hi, ri] = scale
-            q[:, hi, ri] = (col.float() / scale).clamp(
-                min=fp8_info.min, max=fp8_info.max
-            ).to(torch.float8_e4m3fn)
-    return q, s
+    scale = x.float().abs().amax(dim=0).clamp(min=1e-4) / fp8_info.max  # [h, r]
+    q = (x.float() / scale.unsqueeze(0)).clamp(
+        min=fp8_info.min, max=fp8_info.max
+    ).to(torch.float8_e4m3fn)
+    return q, scale
 
 
 def bench_ms(fn, warmup: int = 10, repeat: int = 50) -> float:
@@ -212,7 +201,8 @@ def bench_ms(fn, warmup: int = 10, repeat: int = 50) -> float:
         result = triton.testing.do_bench(fn, return_mode="mean")
         if isinstance(result, (list, tuple)):
             result = result[0]
-        return float(result) * 1e3
+        # triton do_bench already returns mean latency in milliseconds
+        return float(result)
     start = time.perf_counter()
     for _ in range(repeat):
         fn()
@@ -226,8 +216,15 @@ def bench_ms(fn, warmup: int = 10, repeat: int = 50) -> float:
 
 def test_bmk_bnk_mn_accuracy() -> None:
     failed_cases = []
-    for s in (129, 512):
-        for m, n, k in [(128, 384, 128), (256, 256, 256)]:
+    # (s, [(m, n, k), ...])；末尾两行为补充的大 shape 用例
+    for s, mnk in [
+        (129, [(128, 384, 128), (256, 256, 256)]),
+        (512, [(128, 384, 128), (256, 256, 256)]),
+        (512, [(512, 512, 512)]),
+        (2048, [(256, 256, 256)]),
+        (4096, [(128, 128, 128)]),
+    ]:
+        for m, n, k in mnk:
             for dtype in (torch.float, torch.bfloat16):
                 a = torch.randn((s, m, k), dtype=torch.bfloat16, device=DEVICE)
                 b = torch.randn((s, n, k), dtype=torch.bfloat16, device=DEVICE)
@@ -255,8 +252,14 @@ def test_bmk_bnk_mn_accuracy() -> None:
 
 def test_bhr_hdr_bhd_accuracy() -> None:
     failed_cases = []
-    for h, r, d in [(128, 512, 128), (8, 1024, 512)]:
-        for b in (4, 32, 128):
+    # (h, r, d, batch 集合)；末尾两行为补充的大 shape 用例
+    for h, r, d, bs in [
+        (128, 512, 128, (4, 32, 128)),
+        (8, 1024, 512, (4, 32, 128)),
+        (8, 4096, 1024, (1024, 4096)),
+        (32, 2048, 512, (512, 2048)),
+    ]:
+        for b in bs:
             x = torch.randn((b, h, r), device=DEVICE, dtype=torch.bfloat16)
             y = torch.randn((h, d, r), device=DEVICE, dtype=torch.bfloat16)
             ref_z = ref_bhr_hdr_bhd(x, y)
@@ -274,8 +277,14 @@ def test_bhr_hdr_bhd_accuracy() -> None:
 
 def test_bhd_hdr_bhr_accuracy() -> None:
     failed_cases = []
-    for h, r, d in [(128, 512, 128), (8, 1024, 512)]:
-        for b in (4, 32, 128):
+    # (h, r, d, batch 集合)；末尾两行为补充的大 shape 用例
+    for h, r, d, bs in [
+        (128, 512, 128, (4, 32, 128)),
+        (8, 1024, 512, (4, 32, 128)),
+        (8, 4096, 1024, (1024, 4096)),
+        (32, 2048, 512, (512, 2048)),
+    ]:
+        for b in bs:
             x = torch.randn((b, h, d), device=DEVICE, dtype=torch.bfloat16)
             y = torch.randn((h, d, r), device=DEVICE, dtype=torch.bfloat16)
             ref_z = ref_bhd_hdr_bhr(x, y)
@@ -297,8 +306,13 @@ def test_bhd_hdr_bhr_accuracy() -> None:
 
 def test_fp8_bhr_hdr_bhd_accuracy() -> None:
     failed_cases = []
-    for h, r, d in [(8, 1024, 512)]:
-        for b in (4, 32, 128):
+    # (h, r, d, batch 集合)；末尾两行为补充的大 shape 用例（大 M=b、多头 h、更大 K=r）
+    for h, r, d, bs in [
+        (8, 1024, 512, (4, 32, 128)),
+        (16, 1024, 1024, (2048, 4096)),
+        (8, 2048, 1024, (1024,)),
+    ]:
+        for b in bs:
             x = torch.randn((b, h, r), device=DEVICE, dtype=torch.bfloat16)
             y = torch.randn((h, d, r), device=DEVICE, dtype=torch.bfloat16)
             x_fp8, x_scale = cast_fp8_bhr(x)
@@ -319,8 +333,13 @@ def test_fp8_bhr_hdr_bhd_accuracy() -> None:
 
 def test_fp8_bhd_hdr_bhr_accuracy() -> None:
     failed_cases = []
-    for h, r, d in [(8, 1024, 512)]:
-        for b in (4, 32, 128):
+    # (h, r, d, batch 集合)；末尾两行为补充的大 shape 用例（大 M=b、多头 h、更大 N=r）
+    for h, r, d, bs in [
+        (8, 1024, 512, (4, 32, 128)),
+        (16, 1024, 1024, (2048, 4096)),
+        (8, 1024, 2048, (1024,)),
+    ]:
+        for b in bs:
             x = torch.randn((b, h, d), device=DEVICE, dtype=torch.bfloat16)
             y = torch.randn((h, d, r), device=DEVICE, dtype=torch.bfloat16)
             x_fp8, x_scale = cast_fp8_bhd(x)
@@ -341,8 +360,13 @@ def test_fp8_bhd_hdr_bhr_accuracy() -> None:
 
 def test_fp8_bhd_bhr_hdr_accuracy() -> None:
     failed_cases = []
-    for h, r, d in [(8, 1024, 512)]:
-        for b in (128, 512):
+    # (h, r, d, batch 集合)；末尾两行为补充的大 shape 用例（更大 K=b、更大 D）
+    for h, r, d, bs in [
+        (8, 1024, 512, (128, 512)),
+        (8, 1024, 512, (2048,)),
+        (8, 1024, 1024, (1024,)),
+    ]:
+        for b in bs:
             x = torch.randn((b, h, d), device=DEVICE, dtype=torch.bfloat16)
             y = torch.randn((b, h, r), device=DEVICE, dtype=torch.bfloat16)
             x_fp8, x_scale = cast_fp8_bhd_scale_hd(x)
@@ -366,91 +390,177 @@ def test_fp8_bhd_bhr_hdr_accuracy() -> None:
 # 可选性能打印（__main__）
 # ---------------------------------------------------------------------------
 
+def _bench_engine_note() -> str:
+    """当前 FP8 引擎说明（与 einsum.cu 的 DEEPGEMM_EINSUM_FP8_ENGINE 一致）。"""
+    if os.environ.get("DEEPGEMM_EINSUM_FP8_ENGINE") == "hipblaslt":
+        return "hipBLASLt 参考路径"
+    return "hipc kernel (默认)"
+
+
+def _report_bench(equation: str, note: str, shape_line: str,
+                  t_ms: float, flops: float, gbps: float) -> None:
+    t_s = t_ms * 1e-3
+    print(f'Bench {equation}  [{note}]')
+    print(f"  {shape_line}")
+    print(f"  latency {t_ms:6.2f} ms | {flops / t_s / 1e12:7.1f} TFLOPS | "
+          f"{gbps:6.1f} GB/s | FLOPs={flops:.3e}")
+
+
 def run_bmk_bnk_mn_bench() -> None:
-    print('Bench "bmk,bnk->mn":')
     s, m, n, k = 4096, 256, 256, 256
     a = torch.randn((s, m, k), dtype=torch.bfloat16, device=DEVICE)
     b = torch.randn((s, n, k), dtype=torch.bfloat16, device=DEVICE)
     d = torch.empty((m, n), dtype=torch.bfloat16, device=DEVICE)
     t_ms = bench_ms(lambda: einsum("bmk,bnk->mn", a, b, d))
     t_s = t_ms * 1e-3
+    flops = 2 * s * m * n * k
+    gbps = count_bytes(a, b, d) / t_s / 1e9
     record_result(test_type="performance", equation="bmk,bnk->mn",
                   shape=f"S={s}, M={m}, N={n}, K={k}",
-                  latency_ms=t_ms, tflops=2 * s * m * n * k / t_s / 1e12,
-                  bandwidth_gbps=count_bytes(a, b, d) / t_s / 1e9)
-    print(
-        f"  {t_ms:.0f} us | {2 * s * m * n * k / t_s / 1e12:.1f} TFLOPS | "
-        f"{count_bytes(a, b, d) / t_s / 1e9:.1f} GB/s"
-    )
+                  latency_ms=t_ms, tflops=flops / t_s / 1e12,
+                  bandwidth_gbps=gbps)
+    _report_bench(
+        equation='"bmk,bnk->mn"',
+        note="BF16 · torch at::bmm 参考实现 · 对 s、k 双轴求和",
+        shape_line=f"a[{s},{m},{k}] · b[{s},{n},{k}] -> d[{m},{n}]  "
+                   f"(每个 s: M={m} N={n} K={k})",
+        t_ms=t_ms, flops=flops, gbps=gbps)
 
 
 def run_bhr_hdr_bhd_bench() -> None:
-    print('Bench "bhr,hdr->bhd":')
     b, h, r, d = 4096, 8, 4096, 1024
     x = torch.randn((b, h, r), device=DEVICE, dtype=torch.bfloat16)
     y = torch.randn((h, d, r), device=DEVICE, dtype=torch.bfloat16)
     z = torch.empty((b, h, d), device=DEVICE, dtype=torch.bfloat16)
     t_ms = bench_ms(lambda: einsum("bhr,hdr->bhd", x, y, z))
     t_s = t_ms * 1e-3
+    flops = 2 * b * h * r * d
+    gbps = count_bytes(x, y, z) / t_s / 1e9
     record_result(test_type="performance", equation="bhr,hdr->bhd",
                   shape=f"B={b}, H={h}, R={r}, D={d}",
-                  latency_ms=t_ms, tflops=2 * b * h * r * d / t_s / 1e12,
-                  bandwidth_gbps=count_bytes(x, y, z) / t_s / 1e9)
-    print(
-        f"  b={b} h={h} r={r} d={d}: {t_ms:.0f} us | "
-        f"{2 * b * h * r * d / t_s / 1e12:.1f} TFLOPS | "
-        f"{count_bytes(x, y, z) / t_s / 1e9:.1f} GB/s"
-    )
+                  latency_ms=t_ms, tflops=flops / t_s / 1e12,
+                  bandwidth_gbps=gbps)
+    _report_bench(
+        equation='"bhr,hdr->bhd"',
+        note="BF16 · torch at::bmm 参考实现 · 对 r 求和, h 为 batch",
+        shape_line=f"x[{b},{h},{r}] · y[{h},{d},{r}] -> z[{b},{h},{d}]  "
+                   f"(M={b} N={d} K={r}, batch=H={h})",
+        t_ms=t_ms, flops=flops, gbps=gbps)
 
 
 def run_fp8_bhr_hdr_bhd_bench() -> None:
-    print('Bench FP8 "bhr,hdr->bhd":')
     b, h, r, d = 4096, 8, 4096, 1024
     x = torch.randn((b, h, r), device=DEVICE, dtype=torch.bfloat16)
     y = torch.randn((h, d, r), device=DEVICE, dtype=torch.bfloat16)
-    ref_z = torch.einsum("bhr,hdr->bhd", x, y)
     x_fp8, x_scale = cast_fp8_bhr(x)
     y_fp8, y_scale = cast_fp8_hdr(y)  # scale [h, d]
     z = torch.empty((b, h, d), device=DEVICE, dtype=torch.bfloat16)
-    fp8_einsum("bhr,hdr->bhd", (x_fp8, x_scale), (y_fp8, y_scale), z)
-    diff = calc_diff(z, ref_z)
-    print(f"  max diff vs bf16 ref: {diff:.4f}")
+
     t_ms = bench_ms(lambda: fp8_einsum("bhr,hdr->bhd", (x_fp8, x_scale), (y_fp8, y_scale), z))
     t_s = t_ms * 1e-3
+    flops = 2 * b * h * r * d
+    gbps = count_bytes(x_fp8, x_scale, y_fp8, y_scale, z) / t_s / 1e9
     record_result(test_type="performance", equation="FP8 bhr,hdr->bhd",
                   shape=f"B={b}, H={h}, R={r}, D={d}",
-                  latency_ms=t_ms, tflops=2 * b * h * r * d / t_s / 1e12,
-                  bandwidth_gbps=count_bytes(x_fp8, x_scale, y_fp8, y_scale, z) / t_s / 1e9)
-    print(
-        f"  {t_ms:.0f} us | {2 * b * h * r * d / t_s / 1e12:.1f} TFLOPS | "
-        f"{count_bytes(x_fp8, x_scale, y_fp8, y_scale, z) / t_s / 1e9:.1f} GB/s"
-    )
+                  latency_ms=t_ms, tflops=flops / t_s / 1e12,
+                  bandwidth_gbps=gbps)
+    _report_bench(
+        equation='FP8 "bhr,hdr->bhd"',
+        note=f"FP8 e4m3 · {_bench_engine_note()} · 对 r 求和, h 为 batch",
+        shape_line=f"x_fp8[{b},{h},{r}]+sx[{b},{h}] · y_fp8[{h},{d},{r}]+sy[{h},{d}] "
+                   f"-> z[{b},{h},{d}]  (M={b} N={d} K={r}, batch=H={h})",
+        t_ms=t_ms, flops=flops, gbps=gbps)
+
+
+def run_fp8_bhd_hdr_bhr_bench() -> None:
+    # x[b,h,d] · y[h,d,r] -> z[b,h,r]（对 d 求和, h=batch）; 内层 GEMM M=b N=r K=d
+    b, h, d, r = 4096, 8, 1024, 1024
+    x = torch.randn((b, h, d), device=DEVICE, dtype=torch.bfloat16)
+    y = torch.randn((h, d, r), device=DEVICE, dtype=torch.bfloat16)
+    x_fp8, x_scale = cast_fp8_bhd(x)  # scale [b, h]
+    y_fp8, y_scale = cast_fp8_hdr_scale_hr(y)  # scale [h, r]
+    z = torch.empty((b, h, r), device=DEVICE, dtype=torch.bfloat16)
+
+    t_ms = bench_ms(lambda: fp8_einsum("bhd,hdr->bhr", (x_fp8, x_scale), (y_fp8, y_scale), z))
+    t_s = t_ms * 1e-3
+    flops = 2 * b * h * d * r
+    gbps = count_bytes(x_fp8, x_scale, y_fp8, y_scale, z) / t_s / 1e9
+    record_result(test_type="performance", equation="FP8 bhd,hdr->bhr",
+                  shape=f"B={b}, H={h}, R={r}, D={d}",
+                  latency_ms=t_ms, tflops=flops / t_s / 1e12,
+                  bandwidth_gbps=gbps)
+    _report_bench(
+        equation='FP8 "bhd,hdr->bhr"',
+        note=f"FP8 e4m3 · {_bench_engine_note()} · 对 d 求和, h 为 batch",
+        shape_line=f"x_fp8[{b},{h},{d}]+sx[{b},{h}] · y_fp8[{h},{d},{r}]+sy[{h},{r}] "
+                   f"-> z[{b},{h},{r}]  (M={b} N={r} K={d}, batch=H={h})",
+        t_ms=t_ms, flops=flops, gbps=gbps)
+
+
+def run_fp8_bhd_bhr_hdr_bench() -> None:
+    # x[b,h,d] · y[b,h,r] -> z[h,d,r]（对 b 求和, h=batch）; 内层 GEMM M=d N=r K=b
+    b, h, d, r = 1024, 8, 2048, 2048
+    x = torch.randn((b, h, d), device=DEVICE, dtype=torch.bfloat16)
+    y = torch.randn((b, h, r), device=DEVICE, dtype=torch.bfloat16)
+    x_fp8, x_scale = cast_fp8_bhd_scale_hd(x)  # scale [h, d]
+    y_fp8, y_scale = cast_fp8_bhr_scale_hr(y)  # scale [h, r]
+    z = torch.empty((h, d, r), device=DEVICE, dtype=torch.bfloat16)
+
+    t_ms = bench_ms(lambda: fp8_einsum("bhd,bhr->hdr", (x_fp8, x_scale), (y_fp8, y_scale), z,
+                                       recipe=(1, 1, 128)))
+    t_s = t_ms * 1e-3
+    flops = 2 * b * h * d * r
+    gbps = count_bytes(x_fp8, x_scale, y_fp8, y_scale, z) / t_s / 1e9
+    record_result(test_type="performance", equation="FP8 bhd,bhr->hdr",
+                  shape=f"B={b}, H={h}, R={r}, D={d}",
+                  latency_ms=t_ms, tflops=flops / t_s / 1e12,
+                  bandwidth_gbps=gbps)
+    _report_bench(
+        equation='FP8 "bhd,bhr->hdr"',
+        note=f"FP8 e4m3 · {_bench_engine_note()} · 对 b 求和, h 为 batch",
+        shape_line=f"x_fp8[{b},{h},{d}]+sx[{h},{d}] · y_fp8[{b},{h},{r}]+sy[{h},{r}] "
+                   f"-> z[{h},{d},{r}]  (M={d} N={r} K={b}, batch=H={h})",
+        t_ms=t_ms, flops=flops, gbps=gbps)
+
+
+def run_all_benches() -> None:
+    run_bmk_bnk_mn_bench()
+    run_bhr_hdr_bhd_bench()
+    run_fp8_bhr_hdr_bhd_bench()
+    run_fp8_bhd_hdr_bhr_bench()
+    run_fp8_bhd_bhr_hdr_bench()
 
 
 if __name__ == "__main__":
+    import sys
+
+    # 用法: python op_test/test_einsum.py [all|accuracy|bench]
+    mode = sys.argv[1] if len(sys.argv) > 1 else "all"
+
     torch.manual_seed(0)
     random.seed(0)
 
     print("deepgemm einsum tests\n")
     failures = []
-    accuracy_tests = (
-        test_bmk_bnk_mn_accuracy,
-        test_bhr_hdr_bhd_accuracy,
-        test_bhd_hdr_bhr_accuracy,
-        test_fp8_bhr_hdr_bhd_accuracy,
-        test_fp8_bhd_hdr_bhr_accuracy,
-        test_fp8_bhd_bhr_hdr_accuracy,
-    )
-    for test in accuracy_tests:
-        try:
-            test()
-            print(f"{test.__name__} OK")
-        except AssertionError as error:
-            failures.append(f"{test.__name__}: {error}")
+    if mode in ("all", "accuracy"):
+        accuracy_tests = (
+            test_bmk_bnk_mn_accuracy,
+            test_bhr_hdr_bhd_accuracy,
+            test_bhd_hdr_bhr_accuracy,
+            test_fp8_bhr_hdr_bhd_accuracy,
+            test_fp8_bhd_hdr_bhr_accuracy,
+            test_fp8_bhd_bhr_hdr_accuracy,
+        )
+        for test in accuracy_tests:
+            try:
+                test()
+                print(f"{test.__name__} OK")
+            except AssertionError as error:
+                failures.append(f"{test.__name__}: {error}")
 
-    print()
-    run_bmk_bnk_mn_bench()
-    run_bhr_hdr_bhd_bench()
-    run_fp8_bhr_hdr_bhd_bench()
+    if mode in ("all", "bench"):
+        print("---- benchmark ----")
+        run_all_benches()
+
     if failures:
         raise AssertionError("\n".join(failures))

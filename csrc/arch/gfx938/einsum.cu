@@ -1,14 +1,40 @@
+#include <cstdlib>
 #include <sstream>
+#include <string>
 
 #include <torch/extension.h>
 
 #include "einsum.h"
 #include "exception.h"
+#include "fp8_gemm_hipc.h"
 #include "gemm.h"
 #include "tensor_utils.h"
 
 namespace deepgemm::einsum {
 namespace {
+
+// Backend for the fp8_bmm inner GEMM.
+//
+// Default (kHipc): the warp-specialized hipc kernel
+// run_fp8_gemm_hipc. It shares deepgemm::fp8_gemm's signature,
+// but unlike the hipBLASLt path (csrc/arch/gfx938/fp8_gemm.cu, which never
+// sets a scale batch stride) it applies per-batch (per-head) row scales
+// correctly when batch > 1 — exactly what the head-major FP8 einsum
+// expressions need.
+//
+// Set DEEPGEMM_EINSUM_FP8_ENGINE=hipblaslt to force the hipBLASLt reference
+// back in (e.g. for A/B accuracy or performance comparisons).
+enum class Fp8Engine { kHipc, kHipblaslt };
+
+Fp8Engine fp8_engine() {
+    static const Fp8Engine engine = [] {
+        const char* env = std::getenv("DEEPGEMM_EINSUM_FP8_ENGINE");
+        return (env != nullptr && std::string(env) == "hipblaslt")
+                   ? Fp8Engine::kHipblaslt
+                   : Fp8Engine::kHipc;
+    }();
+    return engine;
+}
 
 bool early_return(int m, int n, int k) {
     return m == 0 || n == 0 || k == 0;
@@ -108,7 +134,17 @@ void fp8_bmm(const torch::Tensor& a, const torch::Tensor& sfa,
     const auto beta = torch::tensor(c.has_value() ? 1.f : 0.f, torch::TensorOptions().dtype(torch::kFloat32));
     const auto output = c.has_value() ? c.value() : d;
 
-    deepgemm::fp8_gemm(b, a, sfb, sfa, output, n, m, k, batch_size, "TN", alpha, beta, std::nullopt);
+    // Both engines share the deepgemm::fp8_gemm argument order, so the call
+    // below is identical either way (see fp8_engine() above).
+    if (fp8_engine() == Fp8Engine::kHipc) {
+        run_fp8_gemm_hipc(b, a, sfb, sfa, output,
+                          n, m, k, batch_size, "TN",
+                          alpha, beta, std::nullopt);
+    } else {
+        deepgemm::fp8_gemm(b, a, sfb, sfa, output,
+                           n, m, k, batch_size, "TN",
+                           alpha, beta, std::nullopt);
+    }
 }
 
 torch::Tensor permute_scale_bh(const torch::Tensor& scale_bh) {
