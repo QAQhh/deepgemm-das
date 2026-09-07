@@ -132,8 +132,8 @@ gemm_w8a16_int8_kernel(
     }
 
     if constexpr (!MARLIN_LAYOUT && NPerWarp == 32) {
-        if ((N == 12288 || N == 9216) && K == 2048) {
-            // A/C target shapes are full N tiles; keep the LDS transpose for
+        if (((N == 12288 || N == 9216) && K == 2048) || (N == 2048 && K == 4096)) {
+            // Target shapes are full N tiles; keep the LDS transpose for
             // coalesced half4 stores and skip tail predicates in the epilogue.
             if (warp_idx == 0 && row_valid) {
                 #pragma unroll
@@ -219,6 +219,7 @@ gemm_w8a16_int8_bm32_kernel(
     constexpr int MLoop             = BLOCK_M / 16;  // 2
 
     const int bidm = blockIdx.x;
+    const int total_M = M;
     a += (size_t)bidm * BLOCK_M * K;
     d += (size_t)bidm * BLOCK_M * N;
     M = MIN(BLOCK_M, M - bidm * BLOCK_M);
@@ -234,6 +235,10 @@ gemm_w8a16_int8_bm32_kernel(
     const int N_len = N - NPerWarp * bwid;
     const bool n_active = (N_len > 0);
     const int block_n = NPerWarp * bwid;
+    const bool full_n_m17_32_target = (!MARLIN_LAYOUT && total_M <= BLOCK_M && M > 16
+                                       && (N == 12288 || N == 9216) && K == 2048
+                                       && (N % (NPerWarp * NUM_N_WARPS) == 0));
+    const int m_tail = M - 16;
 
     if (n_active) {
         d += block_n;
@@ -249,18 +254,31 @@ gemm_w8a16_int8_bm32_kernel(
     A_VEC    a_vec_m[MLoop];
     float4_t d_vec[MLoop][NLoop];
     #pragma unroll
-    for (int mm = 0; mm < MLoop; mm++)
+    for (int mm = 0; mm < MLoop; mm++) {
+        a_vec_m[mm] = {};
         #pragma unroll
         for (int i = 0; i < NLoop; i++) d_vec[mm][i] = {0.f, 0.f, 0.f, 0.f};
+    }
 
     if (n_active) {
         for (int i = warp_idx * KPerWarp; i < K; i += KPerWarp * kNWarps) {
             int k_cur = i + col_id * k_fp16_per_thread;
-            #pragma unroll
-            for (int mm = 0; mm < MLoop; mm++) {
-                const int m_base = mm * 16;
-                if (m_base + row_id < M) {
-                    a_vec_m[mm] = *(A_VEC*)(a + (m_base + row_id) * K + k_cur);
+            if (full_n_m17_32_target) {
+                a_vec_m[0] = *(A_VEC*)(a + row_id * K + k_cur);
+                if (row_id < m_tail) {
+                    a_vec_m[1] = *(A_VEC*)(a + (16 + row_id) * K + k_cur);
+                } else {
+                    a_vec_m[1] = {};
+                }
+            } else {
+                #pragma unroll
+                for (int mm = 0; mm < MLoop; mm++) {
+                    const int m_base = mm * 16;
+                    if (m_base + row_id < M) {
+                        a_vec_m[mm] = *(A_VEC*)(a + (m_base + row_id) * K + k_cur);
+                    } else {
+                        a_vec_m[mm] = {};
+                    }
                 }
             }
             #pragma unroll
@@ -277,11 +295,8 @@ gemm_w8a16_int8_bm32_kernel(
                                                   bv0, bv1);
                     #pragma unroll
                     for (int mm = 0; mm < MLoop; mm++) {
-                        const int m_base = mm * 16;
-                        if (m_base + row_id < M) {
-                            builtin_amdgcn_mmac_w16<Element>(reinterpret_cast<w16_vec4_t<Element>*>(&a_vec_m[mm])[ii * 2    ], bv0, d_vec[mm][nn]);
-                            builtin_amdgcn_mmac_w16<Element>(reinterpret_cast<w16_vec4_t<Element>*>(&a_vec_m[mm])[ii * 2 + 1], bv1, d_vec[mm][nn]);
-                        }
+                        builtin_amdgcn_mmac_w16<Element>(reinterpret_cast<w16_vec4_t<Element>*>(&a_vec_m[mm])[ii * 2    ], bv0, d_vec[mm][nn]);
+                        builtin_amdgcn_mmac_w16<Element>(reinterpret_cast<w16_vec4_t<Element>*>(&a_vec_m[mm])[ii * 2 + 1], bv1, d_vec[mm][nn]);
                     }
                 }
             }
@@ -297,65 +312,168 @@ gemm_w8a16_int8_bm32_kernel(
 
     if constexpr (NUM_K_WARPS > 1) {
         const int lds_n_stride = NUM_K_WARPS / 2 * NSizePerWarp * lds_M / 4;
-        #pragma unroll
-        for (int stride = NUM_K_WARPS; stride > 1; stride /= 2) {
-            const int mid = stride / 2;
-            if (warp_idx >= mid && warp_idx < stride) {
-                #pragma unroll
-                for (int mm = 0; mm < MLoop; mm++) {
-                    const int m_base = mm * 16;
-                    if (m_base + row_id < M) {
+        if (full_n_m17_32_target) {
+            #pragma unroll
+            for (int stride = NUM_K_WARPS; stride > 1; stride /= 2) {
+                const int mid = stride / 2;
+                if (warp_idx >= mid && warp_idx < stride) {
+                    #pragma unroll
+                    for (int nn = 0; nn < NLoop; nn++)
+                        out_smem_f32[(warp_idx - mid) * 4 * lds_M
+                                     + row_id * 4 + col_id
+                                     + lds_n_stride * nn] = d_vec[0][nn];
+                    if (row_id < m_tail) {
                         #pragma unroll
                         for (int nn = 0; nn < NLoop; nn++)
                             out_smem_f32[(warp_idx - mid) * 4 * lds_M
-                                         + (m_base + row_id) * 4 + col_id
-                                         + lds_n_stride * nn] = d_vec[mm][nn];
+                                         + (16 + row_id) * 4 + col_id
+                                         + lds_n_stride * nn] = d_vec[1][nn];
                     }
                 }
+                __syncthreads();
+                if (warp_idx < mid) {
+                    #pragma unroll
+                    for (int nn = 0; nn < NLoop; nn++) {
+                        float4_t tmp = out_smem_f32[warp_idx * 4 * lds_M
+                                                    + row_id * 4 + col_id
+                                                    + lds_n_stride * nn];
+                        #pragma unroll
+                        for (int j = 0; j < 4; j++) d_vec[0][nn][j] += tmp[j];
+                    }
+                    if (row_id < m_tail) {
+                        #pragma unroll
+                        for (int nn = 0; nn < NLoop; nn++) {
+                            float4_t tmp = out_smem_f32[warp_idx * 4 * lds_M
+                                                        + (16 + row_id) * 4 + col_id
+                                                        + lds_n_stride * nn];
+                            #pragma unroll
+                            for (int j = 0; j < 4; j++) d_vec[1][nn][j] += tmp[j];
+                        }
+                    }
+                }
+                __syncthreads();
             }
-            __syncthreads();
-            if (warp_idx < mid) {
-                #pragma unroll
-                for (int nn = 0; nn < NLoop; nn++) {
+        } else {
+            #pragma unroll
+            for (int stride = NUM_K_WARPS; stride > 1; stride /= 2) {
+                const int mid = stride / 2;
+                if (warp_idx >= mid && warp_idx < stride) {
                     #pragma unroll
                     for (int mm = 0; mm < MLoop; mm++) {
                         const int m_base = mm * 16;
                         if (m_base + row_id < M) {
-                            float4_t tmp = out_smem_f32[warp_idx * 4 * lds_M
-                                                        + (m_base + row_id) * 4 + col_id
-                                                        + lds_n_stride * nn];
                             #pragma unroll
-                            for (int j = 0; j < 4; j++) d_vec[mm][nn][j] += tmp[j];
+                            for (int nn = 0; nn < NLoop; nn++)
+                                out_smem_f32[(warp_idx - mid) * 4 * lds_M
+                                             + (m_base + row_id) * 4 + col_id
+                                             + lds_n_stride * nn] = d_vec[mm][nn];
                         }
                     }
                 }
+                __syncthreads();
+                if (warp_idx < mid) {
+                    #pragma unroll
+                    for (int nn = 0; nn < NLoop; nn++) {
+                        #pragma unroll
+                        for (int mm = 0; mm < MLoop; mm++) {
+                            const int m_base = mm * 16;
+                            if (m_base + row_id < M) {
+                                float4_t tmp = out_smem_f32[warp_idx * 4 * lds_M
+                                                            + (m_base + row_id) * 4 + col_id
+                                                            + lds_n_stride * nn];
+                                #pragma unroll
+                                for (int j = 0; j < 4; j++) d_vec[mm][nn][j] += tmp[j];
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
             }
-            __syncthreads();
         }
     }
 
     // Apply per-channel scale after K-loop reduction (matches triton approach)
     if (n_active) {
-        #pragma unroll
-        for (int nn = 0; nn < NLoop; nn++) {
-            const int n_base = block_n + nn * NSizePerWarp;
-            float sc_vec[4];
+        if (full_n_m17_32_target) {
             #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                const int n_col = n_base + j * 4 + col_id;
-                sc_vec[j] = (n_col < N) ? static_cast<float>(scale[n_col]) : 1.0f;
-            }
-            #pragma unroll
-            for (int mm = 0; mm < MLoop; mm++) {
-                const int m_base = mm * 16;
-                if (m_base + row_id < M) {
+            for (int nn = 0; nn < NLoop; nn++) {
+                const int n_base = block_n + nn * NSizePerWarp;
+                float sc_vec[4];
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    sc_vec[j] = static_cast<float>(scale[n_base + j * 4 + col_id]);
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    d_vec[0][nn][j] *= sc_vec[j];
+                }
+                if (row_id < m_tail) {
                     #pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        d_vec[mm][nn][j] *= sc_vec[j];
+                        d_vec[1][nn][j] *= sc_vec[j];
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int nn = 0; nn < NLoop; nn++) {
+                const int n_base = block_n + nn * NSizePerWarp;
+                float sc_vec[4];
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int n_col = n_base + j * 4 + col_id;
+                    sc_vec[j] = (n_col < N) ? static_cast<float>(scale[n_col]) : 1.0f;
+                }
+                #pragma unroll
+                for (int mm = 0; mm < MLoop; mm++) {
+                    const int m_base = mm * 16;
+                    if (m_base + row_id < M) {
+                        #pragma unroll
+                        for (int j = 0; j < 4; j++) {
+                            d_vec[mm][nn][j] *= sc_vec[j];
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (full_n_m17_32_target) {
+        if (warp_idx == 0) {
+            #pragma unroll
+            for (int nn = 0; nn < NLoop; nn++) {
+                const int base = nn * NSizePerWarp * lds_M;
+                #pragma unroll
+                for (int i = 0; i < 4; i++)
+                    out_smem_w16[base + row_id * NSizePerWarp + i * 4 + col_id] =
+                        float_to_w16<Element>(d_vec[0][nn][i]);
+                if (row_id < m_tail) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++)
+                        out_smem_w16[base + (16 + row_id) * NSizePerWarp + i * 4 + col_id] =
+                            float_to_w16<Element>(d_vec[1][nn][i]);
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int nn = warp_idx; nn < NLoop; nn += NUM_K_WARPS) {
+            const int smem_off0 = nn * NSizePerWarp * lds_M
+                                  + row_id * NSizePerWarp + col_id * 4;
+            const int out_off0  = row_id * N
+                                  + nn * NSizePerWarp + col_id * 4;
+            *reinterpret_cast<w16_vec4_t<Element>*>(d + out_off0) =
+                *reinterpret_cast<w16_vec4_t<Element>*>(out_smem_w16 + smem_off0);
+            if (row_id < m_tail) {
+                const int smem_off1 = nn * NSizePerWarp * lds_M
+                                      + (16 + row_id) * NSizePerWarp + col_id * 4;
+                const int out_off1  = (16 + row_id) * N
+                                      + nn * NSizePerWarp + col_id * 4;
+                *reinterpret_cast<w16_vec4_t<Element>*>(d + out_off1) =
+                    *reinterpret_cast<w16_vec4_t<Element>*>(out_smem_w16 + smem_off1);
+            }
+        }
+        return;
     }
 
     // warp 0 converts fp32 accumulators → fp16 into LDS
@@ -448,9 +566,11 @@ gemm_w8a16_int8_bm64_kernel(
     A_VEC    a_vec_m[MLoop];
     float4_t d_vec[MLoop][NLoop];
     #pragma unroll
-    for (int mm = 0; mm < MLoop; mm++)
+    for (int mm = 0; mm < MLoop; mm++) {
+        a_vec_m[mm] = {};
         #pragma unroll
         for (int i = 0; i < NLoop; i++) d_vec[mm][i] = {0.f, 0.f, 0.f, 0.f};
+    }
 
     if (n_active) {
         for (int i = warp_idx * KPerWarp; i < K; i += KPerWarp * kNWarps) {
@@ -460,6 +580,8 @@ gemm_w8a16_int8_bm64_kernel(
                 const int m_base = mm * 16;
                 if (m_base + row_id < M) {
                     a_vec_m[mm] = *(A_VEC*)(a + (m_base + row_id) * K + k_cur);
+                } else {
+                    a_vec_m[mm] = {};
                 }
             }
             #pragma unroll
@@ -476,11 +598,8 @@ gemm_w8a16_int8_bm64_kernel(
                                                   bv0, bv1);
                     #pragma unroll
                     for (int mm = 0; mm < MLoop; mm++) {
-                        const int m_base = mm * 16;
-                        if (m_base + row_id < M) {
-                            builtin_amdgcn_mmac_w16<Element>(reinterpret_cast<w16_vec4_t<Element>*>(&a_vec_m[mm])[ii * 2    ], bv0, d_vec[mm][nn]);
-                            builtin_amdgcn_mmac_w16<Element>(reinterpret_cast<w16_vec4_t<Element>*>(&a_vec_m[mm])[ii * 2 + 1], bv1, d_vec[mm][nn]);
-                        }
+                        builtin_amdgcn_mmac_w16<Element>(reinterpret_cast<w16_vec4_t<Element>*>(&a_vec_m[mm])[ii * 2    ], bv0, d_vec[mm][nn]);
+                        builtin_amdgcn_mmac_w16<Element>(reinterpret_cast<w16_vec4_t<Element>*>(&a_vec_m[mm])[ii * 2 + 1], bv1, d_vec[mm][nn]);
                     }
                 }
             }
