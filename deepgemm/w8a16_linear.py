@@ -332,6 +332,66 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
                 "KERNEL_TYPE": 0,
             }
         )
+    elif size_n == 9216 and size_k == 2048 and 17 <= size_m <= 32:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 64,
+                "K_PER_WARP": 64,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 32,
+                "KERNEL_TYPE": 1,
+            }
+        )
+    elif size_n == 12288 and size_k == 2048 and 17 <= size_m <= 18:
+        config.update(
+            {
+                "NUM_K_WARPS": 1,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 128,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 32,
+                "KERNEL_TYPE": 1,
+            }
+        )
+    elif size_n == 12288 and size_k == 2048 and 19 <= size_m <= 28:
+        config.update(
+            {
+                "NUM_K_WARPS": 1,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 64,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 32,
+                "KERNEL_TYPE": 1,
+            }
+        )
+    elif size_n == 12288 and size_k == 2048 and 29 <= size_m <= 32:
+        config.update(
+            {
+                "NUM_K_WARPS": 1,
+                "N_PER_WARP": 64,
+                "K_PER_WARP": 64,
+                "NUM_N_WARPS": 4,
+                "SPLITK": 1,
+                "BLOCK_M": 32,
+                "KERNEL_TYPE": 1,
+            }
+        )
+    elif size_n == 2048 and size_k == 4096 and 17 <= size_m <= 32:
+        config.update(
+            {
+                "NUM_K_WARPS": 4,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 64,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
     elif size_m <= 16:
         config["SPLITK"] = 8
     elif size_n > 2048 and size_k <= 2048 and size_m == 32:
@@ -426,6 +486,14 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
         or (
             _w8a16_cache_can_hold_dequant(size_n, size_k)
             and size_m > 16
+            and not (
+                17 <= size_m <= 32
+                and (
+                    (size_n == 12288 and size_k == 2048)
+                    or (size_n == 2048 and size_k == 4096)
+                    or (size_n == 9216 and size_k == 2048)
+                )
+            )
             and (
                 (size_n <= 2048 and size_k >= 4096)
                 or (size_n > 2048 and size_k <= 2048)
