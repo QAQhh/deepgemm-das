@@ -47,6 +47,7 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/asm_m_grouped_fp8_gemm_nt_contiguous.cu',
     './csrc/arch/gfx938/einsum.cu',
     './csrc/arch/gfx938/fp8_gemm.cu',
+    './csrc/arch/gfx938/fp8_gemm_hipc.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_optimized.cu',
     './csrc/arch/gfx938/m_grouped_i8_gemm_nt_contiguous_optimized.cu',
