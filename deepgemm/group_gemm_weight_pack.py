@@ -523,6 +523,8 @@ def marlin_fp8_contiguous_weight(
     arch = _resolve_arch(arch)
     if _is_fp8_low_latency_arch(arch):
         return pack_int8_weight_enk_to_w6_low_latency(weight)
+    if arch == "gfx92a":
+        return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
     raise RuntimeError(f"marlin_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx938/gfx946")
 
 

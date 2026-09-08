@@ -141,6 +141,12 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
                     )
                     * 1000
                 )
+                valid_m = int((m_indices >= 0).sum().item())
+                computes = 2 * valid_m * n * k
+                tflops = computes / (elapsed_time / 1e6) / 1e12
+                weight_bytes = num_groups * n * k // 2
+                data_bytes = valid_m * k + weight_bytes + valid_m * n * d.element_size()
+                bandwidth = data_bytes / (elapsed_time / 1e6) / 1e9
                 print(
                     f"deepGemm prefill-down FP8 - M{m}xN{n}xK{k}, "
                     f"平均耗时: {elapsed_time:.2f} us\n"
@@ -153,6 +159,9 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
                     "n": n,
                     "k": k,
                     "latency_us": elapsed_time,
+                    "tflops": tflops,
+                    "bandwidth": bandwidth,
+                    "status": status,
                 }
                 if acc_check:
                     row["status"] = status

@@ -63,6 +63,15 @@ torch::Tensor group_gemm_wfp4a16_contiguous(
     TORCH_CHECK(false, "WFP4A16 contiguous for gfx936 was not built in this extension");
 #endif
   }
+    if (arch == "gfx92a") {
+#ifdef DEEPGEMM_ENABLE_GFX92A
+    deepgemm_wfp4a16_arch_dispatch::contiguous_wfp4a16_gemm_gfx92a(
+        matrix_a, matrix_b, matrixb_scale, m_indices, matrix_c);
+    return matrix_c;
+#else
+    TORCH_CHECK(false, "WFP4A16 contiguous for gfx92a was not built in this extension");
+#endif
+  }
   TORCH_CHECK(false, "WFP4A16 contiguous supports gfx936/gfx938 only, got ", arch);
   return matrix_c;
 }

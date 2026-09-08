@@ -36,6 +36,11 @@ GFX936_GFX938_SHARED_SOURCES = [
     './csrc/arch/gfx936_gfx938_shared/w8a16_linear.cu',
 ]
 
+GFX92a_SOURCES = [
+    './csrc/arch/gfx92a/wfp4a16_contiguous_launch.cu',
+    './csrc/arch/gfx92a/wfp4a16_masked_launch.cu',
+]
+
 
 GFX936_SOURCES = [
     './csrc/arch/gfx936/wfp4a16_contiguous_launch.cu',
@@ -73,6 +78,7 @@ SOURCE_SCAN_PATTERNS = [
 SOURCE_GROUP_ORDER = [
     'common',
     'gfx936_gfx938_shared',
+    'gfx92a',
     'gfx936',
     'gfx938',
     'gfx946',
@@ -84,14 +90,16 @@ SOURCE_GROUPS: Dict[str, List[str]] = {
     'gfx936': GFX936_SOURCES,
     'gfx938': GFX938_SOURCES,
     'gfx946': GFX946_SOURCES,
+    'gfx92a': GFX92a_SOURCES,
 }
 
 SOURCE_GROUP_ARCHS: Dict[str, Optional[Sequence[str]]] = {
     'common': None,
-    'gfx936_gfx938_shared': ('gfx936', 'gfx938'),
+    'gfx936_gfx938_shared': ('gfx92a', 'gfx936', 'gfx938'),
     'gfx936': ('gfx936',),
     'gfx938': ('gfx938',),
     'gfx946': ('gfx946',),
+    'gfx92a': ('gfx92a',),
 }
 
 _SOURCE_ARCHS_BY_PATH: Dict[str, List[str]] = {}
@@ -139,10 +147,10 @@ def _default_rocm_archs() -> List[str]:
     if dtk_ver >= 2604:  # dtk>=2604 can support gfx938
         supported_archs.append('gfx938')
     current_arch = _current_rocm_arch()
-    if current_arch == 'gfx92a':
-        print('Current ROCm arch is gfx92a; building DeepGEMM default target archs '
-              f'{supported_archs} instead.')
-        return supported_archs
+    # if current_arch == 'gfx92a':
+    #     print('Current ROCm arch is gfx92a; building DeepGEMM default target archs '
+    #           f'{supported_archs} instead.')
+    #     return supported_archs
     if current_arch:
         return [current_arch]
     return supported_archs
@@ -455,6 +463,11 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
         if has_cuda_version and packaging.version.parse(torch.version.cuda) >= required_cuda_version:
             cuda_compile_rule.append('  depfile = $out.d')
             cuda_compile_rule.append('  deps = gcc')
+        elif IS_HIP_EXTENSION:
+            # hipcc/aicc 都基于 clang，支持 gcc 风格的 -MMD -MF
+            cuda_compile_rule.append('  depfile = $out.d')
+            cuda_compile_rule.append('  deps = gcc')
+            nvcc_gendeps = '-MMD -MF $out.d'
         cuda_compile_rule.append(
             f'  command = $nvcc {nvcc_gendeps} $cuda_cflags -c $in -o $out $cuda_post_cflags $cuda_arch_flags')
     build = []
@@ -687,6 +700,8 @@ def get_extensions():
         for group in SOURCE_GROUP_ORDER:
             if SOURCE_GROUPS[group]:
                 enabled_archs.update(_resolve_group_archs(group, target_archs))
+    if "gfx92a" in enabled_archs:
+        define_macros.append(("DEEPGEMM_ENABLE_GFX92A", "1"))
     if "gfx936" in enabled_archs:
         define_macros.append(("DEEPGEMM_ENABLE_GFX936", "1"))
     if "gfx938" in enabled_archs:
