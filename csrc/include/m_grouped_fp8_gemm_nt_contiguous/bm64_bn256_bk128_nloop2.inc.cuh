@@ -185,18 +185,18 @@ __device__ __forceinline__ void wait_lgkmcnt_zero() {
     asm volatile("s_nop 4\n\t"                                                \
                  "matrix_load_128x16_b8 %0, %1, moffset:0 t lds\n\t"          \
                  :: "s"(SRSRC), "s"(soffset)                                 \
-                 : "memory");                                                 \
+                 : );                                                 \
   } while (0)
 
 #define DS_READ_MATRIX_64X16_B8(OFFSET, REG)                                  \
   do {                                                                         \
-    asm volatile("s_add_u32 m0, %1, 0x80000000\n\t"                            \
-                 "s_nop 4\n\t"                                                \
-                 "ds_read_matrix_trans_format %0, m0 offset:0 element:0x1 "   \
-                 "row:0x3 col:0x1 alt:0x0\n\t"                                \
-                 : "=v"(REG)                                                   \
-                 : "s"(OFFSET)                                                \
-                 : "memory");                                                 \
+    asm volatile( \
+        "s_add_u32 m0, %1, 0x80000000\n\t" \
+        "s_nop 4\n\t" \
+        "ds_read_matrix_trans_format %0, m0 offset:0 element:0x1 row:0x3 col:0x1 alt:0x0\n" \
+        : "=v"(REG) \
+        : "s"(OFFSET) \
+        :); \
 	  } while (0)
 
 __device__ __forceinline__ void ds_read_b128_lds(const char* lds_base,
@@ -216,6 +216,8 @@ __device__ __forceinline__ vec4_f32 fp8_mmac_16x16x32_direct(
     vec4_f32 acc) {
 #if defined(__gfx938__)
   acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a, b, acc, 1, 0);
+#elif defined(__gfx92a__)
+  acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a, b, acc);
 #endif
   return acc;
 }
@@ -230,6 +232,11 @@ __device__ __forceinline__ vec4_f32 fp8_mmac_16x16x64_direct(
       __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a0, b.fp8x8[0], acc, 1, 0);
   acc =
       __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a1, b.fp8x8[1], acc, 1, 0);
+#elif defined(__gfx92a__)
+  acc = 
+      __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a0, b.fp8x8[0], acc);
+  acc =
+      __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a1, b.fp8x8[1], acc);
 #endif
   return acc;
 }
@@ -250,19 +257,45 @@ __device__ __forceinline__ void compute_k64_from_lds(
     int lane_id,
     vec4_f32 (&acc)[MSubtiles][NFragments]) {
   AOperand a_regs[MSubtiles];
+
+#if defined(__gfx92a__)
+  const int logic_addr = (lane_id & 15) * 4 + (lane_id >> 4);
+  const int logic_col = logic_addr & 7;
+  const int logic_row = logic_addr >> 3;
+  const int logic_col_swizzle = logic_row ^ logic_col;
+  const int addr_bytes = (logic_row * 8 + logic_col_swizzle) * 16;
+#elif defined(__gfx938__)
   const int a_lane_row_pair = (lane_id & 15) >> 1;
   const int a_lane_col_group = lane_id >> 4;
-  const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3;
+  const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3; // 0 1 具有相同sw, 2 3具有相同sw
   const int a_lane_odd_k = (lane_id & 1) * K64Tile;
+#endif
+
+  // const int a_lds_stage_addr =
+  //   static_cast<int>(reinterpret_cast<size_t>(a_lds_stage));
 #pragma unroll
   for (int m_loop = 0; m_loop < MSubtiles; ++m_loop) {
+
+#if defined(__gfx92a__)
     const int a_lds_load_base =
-        m_loop * ALdsTileBytes + K64Loop * K64Tile * MmacRows;
+        m_loop * ALdsTileBytes + K64Loop * 4096; // yy不一样
+    const int a_lds_load_offset =
+        a_lds_load_base + addr_bytes; // yy
+    ds_read_b128_lds(a_lds_stage, a_lds_load_offset,
+              a_regs[m_loop].i32x4[0]);
+#elif defined(__gfx938__)
+    const int a_lds_load_base =
+        m_loop * ALdsTileBytes + K64Loop * K64Tile * MmacRows; // m_loop * 2048 + K64Loop * 1024
     const int a_lds_load_offset =
         a_lds_load_base + a_lane_row_pair * BlockK + a_col_swizzle * 16 +
         a_lane_odd_k;
     ds_read_b128_lds(a_lds_stage, a_lds_load_offset,
-                     a_regs[m_loop].i32x4[0]);
+      a_regs[m_loop].i32x4[0]);
+#endif
+
+    // const int a_lds_tile_offset =
+    //     a_lds_stage_addr + m_loop * ALdsTileBytes + K64Loop * 4096;
+    // DS_READ_MATRIX_64X16_B8(a_lds_tile_offset, a_regs[m_loop].i32x4[0]);
   }
 
   wait_lgkmcnt_zero();
@@ -279,10 +312,12 @@ __device__ __forceinline__ void compute_k64_from_lds(
       wait_vmcnt_zero();
     }
   }
+  
 #pragma unroll
   for (int m_loop = 0; m_loop < MSubtiles; ++m_loop) {
 #pragma unroll
     for (int n_frag = 0; n_frag < NFragments; ++n_frag) {
+      //
       acc[m_loop][n_frag] = fp8_mmac_16x16x32_direct(
           a_regs[m_loop].fp8x8[0], b_reg[n_frag].fp8x8[0],
           acc[m_loop][n_frag]);
@@ -349,7 +384,7 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
   static_assert(NumWarps == 4, "contiguous FP8 uses four waves per CTA");
   static_assert(NLoopNum == 2, "contiguous FP8 uses four N fragments per warp");
 
-#if !defined(__gfx938__)
+#if !(defined(__gfx938__) || defined(__gfx92a__))
   return;
 #else
 
@@ -412,13 +447,26 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
   }
 
   const int local_m = warp_id * kMmacRows;
-  const int a_lds_write_bytes = local_m * BlockK;
+  // a_lds_write_bytes warp之间一次MLS写入LDS的偏移
+
+#if defined(__gfx92a__)
+  const int a_lds_write_bytes = warp_id * 1024; // yy不一样
+#elif defined(__gfx938__)
+  const int a_lds_write_bytes = local_m * BlockK; // nmz => a_lds_write_bytes = warp_id * 2048
+#endif
+
   const int a_lds_base_addr =
       static_cast<int>(reinterpret_cast<size_t>(a_lds));
   const int logical_n_base =
       n_block_start + warp_id * kNFragments * kMmacCols +
       (lane_id & 15);
-  constexpr int kALdsTileBytes = kMmacRows * BlockK;
+  // kALdsTileBytes m方向偏移
+#if defined(__gfx92a__)
+  constexpr int kALdsTileBytes = 1024; // yy不一样
+#elif defined(__gfx938__)
+  constexpr int kALdsTileBytes = kMmacRows * BlockK; // nmz => kALdsTileBytes = 2048
+#endif
+ 
 
   // 显式 B 寄存器双缓冲。不要用 BOperand 数组，动态 stage 下标会让
   // 当前工具链把它放进 private memory，并触发 VMFault。
@@ -597,6 +645,7 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
       const float row_scale = input_scale[row];
 #pragma unroll
       for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
+
         const int col_base = n_block_start +
                              warp_id * kNFragments * kMmacCols +
                              n_frag * kMmacCols + lane_group * kMmacVgprs;
@@ -677,7 +726,7 @@ void launch_m_grouped_fp8_gemm_nt_contiguous_nloop(torch::Tensor input,
           experts);
 }
 
-bool current_device_is_gfx938() {
+bool current_device_is_valid() {
   int device_id = 0;
   hipError_t err = hipGetDevice(&device_id);
   TORCH_CHECK(err == hipSuccess, "failed to get current HIP device");
@@ -686,7 +735,8 @@ bool current_device_is_gfx938() {
   err = hipGetDeviceProperties(&prop, device_id);
   TORCH_CHECK(err == hipSuccess, "failed to get HIP device properties");
 
-  return std::string(prop.gcnArchName).rfind("gfx938", 0) == 0;
+  std::string arch(prop.gcnArchName);
+  return arch.rfind("gfx938", 0) == 0 || arch.rfind("gfx92a", 0) == 0;
 }
 
 
@@ -704,8 +754,8 @@ torch::Tensor run(torch::Tensor input,
 
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda(),
               "input, packed weight, and output must be CUDA tensors");
-  TORCH_CHECK(current_device_is_gfx938(),
-              "m_grouped_fp8_gemm_nt_contiguous requires gfx938");
+  TORCH_CHECK(current_device_is_valid(),
+              "m_grouped_fp8_gemm_nt_contiguous requires gfx92a/gfx938");
   TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
   TORCH_CHECK(b_qweight.is_contiguous(), "packed weight must be contiguous");
   TORCH_CHECK(output.is_contiguous(), "output must be contiguous");

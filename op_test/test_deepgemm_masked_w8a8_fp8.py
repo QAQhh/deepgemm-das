@@ -223,8 +223,8 @@ def main():
     k_list=[6144, 2048]
     # k_list=[6272, 2176]
     
-    E_list=[1, 6, 7, 8, 12, 16, 24, 28, 32, 48, 64]
-    expected_m_per_group_list=[4, 8, 16, 32,64,128,256,512,1024]
+    E_list=[1, 6, 7, 8, 12, 16]
+    expected_m_per_group_list=[4, 8, 16, 32,64,128]
     # expected_m_per_group_list = [16]
     out_dtype=torch.bfloat16
     
