@@ -48,6 +48,26 @@ void fp8_gemm(
     unsupported_unbuilt_op("fp8_gemm");
 }
 
+void fp8_gemm_hipc(
+    torch::Tensor mat_a,
+    torch::Tensor mat_b,
+    torch::Tensor scale_a,
+    torch::Tensor scale_b,
+    torch::Tensor output,
+    const int64_t m,
+    const int64_t n,
+    const int64_t k,
+    const int64_t batch,
+    const std::string& transpose_flag,
+    const torch::Tensor& alpha,
+    const torch::Tensor& beta,
+    const std::optional<torch::Tensor>& bias) {
+    (void)mat_a; (void)mat_b; (void)scale_a; (void)scale_b; (void)output;
+    (void)m; (void)n; (void)k; (void)batch; (void)transpose_flag;
+    (void)alpha; (void)beta; (void)bias;
+    unsupported_unbuilt_op("fp8_gemm_hipc");
+}
+
 torch::Tensor m_grouped_fp8_gemm_nt_contiguous(
     torch::Tensor input,
     torch::Tensor b_qweight,
@@ -263,6 +283,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     M_GROUP_GEMM_NT_CONTIGUOUS_PYBIND;
     M_GROUP_GEMM_NT_MASKED_PYBIND;
     GEMM_NT;
+    FP8_GEMM_HIPC_PYBIND;
 #endif
     W8A16_LINEAR_PYBIND;
 #ifndef DEEPGEMM_BUILD_ONLY_W8A16
