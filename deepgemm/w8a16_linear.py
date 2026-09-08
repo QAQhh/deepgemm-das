@@ -233,7 +233,7 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
                 "BLOCK_M": 16,
                 "KERNEL_TYPE": 0,
             }
-        )
+        ) 
     elif size_n == 12288 and size_k == 2048 and 5 <= size_m <= 16:
         config.update(
             {
@@ -246,6 +246,174 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
                 "KERNEL_TYPE": 0,
             }
         )
+    elif size_n == 12288 and size_k == 2560 and size_m <= 16:
+            config.update(
+                {
+                    "NUM_K_WARPS": 1,
+                    "N_PER_WARP": 32,
+                    "K_PER_WARP": 256,
+                    "NUM_N_WARPS": 2,
+                    "SPLITK": 1,
+                    "BLOCK_M": 16,
+                    "KERNEL_TYPE": 0,
+                }
+            )
+    elif size_n == 12288 and size_k == 2560 and size_m <= 32:
+        config.update(
+            {
+                "NUM_K_WARPS": 1,
+                "N_PER_WARP": 64,
+                "K_PER_WARP": 64,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 2560 and size_k == 4096 and size_m <= 32:
+        config.update(
+            {
+                "NUM_K_WARPS": 4,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 64,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 18432 and size_k == 2560 and size_m <= 16:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 64,
+                "K_PER_WARP": 256,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 18432 and size_k == 2560 and size_m <= 25:
+        config.update(
+            {
+                "NUM_K_WARPS": 1,
+                "N_PER_WARP": 64,
+                "K_PER_WARP": 256,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 18432 and size_k == 2560 and size_m <= 31:
+        config.update(
+            {
+                "NUM_K_WARPS": 1,
+                "N_PER_WARP": 64,
+                "K_PER_WARP": 128,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 18432 and size_k == 2560 and size_m == 32:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 64,
+                "K_PER_WARP": 256,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 32,
+                "KERNEL_TYPE": 1,
+            }
+        )
+    elif size_n == 2560 and size_k == 9216 and size_m <= 7:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 256,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 4,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 2560 and size_k == 9216 and size_m <= 16:
+        config.update(
+            {
+                "NUM_K_WARPS": 1,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 128,
+                "NUM_N_WARPS": 4,
+                "SPLITK": 8,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 2560 and size_k == 9216 and size_m <= 32:
+        config.update(
+            {
+                "NUM_K_WARPS": 4,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 64,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 10240 and size_k == 2560 and size_m <= 9:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 256,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 10240 and size_k == 2560 and size_m <= 16:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 64,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 10240 and size_k == 2560 and size_m <= 31:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 64,
+                "K_PER_WARP": 128,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 16,
+                "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 10240 and size_k == 2560 and size_m == 32:
+            config.update(
+                {
+                    "NUM_K_WARPS": 4,
+                    "N_PER_WARP": 64,
+                    "K_PER_WARP": 128,
+                    "NUM_N_WARPS": 2,
+                    "SPLITK": 1,
+                    "BLOCK_M": 32,
+                    "KERNEL_TYPE": 1,
+                }
+            )
     elif size_n == 9216 and size_k == 2048 and 2 <= size_m <= 8:
         config.update(
             {
