@@ -145,6 +145,22 @@
         py::arg("beta"),  \
         py::arg("bias"));
 
+#define FP8_GEMM_HIPC_PYBIND \
+    m.def("fp8_gemm_hipc", &deepgemm::fp8_gemm_hipc, "fp8_gemm_hipc", \
+        py::arg("mat_a"), \
+        py::arg("mat_b"), \
+        py::arg("scale_a"), \
+        py::arg("scale_b"), \
+        py::arg("output"), \
+        py::arg("m"),  \
+        py::arg("n"),  \
+        py::arg("k"),  \
+        py::arg("batch"),  \
+        py::arg("transpose_flag"), \
+        py::arg("alpha"), \
+        py::arg("beta"),  \
+        py::arg("bias"));
+
 #define W8A16_LINEAR_PYBIND \
     m.def("w8a16_linear", &deepgemm::w8a16_linear, "w8a16_linear", \
         py::arg("a"), \

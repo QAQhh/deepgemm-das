@@ -24,6 +24,7 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 
 #include "fp8_gemm_hipc.h"
+#include "gemm.h"  // deepgemm::fp8_gemm_hipc declaration
 
 using bhalf_t   = __hip_bfloat16;
 using half_t    = __half;
@@ -1874,3 +1875,30 @@ void run_fp8_gemm_hipc(
                 output.scalar_type());
     }
 }
+
+// ============================================================================
+// deepgemm::fp8_gemm_hipc — op-level entry bound to Python as op.fp8_gemm_hipc.
+// ============================================================================
+// Thin namespaced forwarder over the raw run_fp8_gemm_hipc above so the pybind
+// module (deepgemm_ops.cpp) can reference &deepgemm::fp8_gemm_hipc the same
+// way it references &deepgemm::fp8_gemm. Signature / semantics are identical
+// (incl. the mat_a<->mat_b and scale_a<->scale_b swap documented above).
+namespace deepgemm {
+void fp8_gemm_hipc(
+                    torch::Tensor mat_a,
+                    torch::Tensor mat_b,
+                    torch::Tensor scale_a,
+                    torch::Tensor scale_b,
+                    torch::Tensor output,
+                    const int64_t m,
+                    const int64_t n,
+                    const int64_t k,
+                    const int64_t batch,
+                    const std::string& transpose_flag,
+                    const torch::Tensor& alpha,
+                    const torch::Tensor& beta,
+                    const std::optional<torch::Tensor>& bias) {
+    ::run_fp8_gemm_hipc(mat_a, mat_b, scale_a, scale_b, output,
+                        m, n, k, batch, transpose_flag, alpha, beta, bias);
+}
+}  // namespace deepgemm
