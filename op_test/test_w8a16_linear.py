@@ -7,8 +7,11 @@ import triton.language as tl
 import deepgemm
 
 
-PERF_M = [1, 2, 4, 8, 16, 32, 128, 256, 512, 1024]
-PERF_NK = [(9216, 2048), (2048, 4096), (5120, 2048)]
+# PERF_M = [1, 2, 4, 8, 16, 32, 128, 256, 512, 1024]
+# PERF_NK = [(12288, 2048)]
+# PERF_NK = [(9216, 2048), (2048, 4096), (12288, 2048)]
+PERF_M = list(range(1, 33))
+PERF_NK = [(12288, 2560), (2560, 4096), (18432, 2560), (2560, 9216), (10240, 2560)]
 SHAPES = [(m, n, k) for n, k in PERF_NK for m in PERF_M]
 
 
@@ -120,11 +123,35 @@ def check_close(name, out, ref, atol=0.5, rtol=0.02):
     print(f"{name}: passed, max_abs_diff={max_diff:.6f}")
 
 
-def do_bench(fn, warmup=50, rep=200):
+def _is_type2_raw_config(cfg):
+    return int(cfg.get("KERNEL_TYPE", 0)) == 2 and int(cfg.get("WEIGHT_LAYOUT", 0)) == 0
+
+
+def do_bench(fn, cfg=None, warmup=50, rep=200, cache_mode="cold"):
+    if cache_mode == "cold":
+        def cold_fn():
+            if cfg is not None and _is_type2_raw_config(cfg):
+                deepgemm.clear_w8a16_dequant_cache()
+            return fn()
+
+        for _ in range(warmup):
+            cold_fn()
+        torch.cuda.synchronize()
+        # This Triton version clears L2 before each measured run.  The wrapper
+        # above also clears deepgemm's dequant cache for KERNEL_TYPE=2.
+        return triton.testing.do_bench(cold_fn, warmup=0, rep=rep)
+
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
-    return triton.testing.do_bench(fn, warmup=0, rep=rep)
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(rep):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) / rep
 
 
 def config_tag(cfg):
@@ -151,9 +178,9 @@ def run_correctness():
         check_close(f"M={m} N={n} K={k}", out, ref)
 
 
-def run_perf():
+def run_perf(cache_mode="cold"):
     print("=" * 80)
-    print("Performance: deepgemm.w8a16_linear")
+    print(f"Performance: deepgemm.w8a16_linear ({cache_mode} cache)")
     print("=" * 80)
     print(f"{'M':>6s} {'N':>6s} {'K':>6s} {'path':>8s} {'us':>10s}  config")
     print("-" * 96)
@@ -163,7 +190,7 @@ def run_perf():
             cfg = deepgemm.get_w8a16_linear_config(m, n, k)
             kernel_type = int(cfg.get("KERNEL_TYPE", 0))
             path = {0: "decode", 1: "prefill", 2: "gemm"}.get(kernel_type, f"kt{kernel_type}")
-            us = do_bench(lambda: deepgemm.w8a16_linear(x, w, scale)) * 1000.0
+            us = do_bench(lambda: deepgemm.w8a16_linear(x, w, scale), cfg=cfg, cache_mode=cache_mode) * 1000.0
             print(f"{m:6d} {n:6d} {k:6d} {path:>8s} {us:9.2f}u  {config_tag(cfg)}")
         print()
 
@@ -172,15 +199,21 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--perf", action="store_true", help="run performance test")
     parser.add_argument("--correctness-only", action="store_true", help="run correctness only")
+    parser.add_argument(
+        "--cache-mode",
+        choices=("cold", "hot"),
+        default="cold",
+        help="performance cache mode; cold clears L2 and KERNEL_TYPE=2 dequant cache, default: cold",
+    )
     args = parser.parse_args()
 
     if args.perf:
-        run_perf()
+        run_perf(args.cache_mode)
     elif args.correctness_only:
         run_correctness()
     else:
         run_correctness()
-        run_perf()
+        run_perf(args.cache_mode)
 
 
 if __name__ == "__main__":
