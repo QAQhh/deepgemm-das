@@ -32,3 +32,6 @@ csrc/**/*.hip
 csrc/**/*_hip.cuh
 csrc/**/*_hip.hpp
 csrc/**/*_hip.h
+
+# Ignore output .csv files.
+op_test/*.csv
