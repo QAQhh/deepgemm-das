@@ -306,7 +306,7 @@ __forceinline__  __device__ void inline_vgpr_init_zero(VEC &dst, const int idx) 
 
 template<typename VEC>
 __forceinline__  __device__ void inline_vgpr4_init_zero(VEC &dst) {
-#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__)
   asm ("v_mov_b64 %0, 0x0\n\t"
        "v_mov_b64 %1, 0x0\n\t"
       : "=v"(dst.u64[0]), "=v"(dst.u64[1])
@@ -323,7 +323,7 @@ __forceinline__  __device__ void inline_vgpr4_init_zero(VEC &dst) {
 
 template<typename VEC>
 __forceinline__  __device__ void inline_vgpr4_init_zero_4x4x4(VEC s_reg[4][4]) {
-#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__)
   asm ("v_mov_b64 %0, 0x0\n\t"
        "v_mov_b64 %1, 0x0\n\t"
        "v_mov_b64 %2, 0x0\n\t"
@@ -373,7 +373,7 @@ __forceinline__  __device__ void inline_vgpr4_init_zero_4x4x4(VEC s_reg[4][4]) {
 
 template<typename VEC>
 __forceinline__  __device__ void inline_vgpr4_init_zero_4x2x4(VEC s_reg[4][4]) {
-#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__)
   asm ("v_mov_b64 %0, 0x0\n\t"
        "v_mov_b64 %1, 0x0\n\t"
        "v_mov_b64 %2, 0x0\n\t"
@@ -408,7 +408,7 @@ __forceinline__  __device__ void inline_vgpr4_init_zero_4x2x4(VEC s_reg[4][4]) {
 
 template<typename VEC>
 __forceinline__  __device__ void inline_vgpr4_init_zero_1x4x4(VEC s_reg[1][4]) {
-#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__)
   asm ("v_mov_b64 %0, 0x0\n\t"
        "v_mov_b64 %1, 0x0\n\t"
        "v_mov_b64 %2, 0x0\n\t"
@@ -424,7 +424,7 @@ __forceinline__  __device__ void inline_vgpr4_init_zero_1x4x4(VEC s_reg[1][4]) {
 
 template<typename VEC>
 __forceinline__  __device__ void inline_vgpr4_init_zero_1x2x4(VEC s_reg[1][4]) {
-#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx938__)
   asm ("v_mov_b64 %0, 0x0\n\t"
        "v_mov_b64 %1, 0x0\n\t"
        "v_mov_b64 %2, 0x0\n\t"
@@ -594,7 +594,7 @@ __device__ __forceinline__ vec<uint,4> tcp_cache_swizzle_func_b8(const T* ptr) {
 
 template<int r, int t, class DataType>
 __forceinline__ __device__ void inline_matrix_load_64x16_b8_lds_transpose(DataType *shared_addr, vec4_uint srsrc, int lds_offset, const int matrix_offset) {
-#if defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
+#if defined(__gfx938__) || defined(__gfx92a__)
     int lds_addr_per_wave = reinterpret_cast<size_t>(shared_addr) + (lds_offset);
     if constexpr (r && t) {
         MATRIX_LOAD_64x16_B8_LDS_TRANSPOSE(lds_addr_per_wave, srsrc, matrix_offset, r, t);
@@ -618,7 +618,7 @@ __forceinline__ __device__ void inline_matrix_load_64x16_b8_lds_transpose(DataTy
 
 template<int r, int t, class DataType>
 __forceinline__ __device__ void inline_matrix_load_64x32_b8_lds_rearrange(DataType *shared_addr, vec4_uint srsrc, int lds_offset, const int matrix_offset) {
-#if defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
+#if defined(__gfx938__) || defined(__gfx92a__)
     int lds_addr_per_wave = reinterpret_cast<size_t>(shared_addr) + (lds_offset);
     if constexpr (r && t) {
         MATRIX_LOAD_64x32_B8_LDS_REARRANGE(lds_addr_per_wave, srsrc, matrix_offset, r, t);
