@@ -161,7 +161,7 @@ def _is_gfx936_contiguous_arch(arch: str) -> bool:
 
 
 def _is_fp8_low_latency_arch(arch: str) -> bool:
-    return arch in ("gfx938", "gfx946")
+    return arch == "gfx938"
 
 
 def pack_i8_contiguous_weight_gfx936_w6(weight_enk: torch.Tensor) -> torch.Tensor:
@@ -517,7 +517,7 @@ def marlin_fp8_masked_weight(
         return pack_int8_weight_enk_to_w6_low_latency(weight)
     if arch == "gfx92a":
         return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
-    raise RuntimeError(f"marlin_fp8_masked_weight does not support GPU arch {arch}; expected gfx938/gfx946")
+    raise RuntimeError(f"marlin_fp8_masked_weight does not support GPU arch {arch}; expected gfx938")
 
 
 def marlin_fp8_contiguous_weight(
@@ -530,7 +530,7 @@ def marlin_fp8_contiguous_weight(
         return pack_int8_weight_enk_to_w6_low_latency(weight)
     if arch == "gfx92a":
         return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
-    raise RuntimeError(f"marlin_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx938/gfx946")
+    raise RuntimeError(f"marlin_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx938")
 
 
 pack_i8_contiguous_weight = marlin_i8_contiguous_weight

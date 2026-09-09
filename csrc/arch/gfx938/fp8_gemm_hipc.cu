@@ -167,7 +167,7 @@ __host__ __device__ __forceinline__ bhalf_t float2bfloat16_nonan(float f) {
 
 __host__ __device__ __forceinline__ vec2_bf16 DownCastPair_f32_bf16(const vec2_fp32& source) {
 #if 0 /* disabled by -frewrite-includes */
-#if defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
+#if defined(__gfx938__) || defined(__gfx92a__)
 #endif
 #endif /* disabled by -frewrite-includes */
 #if 1 /* evaluated by -frewrite-includes */

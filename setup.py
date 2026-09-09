@@ -64,11 +64,6 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/wfp4a16_masked_launch.cu',
 ]
 
-GFX946_SOURCES: List[str] = [
-    './csrc/arch/gfx946/w8a8_fp8/ops/w8a8_fp8_contiguous_op.cu',
-    './csrc/arch/gfx946/w8a8_fp8/ops/w8a8_fp8_masked_op.cu',
-    './csrc/arch/gfx946/w8a8_fp8/masked/kernels/w8a8_fp8_masked_kernel.cu',
-]
 
 SOURCE_SCAN_PATTERNS = [
     './csrc/*.cpp',
@@ -84,7 +79,6 @@ SOURCE_GROUP_ORDER = [
     'gfx92a',
     'gfx936',
     'gfx938',
-    'gfx946',
 ]
 
 SOURCE_GROUPS: Dict[str, List[str]] = {
@@ -92,7 +86,6 @@ SOURCE_GROUPS: Dict[str, List[str]] = {
     'gfx936_gfx938_shared': GFX936_GFX938_SHARED_SOURCES,
     'gfx936': GFX936_SOURCES,
     'gfx938': GFX938_SOURCES,
-    'gfx946': GFX946_SOURCES,
     'gfx92a': GFX92a_SOURCES,
 }
 
@@ -101,7 +94,6 @@ SOURCE_GROUP_ARCHS: Dict[str, Optional[Sequence[str]]] = {
     'gfx936_gfx938_shared': ('gfx92a', 'gfx936', 'gfx938'),
     'gfx936': ('gfx936',),
     'gfx938': ('gfx938',),
-    'gfx946': ('gfx946',),
     'gfx92a': ('gfx92a',),
 }
 
@@ -283,11 +275,8 @@ def _validate_requested_archs(target_archs: List[str]) -> None:
     active_archs = _active_kernel_archs()
     if not any(arch in active_archs for arch in target_archs):
         raise RuntimeError(
-            f'DeepGEMM has no active kernel source group for target archs {target_archs}. '
-            'gfx946 is reserved but has no sources in this tree yet.'
+            f'DeepGEMM has no active kernel source group for target archs {target_archs}.'
         )
-    if 'gfx946' in target_archs and not GFX946_SOURCES:
-        print('Warning: gfx946 target requested, but GFX946_SOURCES is empty; no gfx946 kernels will be built.')
 
 
 def _resolve_group_archs(group: str, target_archs: List[str]) -> List[str]:
@@ -709,8 +698,6 @@ def get_extensions():
         define_macros.append(("DEEPGEMM_ENABLE_GFX936", "1"))
     if "gfx938" in enabled_archs:
         define_macros.append(("DEEPGEMM_ENABLE_GFX938", "1"))
-    if "gfx946" in enabled_archs:
-        define_macros.append(("DEEPGEMM_ENABLE_GFX946", "1"))
     # 全局默认编译选项（移除链接选项，链接选项应该在 extra_link_args 中）
     extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w', '-mllvm', '-support-768-vgprs=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
     if torch_version_over110():
