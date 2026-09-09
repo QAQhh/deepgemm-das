@@ -7,6 +7,8 @@
 
 #include "m_grouped_gemm_nt_masked.h"
 
+#include <cstdint>
+
 // template <typename T>
 // __forceinline__ __device__ void buffer_load_reg_dwordx4___(const T *ptr, vec<int, 4> &rsrc, const int vindex, int offset)
 // { // const int offset
@@ -32,6 +34,51 @@ namespace deepgemm
 {
       using bhalf_t = __hip_bfloat16;
       using namespace MASKED_UTILS;
+      using uintx4 = vec<uint32_t, 4>;
+
+      __device__ __forceinline__ uintx4 make_no_swizzle_buffer_resource(
+          const void *__restrict__ ptr,
+          uint32_t range_bytes)
+      {
+        uintx4 global_ptr;
+        *reinterpret_cast<uint64_t *>(&global_ptr) = reinterpret_cast<uint64_t>(ptr);
+        global_ptr[2] = range_bytes;
+        global_ptr[3] = 0x00020000;
+        return global_ptr;
+      }
+
+      __device__ __forceinline__ uintx4 force_buffer_resource_sgpr(uintx4 resource)
+      {
+        uintx4 sgpr_resource;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+          sgpr_resource[i] = __builtin_amdgcn_readfirstlane(resource[i]);
+        }
+        return sgpr_resource;
+      }
+
+      __device__ __forceinline__ vec<int32_t, 4> buffer_load_dwordx4_to_vgpr_i32(
+          const uintx4 &global_ptr,
+          int byte_offset)
+      {
+        uintx4 data_words;
+        asm volatile("buffer_load_dwordx4 %0,%1,%2,0 offen offset:0\n"
+                     : "=v"(data_words)
+                     : "v"(byte_offset), "s"(global_ptr)
+                     : "memory");
+        return *reinterpret_cast<vec<int32_t, 4> *>(&data_words);
+      }
+
+      __device__ __forceinline__ void wait_vmcnt_5()
+      {
+        asm volatile("s_waitcnt vmcnt(5)" ::: "memory");
+      }
+
+      __device__ __forceinline__ void wait_vmcnt_0()
+      {
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+      }
 
       template <int M, int N, int K, int BLOCK_M, int BLOCK_N, int BLOCK_K, int WARP_M, int WARP_N, int NUM_WARPS, int K_SCALE_RANGE, int N_SCALE_RANGE, int CUs>
       __global__ __launch_bounds__(256, 1) void kGroupGemm_aggressive(const char *__restrict__ matrixA,
@@ -313,9 +360,14 @@ namespace deepgemm
             const int32_t lane_offset_N = ld_row_N * LD_N_ROW_STRIDE + ld_col * LD_N_COL_STRIDE;
             // base ptr
             const char *cur_M_base = cur_matrixA + tile_m * BLOCK_M * K;
-            const char *cur_N_base = cur_matrixB + tile_n * LD_ELEMENTS_PER_BLOCK;
-            const char *cur_M_warp_base = cur_M_base;
-            const char *cur_N_warp_base = cur_N_base + warp_offset_N;
+            const uintx4 matrixA_resource =
+                force_buffer_resource_sgpr(
+                    make_no_swizzle_buffer_resource(
+                        cur_M_base, static_cast<uint32_t>(BLOCK_M * K + 16)));
+            const uintx4 matrixB_resource =
+                force_buffer_resource_sgpr(
+                    make_no_swizzle_buffer_resource(
+                        cur_matrixB, static_cast<uint32_t>(N * K)));
             bhalf_t *cur_matrixC_warp_base = cur_matrixC + tile_m * BLOCK_M * N + tile_n * BLOCK_N + warp_idx * MMA_N;
             int32_t sa_offset = e * M + tile_m * BLOCK_M + ld_row;
             float input_scale = matrixA_scale[sa_offset];
@@ -334,26 +386,37 @@ namespace deepgemm
 #pragma unroll
             for (int k = 0; k < (PIPE_STAGE - 1); k++)
             {
-              const vec<int32_t, 4> *addr_a_next = reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-              rA[k % PIPE_STAGE].int_arr[0] = addr_a_next[0];
+              const int a_byte_offset = k * LD_M_ITERK_STRIDE + lane_offset_M_;
+              rA[k % PIPE_STAGE].int_arr[0] =
+                  buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);
+#pragma unroll
               for (int n = 0; n < N_REPEAT; ++n)
               {
-                const vec<int32_t, 4> *addr_b_next = reinterpret_cast<const vec<int32_t, 4> *>(cur_N_warp_base + k * LD_N_ITERK_STRIDE + lane_offset_N + n * NUM_WARPS * LD_ELEMENTS_PER_WARP);
-                rB[k % PIPE_STAGE][n].int_arr[0] = addr_b_next[0];
+                const int b_byte_offset =
+                    tile_n * LD_ELEMENTS_PER_BLOCK + warp_offset_N +
+                    k * LD_N_ITERK_STRIDE + lane_offset_N +
+                    n * NUM_WARPS * LD_ELEMENTS_PER_WARP;
+                rB[k % PIPE_STAGE][n].int_arr[0] =
+                    buffer_load_dwordx4_to_vgpr_i32(matrixB_resource, b_byte_offset);
               }
             }
 #pragma unroll
             for (int k = (PIPE_STAGE - 1); k < K_ITERS; k++)
             {
-              const vec<int32_t, 4> *addr_a_next = reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-              // 使用 k_next 计算地址
-              rA[k % PIPE_STAGE].int_arr[0] = addr_a_next[0];
-
+              const int a_byte_offset = k * LD_M_ITERK_STRIDE + lane_offset_M_;
+              rA[k % PIPE_STAGE].int_arr[0] =
+                  buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);
+#pragma unroll
               for (int n = 0; n < N_REPEAT; ++n)
               {
-                const vec<int32_t, 4> *addr_b_next = reinterpret_cast<const vec<int32_t, 4> *>(cur_N_warp_base + k * LD_N_ITERK_STRIDE + lane_offset_N + n * NUM_WARPS * LD_ELEMENTS_PER_WARP);
-                rB[k % PIPE_STAGE][n].int_arr[0] = addr_b_next[0];
+                const int b_byte_offset =
+                    tile_n * LD_ELEMENTS_PER_BLOCK + warp_offset_N +
+                    k * LD_N_ITERK_STRIDE + lane_offset_N +
+                    n * NUM_WARPS * LD_ELEMENTS_PER_WARP;
+                rB[k % PIPE_STAGE][n].int_arr[0] =
+                    buffer_load_dwordx4_to_vgpr_i32(matrixB_resource, b_byte_offset);
               }
+              wait_vmcnt_5();
               __builtin_amdgcn_sched_barrier(0);
               for (int32_t r = 0; r < 4; ++r)
               {
@@ -370,6 +433,7 @@ namespace deepgemm
             for (int k = K_ITERS; k < K_ITERS + (PIPE_STAGE - 1); k++)
             {
 
+              wait_vmcnt_0();
               for (int32_t r = 0; r < 4; ++r)
               {
                 rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int_arr[0][r] = __shfl(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int_arr[0][r], shfl_src_lane);
