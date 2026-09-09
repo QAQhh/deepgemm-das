@@ -3,8 +3,8 @@ from typing import Optional, Dict, Any
 from . import op
 from .print_size import PRINT_SIZE_ENABLED, print_contiguous_size
 from .group_gemm_weight_pack import (
-    I8_LAYOUT_MODE_MASKED_LAYOUT,
-    I8_LAYOUT_MODE_W6,
+    I8_LAYOUT_MODE_MASKED_LAYOUT_ASM,
+    I8_LAYOUT_MODE_W6_HIPC,
     _get_current_gfx_arch,
     _is_gfx936_contiguous_arch,
     _resolve_i8_layout_mode_from_config,
@@ -184,7 +184,7 @@ def m_grouped_i8_gemm_nt_contiguous(
         b_qweight = b[0]
         if shuffle_unique == 1:
             mode = _resolve_i8_layout_mode_from_config(config)
-            if mode == I8_LAYOUT_MODE_W6:
+            if mode == I8_LAYOUT_MODE_W6_HIPC:
                 if b_qweight.dim() != 6:
                     raise ValueError(
                         "gfx936 mode=1 expects W6 packed weight "
@@ -194,7 +194,7 @@ def m_grouped_i8_gemm_nt_contiguous(
                 return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(
                     a, b, output, m_indices, hipc_config
                 )
-            if mode == I8_LAYOUT_MODE_MASKED_LAYOUT:
+            if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM:
                 if arch != "gfx936":
                     raise AssertionError(
                         "m_grouped_i8_gemm_nt_contiguous mode=2 is only implemented for gfx936"
@@ -273,7 +273,7 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx936_masked_layout_impl(
         a_scale,
         b_scale,
         m_indices,
-        I8_LAYOUT_MODE_MASKED_LAYOUT,
+        I8_LAYOUT_MODE_MASKED_LAYOUT_ASM,
     )
 
 

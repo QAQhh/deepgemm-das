@@ -9,11 +9,16 @@ _CUSTOMER_N_TILE = 16
 _CUSTOMER_K_TILE = 16
 _CUSTOMER_K_PACK = _CUSTOMER_K_TILE * 4
 
-I8_LAYOUT_MODE_W6 = 1
-I8_LAYOUT_MODE_MASKED_LAYOUT = 2
+I8_LAYOUT_MODE_W6_HIPC = 1
+I8_LAYOUT_MODE_MASKED_LAYOUT_ASM = 2
+
+# Backward-compatible aliases for older callers/configs.
+I8_LAYOUT_MODE_W6 = I8_LAYOUT_MODE_W6_HIPC
+I8_LAYOUT_MODE_MASKED_LAYOUT = I8_LAYOUT_MODE_MASKED_LAYOUT_ASM
+
 # To default gfx936 shuffle_unique=1 to mode 2, change only this line.
-I8_LAYOUT_MODE_DEFAULT = I8_LAYOUT_MODE_W6
-_I8_LAYOUT_MODES = (I8_LAYOUT_MODE_W6, I8_LAYOUT_MODE_MASKED_LAYOUT)
+I8_LAYOUT_MODE_DEFAULT = I8_LAYOUT_MODE_W6_HIPC
+_I8_LAYOUT_MODES = (I8_LAYOUT_MODE_W6_HIPC, I8_LAYOUT_MODE_MASKED_LAYOUT_ASM)
 
 BF16_MASKED_BM64_BN256_BK128_AUTO_MODE = 2000
 BF16_MASKED_BM64_BN256_BK128_SMALL_M_MODE = 2001
@@ -125,8 +130,8 @@ def _resolve_i8_layout_mode(mode: Any) -> int:
     value = int(mode)
     if value not in _I8_LAYOUT_MODES:
         raise ValueError(
-            "INT8 layout mode must be 1 (current W6 layout) or "
-            f"2 (masked/marlin2 layout), got {mode}"
+            "INT8 layout mode must be 1 (W6 HIPC layout) or "
+            f"2 (masked-layout ASM), got {mode}"
         )
     return value
 
@@ -438,14 +443,14 @@ def marlin_i8_contiguous_weight(
     arch = _resolve_arch(arch)
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
     mode = _resolve_i8_layout_mode(mode)
-    if mode == I8_LAYOUT_MODE_MASKED_LAYOUT and shuffle_unique != 1:
+    if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM and shuffle_unique != 1:
         raise ValueError("INT8 layout mode=2 is only valid with shuffle_unique=1")
     if arch == "gfx938":
-        if mode != I8_LAYOUT_MODE_W6:
+        if mode != I8_LAYOUT_MODE_W6_HIPC:
             raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
         return pack_int8_weight_enk_to_w6_low_latency(weight)
     if _is_gfx936_contiguous_arch(arch):
-        if mode == I8_LAYOUT_MODE_MASKED_LAYOUT:
+        if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM:
             if arch != "gfx936":
                 raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
             return pack_i8_masked_weight_gfx936_asm_inplace(weight)
@@ -469,14 +474,14 @@ def marlin_i8_masked_weight(
     arch = _resolve_arch(arch)
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
     mode = _resolve_i8_layout_mode(mode)
-    if mode == I8_LAYOUT_MODE_MASKED_LAYOUT and shuffle_unique != 1:
+    if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM and shuffle_unique != 1:
         raise ValueError("INT8 layout mode=2 is only valid with shuffle_unique=1")
     if arch == "gfx938":
-        if mode != I8_LAYOUT_MODE_W6:
+        if mode != I8_LAYOUT_MODE_W6_HIPC:
             raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
         return pack_int8_weight_enk_to_w6_low_latency(weight)
     if _is_gfx936_contiguous_arch(arch):
-        if mode == I8_LAYOUT_MODE_MASKED_LAYOUT:
+        if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM:
             if arch != "gfx936":
                 raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
             return pack_i8_masked_weight_gfx936_asm_inplace(weight)
