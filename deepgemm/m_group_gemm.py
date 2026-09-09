@@ -212,34 +212,19 @@ def m_grouped_fp8_gemm_nt_masked_ll(
 ) -> torch.Tensor:
     
     del config
+    if block_wise:
+        raise RuntimeError("m_grouped_fp8_gemm_nt_masked only supports channel-wise non-block-wise scales")
     cu = _resolve_masked_ll_cu(cu)
-
-    experts = int(a[0].shape[0])
-    if int(masked_m.numel()) != experts:
-        raise ValueError(
-            f"masked_m length {masked_m.numel()} != expert count from a[0] ({experts})"
-        )
-    if int(b[0].shape[0]) != experts:
-        raise ValueError(
-            f"b[0].shape[0] ({b[0].shape[0]}) != expert count ({experts})"
-        )
 
     matrix_a, a_scale = a
     matrix_b, b_scale = b
 
-    if not block_wise:
-        if a_scale.dim() == 3:
-            a_scale = a_scale.squeeze(-1)
-        if b_scale.dim() == 3:
-            b_scale = b_scale.squeeze(-1)
-    if not a_scale.is_contiguous():
-        raise ValueError("a_scale must be contiguous")
-    if not b_scale.is_contiguous():
-        raise ValueError("b_scale must be contiguous")
-    if masked_m.dtype != torch.int32:
-        raise ValueError(f"masked_m must be torch.int32, got {masked_m.dtype}")
-    masked_m_i32 = masked_m
+    if a_scale.dim() == 3:
+        a_scale = a_scale.squeeze(-1)
+    if b_scale.dim() == 3:
+        b_scale = b_scale.squeeze(-1)
 
+    experts = int(matrix_a.shape[0])
     expected_m_per_group = int(expected_m_per_group)
     if PRINT_SIZE_ENABLED:
         print_low_latency_masked_size(
@@ -248,12 +233,12 @@ def m_grouped_fp8_gemm_nt_masked_ll(
             matrix_b,
             a_scale,
             b_scale,
-            masked_m_i32,
+            masked_m,
             d,
             expected_m_per_group,
             experts,
             cu=cu,
-            block_wise=block_wise,
+            block_wise=False,
             over_lap=enable_overlap,
             signal=signal,
         )
@@ -263,12 +248,12 @@ def m_grouped_fp8_gemm_nt_masked_ll(
         matrix_b,
         a_scale,
         b_scale,
-        masked_m_i32,
+        masked_m,
         d,
         expected_m_per_group,
         experts,
         cu,
-        block_wise,
+        False,
         enable_overlap,
         signal,
     )

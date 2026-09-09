@@ -922,20 +922,37 @@ namespace deepgemm
           const c10::optional<torch::Tensor> &signal)
       {
         // check basic info
-        TORCH_CHECK(matri_a_scale.is_contiguous(), "expect tensor matri_a_scale is_contiguous which is not");
         TORCH_CHECK(matrix_a.dim() == 3, "expect tensor matrix_a is 3 which is ", matrix_a.dim());
         TORCH_CHECK(matrix_b.dim() == 6, "expect tensor matrix_b is 6 which is ", matrix_b.dim());
-        TORCH_CHECK(matri_a_scale.dim() == b_block_wise ? 3 : 2, "expect tensor matri_a_scale is", b_block_wise ? 3 : 2, "which is ", matri_a_scale.dim());
-        TORCH_CHECK(
-            B_TENSOR_WISE ? (!b_block_wise && (matrixb_scale.dim() == 1 || (matrixb_scale.dim() == 2 && matrixb_scale.size(1) == 1)))
-                          : (matrixb_scale.dim() == (b_block_wise ? 3 : 2)),
-            B_TENSOR_WISE ? "expect tensor-wise matrixb_scale shape [E] or [E,1] for non-block-wise"
-                          : "expect tensor matrixb_scale dim mismatch");
-        TORCH_CHECK(matrixb_scale.size(0) == experts,
-                    "matrixb_scale expert dim mismatch, got ", matrixb_scale.size(0), " expected ", experts);
         TORCH_CHECK(actual_tokens.dim() == 1, "expect tensor actual_tokens is 1 which is ", actual_tokens.dim());
         TORCH_CHECK(matrix_c.dim() == 3, "expect tensor matrix_c is 3 which is ", matrix_c.dim());
-        TORCH_CHECK(matrix_a.size(0) == matrix_b.size(0), "expect same experts in  matrix_a ", matrix_a.size(0), "and matrix_b ", matrix_b.size(0));
+        TORCH_CHECK(matrix_a.is_cuda() && matrix_b.is_cuda() && matri_a_scale.is_cuda() &&
+                        matrixb_scale.is_cuda() && actual_tokens.is_cuda() && matrix_c.is_cuda(),
+                    "low_latency_grouped_gemm expects CUDA tensors");
+        TORCH_CHECK(matrix_a.is_contiguous(), "matrix_a must be contiguous");
+        TORCH_CHECK(matrix_b.is_contiguous(), "matrix_b must be contiguous");
+        TORCH_CHECK(matrix_c.is_contiguous(), "matrix_c must be contiguous");
+        TORCH_CHECK(matri_a_scale.is_contiguous(), "matrix_a_scale must be contiguous");
+        TORCH_CHECK(matrixb_scale.is_contiguous(), "matrix_b_scale must be contiguous");
+        TORCH_CHECK(actual_tokens.is_contiguous(), "actual_tokens must be contiguous");
+        TORCH_CHECK(actual_tokens.scalar_type() == at::ScalarType::Int, "actual_tokens must be int32");
+        TORCH_CHECK(matri_a_scale.scalar_type() == at::ScalarType::Float, "matrix_a_scale must be float32");
+        TORCH_CHECK(matrixb_scale.scalar_type() == at::ScalarType::Float, "matrix_b_scale must be float32");
+        TORCH_CHECK(matrix_c.scalar_type() == at::ScalarType::BFloat16, "matrix_c must be bfloat16");
+        TORCH_CHECK(matrix_a.scalar_type() == at::ScalarType::Char || matrix_a.scalar_type() == at::kFloat8_e4m3fn,
+                    "matrix_a must be int8 or float8_e4m3fn");
+        TORCH_CHECK(matrix_b.scalar_type() == matrix_a.scalar_type(), "matrix_b dtype must match matrix_a dtype");
+        TORCH_CHECK(max_tokens > 0, "max_tokens must be positive");
+        TORCH_CHECK(experts > 0, "experts must be positive");
+        TORCH_CHECK(cu_s > 0, "cu_s must be positive");
+        TORCH_CHECK(matrix_a.size(0) == experts, "matrix_a expert dim mismatch, got ", matrix_a.size(0), " expected ", experts);
+        TORCH_CHECK(matrix_b.size(0) == experts, "matrix_b expert dim mismatch, got ", matrix_b.size(0), " expected ", experts);
+        TORCH_CHECK(matrix_c.size(0) == experts, "matrix_c expert dim mismatch, got ", matrix_c.size(0), " expected ", experts);
+        TORCH_CHECK(actual_tokens.numel() == experts,
+                    "actual_tokens length mismatch, got ", actual_tokens.numel(), " expected ", experts);
+        TORCH_CHECK(matrix_c.size(1) == matrix_a.size(1),
+                    "matrix_c M mismatch, got ", matrix_c.size(1), " expected ", matrix_a.size(1));
+
         int32_t n = matrix_c.size(2);
         int32_t k = matrix_a.size(2);
         int32_t n_out = matrix_b.size(2);
@@ -948,6 +965,37 @@ namespace deepgemm
         torch::ScalarType type_a = matrix_a.scalar_type();
         TORCH_CHECK(b_k == k, "matrix_b k miss match, k_out ", k_out, "k_mid ", k_mid, "k_in ", k_in, "k ", k);
         TORCH_CHECK(b_n == n, "matrix_b n miss match, n_out ", n_out, "n_in ", n_in, "n ", n);
+
+        if constexpr (B_TENSOR_WISE)
+        {
+          TORCH_CHECK(!b_block_wise, "tensor-wise FP8 masked GEMM does not support block_wise");
+          TORCH_CHECK(matri_a_scale.dim() == 2, "tensor-wise matrix_a_scale must be [E,M]");
+          TORCH_CHECK(matrixb_scale.dim() == 1 || (matrixb_scale.dim() == 2 && matrixb_scale.size(1) == 1),
+                      "tensor-wise matrix_b_scale must be [E] or [E,1]");
+          TORCH_CHECK(matri_a_scale.size(0) == experts, "matrix_a_scale expert dim mismatch");
+          TORCH_CHECK(matri_a_scale.size(1) == matrix_a.size(1), "matrix_a_scale M dim mismatch");
+          TORCH_CHECK(matrixb_scale.size(0) == experts, "matrix_b_scale expert dim mismatch");
+        }
+        else if (b_block_wise)
+        {
+          TORCH_CHECK(matri_a_scale.dim() == 3, "block-wise matrix_a_scale must be [E,M,K/128]");
+          TORCH_CHECK(matrixb_scale.dim() == 3, "block-wise matrix_b_scale must be [E,N/128,K/128]");
+          TORCH_CHECK(matri_a_scale.size(0) == experts, "matrix_a_scale expert dim mismatch");
+          TORCH_CHECK(matri_a_scale.size(1) == matrix_a.size(1), "matrix_a_scale M dim mismatch");
+          TORCH_CHECK(matri_a_scale.size(2) == k / 128, "matrix_a_scale K dim mismatch");
+          TORCH_CHECK(matrixb_scale.size(0) == experts, "matrix_b_scale expert dim mismatch");
+          TORCH_CHECK(matrixb_scale.size(1) == n / 128, "matrix_b_scale N dim mismatch");
+          TORCH_CHECK(matrixb_scale.size(2) == k / 128, "matrix_b_scale K dim mismatch");
+        }
+        else
+        {
+          TORCH_CHECK(matri_a_scale.dim() == 2, "channel-wise matrix_a_scale must be [E,M]");
+          TORCH_CHECK(matrixb_scale.dim() == 2, "channel-wise matrix_b_scale must be [E,N]");
+          TORCH_CHECK(matri_a_scale.size(0) == experts, "matrix_a_scale expert dim mismatch");
+          TORCH_CHECK(matri_a_scale.size(1) == matrix_a.size(1), "matrix_a_scale M dim mismatch");
+          TORCH_CHECK(matrixb_scale.size(0) == experts, "matrix_b_scale expert dim mismatch");
+          TORCH_CHECK(matrixb_scale.size(1) == n, "matrix_b_scale N dim mismatch");
+        }
         // get device ptr
         const char *matrixA = reinterpret_cast<const char *>(matrix_a.data_ptr());
         const char *matrixB = reinterpret_cast<const char *>(matrix_b.data_ptr());
