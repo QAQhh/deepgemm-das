@@ -258,7 +258,7 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
                     "KERNEL_TYPE": 0,
                 }
             )
-    elif size_n == 12288 and size_k == 2560 and size_m <= 32:
+    elif size_n == 12288 and size_k == 2560 and size_m <= 31:
         config.update(
             {
                 "NUM_K_WARPS": 1,
@@ -268,6 +268,18 @@ def get_w8a16_linear_config(size_m: int, size_n: int, size_k: int) -> Dict[str, 
                 "SPLITK": 1,
                 "BLOCK_M": 16,
                 "KERNEL_TYPE": 0,
+            }
+        )
+    elif size_n == 12288 and size_k == 2560 and size_m == 32:
+        config.update(
+            {
+                "NUM_K_WARPS": 2,
+                "N_PER_WARP": 32,
+                "K_PER_WARP": 256,
+                "NUM_N_WARPS": 2,
+                "SPLITK": 1,
+                "BLOCK_M": 32,
+                "KERNEL_TYPE": 1,
             }
         )
     elif size_n == 2560 and size_k == 4096 and size_m <= 32:

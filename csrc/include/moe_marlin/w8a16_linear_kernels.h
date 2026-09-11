@@ -132,7 +132,7 @@ gemm_w8a16_int8_kernel(
     }
 
     if constexpr (!MARLIN_LAYOUT && NPerWarp == 32) {
-        if (((N == 12288 || N == 9216) && K == 2048) || (N == 2048 && K == 4096)) {
+        if (N_len >= NPerWarp) {
             // Target shapes are full N tiles; keep the LDS transpose for
             // coalesced half4 stores and skip tail predicates in the epilogue.
             if (warp_idx == 0 && row_valid) {
@@ -236,8 +236,7 @@ gemm_w8a16_int8_bm32_kernel(
     const bool n_active = (N_len > 0);
     const int block_n = NPerWarp * bwid;
     const bool full_n_m17_32_target = (!MARLIN_LAYOUT && total_M <= BLOCK_M && M > 16
-                                       && (N == 12288 || N == 9216) && K == 2048
-                                       && (N % (NPerWarp * NUM_N_WARPS) == 0));
+                                       && N_len >= NPerWarp);
     const int m_tail = M - 16;
 
     if (n_active) {
