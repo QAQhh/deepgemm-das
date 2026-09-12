@@ -173,6 +173,7 @@ def run_cases(verify: bool = True, warmup: int = 20, iters: int = 100) -> None:
     k_list = [6144,2048]
     E = 16
     expected_m_per_group_list = [ 64 ,128, 256, 512, 1024, 2048]
+    expected_m_per_group_list = [ 14 , 56, 84, 112, 14, 112]
     # expected_m_per_group_list = [64]
     out_dtype = torch.bfloat16
     if len(n_list) != len(k_list):

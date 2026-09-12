@@ -1,7 +1,7 @@
 #include <torch/extension.h>
 
-#include "m_grouped_fp8_gemm_nt_contiguous/bm64_bn256_bk128_nloop2.inc.cuh"
-#include "m_grouped_fp8_gemm_nt_contiguous/bm128_bn256_bk64_nloop4.inc.cuh"
+#include "bm64_bn256_bk128_nloop2.inc.cuh"
+#include "bm128_bn256_bk64_nloop4.inc.cuh"
 
 namespace m_grouped_fp8_contiguous {
 

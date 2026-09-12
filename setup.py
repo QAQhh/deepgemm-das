@@ -40,7 +40,7 @@ GFX92a_SOURCES = [
     './csrc/arch/gfx92a/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx92a/wfp4a16_masked_launch.cu',
     './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_contiguous.cu',
-    './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_contiguous_optimized.cu',
+    # './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_contiguous_optimized.cu',
 ]
 
 

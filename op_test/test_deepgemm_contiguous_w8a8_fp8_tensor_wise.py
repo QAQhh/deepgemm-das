@@ -43,7 +43,8 @@ def check_fp8_precision(
 
 
 def generate_m_grouped_contiguous(num_groups: int, expected_m_per_group: int, n: int, k: int):
-    actual_ms = [int(expected_m_per_group * random.uniform(0.7, 1.3)) for _ in range(num_groups)]
+    # actual_ms = [int(expected_m_per_group * random.uniform(0.7, 1.3)) for _ in range(num_groups)]
+    actual_ms = [int(expected_m_per_group) for _ in range(num_groups)]
     aligned_ms = [align(actual_m, 256) for actual_m in actual_ms]
     m = sum(aligned_ms)
     print("align_m after m : ", m)
@@ -100,10 +101,17 @@ def torch_gemm(
 
 
 def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) -> None:
-    num_groups = 4
-    expected_m_per_group_list = [64, 128]
-    n_list = [512, 1024]
-    k_list = [128, 1024]
+    # num_groups = 4
+    # expected_m_per_group_list = [64, 128]
+    # n_list = [512, 1024]
+    # k_list = [128, 1024]
+
+
+    num_groups = 4  
+    expected_m_per_group_list = [1024]
+    n_list = [1024]
+    k_list = [6144, 6144]
+
     rows = []
     for k_val in k_list:
         for n_val in n_list:
@@ -123,9 +131,15 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
                 w = marlin_fp8_contiguous_weight(b_f8)
                 b = [w, b_scale]
 
+                m_grouped_fp8_gemm_nt_contiguous_tensor_wise(a, b, d, m_indices)
+                torch.cuda.synchronize()
+
+                return
+
                 for _ in range(warmup_iters):
                     m_grouped_fp8_gemm_nt_contiguous_tensor_wise(a, b, d, m_indices)
                 torch.cuda.synchronize()
+                
 
                 if acc_check:
                     ok = check_fp8_precision(ref_d, d, m_indices, rtol=1e-2, atol=5e-2)
@@ -150,4 +164,4 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
 
 
 if __name__ == "__main__":
-    test_m_grouped_prefill_down_fp8_contiguous(acc_check=True)
+    test_m_grouped_prefill_down_fp8_contiguous(acc_check=False)

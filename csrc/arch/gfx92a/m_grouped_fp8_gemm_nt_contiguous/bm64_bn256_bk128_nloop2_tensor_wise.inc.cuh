@@ -6,7 +6,7 @@
 
 #include <string>
 
-namespace m_grouped_fp8_gemm_nt_contiguous_bm64_bn256_bk128_nloop2 {
+namespace m_grouped_fp8_gemm_nt_contiguous_bm64_bn256_bk128_nloop2_tensor_wise {
 
 template <typename scalar_t, size_t len>
 using vec = __attribute__((__vector_size__(len * sizeof(scalar_t)))) scalar_t;
@@ -17,6 +17,18 @@ using vec4_i32 = vec<int32_t, 4>;
 using vec2_i32 = vec<int32_t, 2>;
 using vec8_i8 = vec<int8_t, 8>;
 using vec4_f32 = vec<float, 4>;
+using vec2_f32 = vec<float, 2>;
+
+
+union union_vec4_fp32 {
+    vec4_f32 f32x4;
+    vec2_f32 f32x2[2];
+    float fp32[4];
+};
+
+using vec4_fp32 = union_vec4_fp32;
+
+using bf16x2_t = __attribute__((__vector_size__(2 * sizeof(__bf16)))) __bf16;
 
 union AOperand {
   vec8_i8 fp8x8[4];
@@ -29,21 +41,59 @@ union BOperand {
   vec4_i32 i32x4;
 };
 
+__device__ __forceinline__
+uint32_t s_load_dword(uint64_t addr)
+{
+    uint32_t value;
+
+    asm volatile(
+        "s_load_dword %0, %1, 0\n"
+        : "=s"(value)
+        : "s"(addr)
+    );
+
+    return value;
+}
+
+__device__ inline uint32_t cvt_pk_bf16_f32(float a, float b)
+{
+    uint32_t packed;
+    asm volatile(
+        "v_cvt_pk_bf16_f32 %0, %1, %2\n"
+        : "=v"(packed)    // output: VGPR
+        : "v"(a), "v"(b)  // input: two float VGPR
+        :                 // no clobber
+    );
+    return packed;
+}
+
+
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+#if defined(__gfx938__) || defined(__gfx92a__)
+  using bf16x2_t = __attribute__((__vector_size__(2 * sizeof(__bf16)))) __bf16;
+  const bf16x2_t packed = __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
+  return *reinterpret_cast<const uint32_t*>(&packed);
+#else
   const bfloat16_t lo_bf16(lo);
   const bfloat16_t hi_bf16(hi);
   const __hip_bfloat16_raw lo_raw = lo_bf16;
   const __hip_bfloat16_raw hi_raw = hi_bf16;
   return static_cast<uint32_t>(lo_raw.x) |
          (static_cast<uint32_t>(hi_raw.x) << 16);
+#endif
 }
-
 __device__ __forceinline__ uint64_t pack_bf16x4(float v0,
                                                 float v1,
                                                 float v2,
                                                 float v3) {
   const uint32_t lo = pack_bf16x2(v0, v1);
   const uint32_t hi = pack_bf16x2(v2, v3);
+  return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+}
+
+__device__ __forceinline__ uint64_t pack_bf16x4(vec4_fp32 vec) {
+  const uint32_t lo = pack_bf16x2(vec.f32x4[0], vec.f32x4[1]);
+  const uint32_t hi = pack_bf16x2(vec.f32x4[2], vec.f32x4[3]);
   return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
 }
 
@@ -210,33 +260,33 @@ __device__ __forceinline__ void ds_read_b128_lds(const char* lds_base,
                : "memory");
 }
 
-__device__ __forceinline__ vec4_f32 fp8_mmac_16x16x32_direct(
+__device__ __forceinline__ vec4_fp32 fp8_mmac_16x16x32_direct(
     const vec8_i8& a,
     const vec8_i8& b,
-    vec4_f32 acc) {
+    vec4_fp32 acc) {
 #if defined(__gfx938__)
-  acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a, b, acc, 1, 0);
+  acc.f32x4 = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a, b, acc.f32x4, 1, 0);
 #elif defined(__gfx92a__)
-  acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a, b, acc);
+  acc.f32x4 = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a, b, acc.f32x4);
 #endif
   return acc;
 }
 
-__device__ __forceinline__ vec4_f32 fp8_mmac_16x16x64_direct(
+__device__ __forceinline__ vec4_fp32 fp8_mmac_16x16x64_direct(
     const vec8_i8& a0,
     const vec8_i8& a1,
     const BOperand& b,
-    vec4_f32 acc) {
+    vec4_fp32 acc) {
 #if defined(__gfx938__)
-  acc =
+  acc.f32x4 =
       __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a0, b.fp8x8[0], acc, 1, 0);
-  acc =
+  acc.f32x4 =
       __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a1, b.fp8x8[1], acc, 1, 0);
 #elif defined(__gfx92a__)
-  acc = 
-      __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a0, b.fp8x8[0], acc);
-  acc =
-      __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a1, b.fp8x8[1], acc);
+  acc.f32x4 = 
+      __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a0, b.fp8x8[0], acc.f32x4);
+  acc.f32x4 =
+      __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a1, b.fp8x8[1], acc.f32x4);
 #endif
   return acc;
 }
@@ -255,7 +305,7 @@ __device__ __forceinline__ void compute_k64_from_lds(
     const char* a_lds_stage,
     const BOperand (&b_reg)[NFragments],
     int lane_id,
-    vec4_f32 (&acc)[MSubtiles][NFragments]) {
+    vec4_fp32 (&acc)[MSubtiles][NFragments]) {
   AOperand a_regs[MSubtiles];
 
 #if defined(__gfx92a__)
@@ -437,12 +487,12 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
   const int expert_b_base =
       static_cast<int>(static_cast<int64_t>(expert_id_s) * size_n * size_k);
 
-  vec4_f32 acc[kMSubtiles][kNFragments];
+  vec4_fp32 acc[kMSubtiles][kNFragments];
 #pragma unroll
   for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
 #pragma unroll
     for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
-      acc[m_loop][n_frag] = {0.0f, 0.0f, 0.0f, 0.0f};
+      acc[m_loop][n_frag].f32x4 = {0.0f, 0.0f, 0.0f, 0.0f};
     }
   }
 
@@ -590,49 +640,75 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
     const char* a_odd_stage = a_lds + kAStageBytes;
     compute_odd_tile(a_odd_stage, 2);
   }
-
-  // N 维在 launch 侧保证按 BN=256 对齐；先缓存本 wave 负责列的 scale，
-  // 避免每个 M subtile 重复加载同一组 weight_scale。
-  float col_scale[kNFragments][kMmacVgprs];
+  
+  float col_scale = weight_scale[expert_id_s];
+  float row_scale[kMSubtiles];
 #pragma unroll
-  for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
-    const int col_base = n_block_start +
-                         warp_id * kNFragments * kMmacCols +
-                         n_frag * kMmacCols + lane_group * kMmacVgprs;
-#pragma unroll
-    for (int elem = 0; elem < kMmacVgprs; ++elem) {
-      col_scale[n_frag][elem] =
-          weight_scale[static_cast<int64_t>(expert_id_s) * size_n +
-                       col_base + elem];
+    for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+      const int row = m_block_start + m_loop * kMmacRows + lane_row;
+      row_scale[m_loop] = input_scale[row];
     }
-  }
+
+// #pragma unroll
+//   for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
+//     const int col_base = n_block_start +
+//                          warp_id * kNFragments * kMmacCols +
+//                          n_frag * kMmacCols + lane_group * kMmacVgprs;
+// // #pragma unroll
+//     // for (int elem = 0; elem < kMmacVgprs; ++elem) {
+//     //   col_scale[n_frag][elem] =
+//     //       // weight_scale[static_cast<int64_t>(expert_id_s) * size_n +
+//     //       //              col_base + elem];
+//     //       weight_scale[static_cast<int64_t>(expert_id_s)]; // tensor_wise scale
+//     // }
+    
+//   }
 
   const bool full_block_valid =
       (m_block_start + BlockM <= size_m) &&
       (m_indices[m_block_start + BlockM - 1] >= 0);
 
   if (full_block_valid) {
+
 #pragma unroll
     for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
       const int row = m_block_start + m_loop * kMmacRows + lane_row;
-      const float row_scale = input_scale[row];
+      // const float row_scale = input_scale[row];
+      float2 scale_pair = {row_scale[m_loop] * col_scale, row_scale[m_loop] * col_scale};
 #pragma unroll
       for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
         const int col_base = n_block_start +
                              warp_id * kNFragments * kMmacCols +
                              n_frag * kMmacCols + lane_group * kMmacVgprs;
         const int col = col_base;
-        const float value0 = acc[m_loop][n_frag][0] * row_scale *
-                             col_scale[n_frag][0];
-        const float value1 = acc[m_loop][n_frag][1] * row_scale *
-                             col_scale[n_frag][1];
-        const float value2 = acc[m_loop][n_frag][2] * row_scale *
-                             col_scale[n_frag][2];
-        const float value3 = acc[m_loop][n_frag][3] * row_scale *
-                             col_scale[n_frag][3];
+
+        // pkmul
+        acc[m_loop][n_frag].f32x2[0] = __builtin_hcu_pk_mul_f32(acc[m_loop][n_frag].f32x2[0], scale_pair);
+        asm volatile("" ::: "memory");
+        const bf16x2_t lo = __builtin_hcu_cvt_pk_bf16_f32(acc[m_loop][n_frag].fp32[0], acc[m_loop][n_frag].fp32[1], false);
+        asm volatile("" ::: "memory");
+        acc[m_loop][n_frag].f32x2[1] = __builtin_hcu_pk_mul_f32(acc[m_loop][n_frag].f32x2[1], scale_pair);
+        asm volatile("" ::: "memory");
+        const bf16x2_t hi = __builtin_hcu_cvt_pk_bf16_f32(acc[m_loop][n_frag].fp32[2], acc[m_loop][n_frag].fp32[3], false);
+        asm volatile("" ::: "memory");
         *reinterpret_cast<uint64_t*>(output + static_cast<int64_t>(row) *
-                                             size_n + col) =
-            pack_bf16x4(value0, value1, value2, value3);
+                                      size_n + col) =
+            // pack_bf16x4(acc[m_loop][n_frag]);
+            static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&lo)) | (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&hi)) << 32);
+        asm volatile("" ::: "memory");
+
+        // // original
+        // const float value0 = acc[m_loop][n_frag].f32x4[0] * row_scale *
+        //                      col_scale;
+        // const float value1 = acc[m_loop][n_frag].f32x4[1] * row_scale *
+        //                      col_scale;
+        // const float value2 = acc[m_loop][n_frag].f32x4[2] * row_scale *
+        //                      col_scale;
+        // const float value3 = acc[m_loop][n_frag].f32x4[3] * row_scale *
+        //                      col_scale;
+        // *reinterpret_cast<uint64_t*>(output + static_cast<int64_t>(row) *
+        //                                      size_n + col) =
+        //     pack_bf16x4(value0, value1, value2, value3);
       }
     }
   } else {
@@ -642,7 +718,8 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
       if (row >= size_m || m_indices[row] < 0) {
         continue;
       }
-      const float row_scale = input_scale[row];
+      // const float row_scale = input_scale[row];
+      float2 scale_pair = {row_scale[m_loop] *col_scale, row_scale[m_loop] *col_scale};
 #pragma unroll
       for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
 
@@ -650,17 +727,33 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
                              warp_id * kNFragments * kMmacCols +
                              n_frag * kMmacCols + lane_group * kMmacVgprs;
         const int col = col_base;
-        const float value0 = acc[m_loop][n_frag][0] * row_scale *
-                             col_scale[n_frag][0];
-        const float value1 = acc[m_loop][n_frag][1] * row_scale *
-                             col_scale[n_frag][1];
-        const float value2 = acc[m_loop][n_frag][2] * row_scale *
-                             col_scale[n_frag][2];
-        const float value3 = acc[m_loop][n_frag][3] * row_scale *
-                             col_scale[n_frag][3];
+
+        // pkmul
+        acc[m_loop][n_frag].f32x2[0] = __builtin_hcu_pk_mul_f32(acc[m_loop][n_frag].f32x2[0], scale_pair);
+        asm volatile("" ::: "memory");
+        const bf16x2_t lo = __builtin_hcu_cvt_pk_bf16_f32(acc[m_loop][n_frag].fp32[0], acc[m_loop][n_frag].fp32[1], false);
+        asm volatile("" ::: "memory");
+        acc[m_loop][n_frag].f32x2[1] = __builtin_hcu_pk_mul_f32(acc[m_loop][n_frag].f32x2[1], scale_pair);
+        asm volatile("" ::: "memory");
+        const bf16x2_t hi = __builtin_hcu_cvt_pk_bf16_f32(acc[m_loop][n_frag].fp32[2], acc[m_loop][n_frag].fp32[3], false);
+        asm volatile("" ::: "memory");
         *reinterpret_cast<uint64_t*>(output + static_cast<int64_t>(row) *
-                                             size_n + col) =
-            pack_bf16x4(value0, value1, value2, value3);
+                                      size_n + col) =
+            // pack_bf16x4(acc[m_loop][n_frag]);
+        static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&lo)) | (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&hi)) << 32);
+        asm volatile("" ::: "memory");
+        // const float value0 = acc[m_loop][n_frag].f32x4[0] * row_scale *
+        //                      col_scale;
+        // const float value1 = acc[m_loop][n_frag].f32x4[1] * row_scale *
+        //                      col_scale;
+        // const float value2 = acc[m_loop][n_frag].f32x4[2] * row_scale *
+        //                      col_scale;
+        // const float value3 = acc[m_loop][n_frag].f32x4[3] * row_scale *
+        //                      col_scale;
+
+        // *reinterpret_cast<uint64_t*>(output + static_cast<int64_t>(row) *
+        //                                      size_n + col) =
+        //     pack_bf16x4(value0, value1, value2, value3);
       }
     }
   }
@@ -775,8 +868,8 @@ torch::Tensor run(torch::Tensor input,
               "contiguous FP8 expects a_scale as [M] or [M,1]");
   TORCH_CHECK(a_scale.size(0) == input.size(0),
               "a_scale M dimension must match input");
-  TORCH_CHECK(b_scale.dim() == 2 ||
-                  (b_scale.dim() == 3 && b_scale.size(2) == 1),
+  TORCH_CHECK(b_scale.dim() == 1 ||
+                  (b_scale.dim() == 2 && b_scale.size(1) == 1),
               "contiguous FP8 expects b_scale as [E,N] or [E,N,1]");
   TORCH_CHECK(m_indices.numel() == input.size(0),
               "m_indices length must match M");
@@ -785,15 +878,13 @@ torch::Tensor run(torch::Tensor input,
               "packed weight trailing dims must be [4,16,16]");
   TORCH_CHECK(b_scale.size(0) == b_qweight.size(0),
               "b_scale expert dimension must match packed weight");
-  TORCH_CHECK(b_scale.size(1) == b_qweight.size(2) * b_qweight.size(4),
-              "b_scale N dimension must match packed weight");
   TORCH_CHECK(block_m == 64 && block_n == 256,
               "contiguous FP8 is compiled only for BM=64, BN=256");
 
   auto a_scale_kernel =
       a_scale.dim() == 2 ? a_scale.view({a_scale.size(0)}) : a_scale;
   auto b_scale_kernel =
-      b_scale.dim() == 3 ? b_scale.view({b_scale.size(0), b_scale.size(1)})
+      b_scale.dim() == 2 ? b_scale.view({b_scale.size(0)})
                          : b_scale;
 
   const int resolved_n_loop =
