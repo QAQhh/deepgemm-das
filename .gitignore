@@ -35,3 +35,6 @@ csrc/**/*_hip.h
 
 # Ignore output .csv files.
 op_test/*.csv
+
+out/*
+*.sh
