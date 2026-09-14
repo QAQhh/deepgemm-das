@@ -710,6 +710,11 @@ def get_extensions():
     define_macros.append(('TORCH_EXTENSION_NAME', 'op'))
     build_only_w8a16 = os.environ.get("DEEPGEMM_BUILD_ONLY_W8A16") == "1"
     build_only_w4a8_masked = os.environ.get("DEEPGEMM_BUILD_ONLY_W4A8_MASKED") == "1"
+    if build_only_w8a16 and build_only_w4a8_masked:
+        raise RuntimeError(
+            "DEEPGEMM_BUILD_ONLY_W8A16 and "
+            "DEEPGEMM_BUILD_ONLY_W4A8_MASKED are mutually exclusive"
+        )
     if build_only_w8a16:
         define_macros.append(("DEEPGEMM_BUILD_ONLY_W8A16", "1"))
     if build_only_w4a8_masked:

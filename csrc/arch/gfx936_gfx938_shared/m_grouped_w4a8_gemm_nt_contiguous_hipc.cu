@@ -10,7 +10,6 @@
 #include "hip_common.h"
 #include "m_grouped_w4a8_gemm_nt_contiguous.h"
 #include "hipc_w4a8/w4a8_intrinsics.h"
-#include "m_grouped_gemm_config.h"
 #define DEBUG 0
 
 using half_t = __half;

@@ -4,6 +4,10 @@
 #include "m_grouped_gemm_nt_masked.h"
 #endif
 
+#ifdef DEEPGEMM_BUILD_ONLY_W4A8_MASKED
+#include "m_grouped_w4a8_gemm_nt_contiguous.h"
+#endif
+
 #if !defined(DEEPGEMM_BUILD_ONLY_W8A16) && !defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
 #include "asm_m_grouped_w8a8_gemm_nt_contiguous.h"
 #include "asm_m_grouped_w16a16_gemm_nt_contiguous.h"
