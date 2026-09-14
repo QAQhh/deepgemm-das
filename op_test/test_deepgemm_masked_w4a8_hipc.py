@@ -9,7 +9,18 @@ import triton
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OP_TEST = os.path.join(ROOT, "op_test")
-if ROOT not in sys.path:
+DEEPGEMM_PACKAGE_DIR = os.path.join(ROOT, "deepgemm")
+USE_SOURCE_TREE = (
+    os.environ.get("DEEPGEMM_USE_SOURCE_TREE") == "1"
+    or (
+        os.path.isdir(DEEPGEMM_PACKAGE_DIR)
+        and any(
+            name.startswith("op.") and name.endswith(".so")
+            for name in os.listdir(DEEPGEMM_PACKAGE_DIR)
+        )
+    )
+)
+if USE_SOURCE_TREE and ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 if OP_TEST not in sys.path:
     sys.path.insert(0, OP_TEST)
@@ -19,6 +30,16 @@ from deepgemm import (
     pack_w4a8_moe_hipc_weight,
 )
 from deepgemm.group_gemm_weight_pack import pack_w4a8_weight_k_contiguous
+
+try:
+    from aiter.moe_c_golden import compare_tensors
+except ImportError:
+    compare_tensors = None
+
+
+ASM_RTOL = 1e-2
+ASM_ATOL = 1e-2
+DEBUG_MISMATCH_SAMPLES = 16
 
 
 def run_case_impl(
@@ -43,6 +64,7 @@ def run_case_impl(
     a_scale = torch.rand((e, m, 1), device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
 
     w_scale = torch.rand((e, n, 1), device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
+    kernel_w_scale = w_scale / 16.0
 
     weight_u4 = torch.randint(0, 15, (e, n, k), device=device, dtype=torch.int8)
     
@@ -64,7 +86,7 @@ def run_case_impl(
 
     m_grouped_w4a8_gemm_nt_masked_hipc(
         (q_a, a_scale),
-        (packed_w, w_scale),
+        (packed_w, kernel_w_scale),
         out,
         masked_m,
         expected_m_per_group,
@@ -85,9 +107,9 @@ def run_case_impl(
             cur_max_abs = diff.max().item()
             if torch.isnan(diff).any():
                 cur_max_abs = float("nan")
-            close = torch.isclose(valid, ref_valid, rtol=1e-2, atol=1e-2)
-            if not bool(close.all()):
+            if not torch.allclose(valid, ref_valid, rtol=ASM_RTOL, atol=ASM_ATOL):
                 valid_check = False
+                close = torch.isclose(valid, ref_valid, rtol=ASM_RTOL, atol=ASM_ATOL)
                 mismatch = int((~close).sum().item())
                 total = close.numel()
                 print(
@@ -104,6 +126,30 @@ def run_case_impl(
                     "ratio:",
                     mismatch / total,
                 )
+                mismatch_indices = torch.nonzero(~close, as_tuple=False)
+                sample_indices = mismatch_indices[:DEBUG_MISMATCH_SAMPLES]
+                print("mismatch sample coords/value:")
+                for local_m, local_n in sample_indices.tolist():
+                    actual_val = valid[local_m, local_n].item()
+                    ref_val = ref_valid[local_m, local_n].item()
+                    print(
+                        "  expert:",
+                        expert_idx,
+                        "m:",
+                        local_m,
+                        "n:",
+                        local_n,
+                        "actual:",
+                        actual_val,
+                        "ref:",
+                        ref_val,
+                        "delta:",
+                        float(actual_val) - float(ref_val),
+                    )
+                if compare_tensors is not None:
+                    compare_tensors(ref_valid, valid, atol=ASM_ATOL, rtol=ASM_RTOL)
+                else:
+                    print("aiter.moe_c_golden.compare_tensors is not available")
                 break
             max_abs = max(max_abs, cur_max_abs)
         if valid_check:
@@ -116,7 +162,7 @@ def run_case_impl(
         for _ in range(warmup):
             m_grouped_w4a8_gemm_nt_masked_hipc(
                 (q_a, a_scale),
-                (packed_w, w_scale),
+                (packed_w, kernel_w_scale),
                 out,
                 masked_m,
                 expected_m_per_group,
@@ -125,7 +171,7 @@ def run_case_impl(
         cost_us = triton.testing.do_bench(
             lambda: m_grouped_w4a8_gemm_nt_masked_hipc(
                 (q_a, a_scale),
-                (packed_w, w_scale),
+                (packed_w, kernel_w_scale),
                 out,
                 masked_m,
                 expected_m_per_group,
@@ -172,7 +218,7 @@ def run_cases(verify: bool = True, warmup: int = 20, iters: int = 100) -> None:
     n_list = [4096,6144]
     k_list = [6144,2048]
     E = 16
-    expected_m_per_group_list = [ 64 ,128, 256, 512, 1024, 2048]
+    expected_m_per_group_list = [ 1,2,4,8,16,32,64 ,128, 256, 512, 1024, 2048]
     # expected_m_per_group_list = [64]
     out_dtype = torch.bfloat16
     if len(n_list) != len(k_list):
@@ -290,6 +336,9 @@ def run_cases(verify: bool = True, warmup: int = 20, iters: int = 100) -> None:
                     f"expected_m={case['expected_m']} valid_m={case['valid_m']}"
                     "\033[0m"
                 )
+            raise AssertionError(
+                f"deepgemm masked w4a8 hipc correctness failed: {len(failed_cases)} of {total_cases} cases failed"
+            )
         else:
             print(f"\033[32mcorrectness summary: PASS {passed_cases}/{total_cases}\033[0m")
     else:

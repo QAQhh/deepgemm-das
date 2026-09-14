@@ -10,7 +10,6 @@
 #include "hip_common.h"
 #include "m_grouped_w4a8_gemm_nt_contiguous.h"
 #include "hipc_w4a8/w4a8_intrinsics.h"
-#include "m_grouped_gemm_config.h"
 #define DEBUG 0
 
 using half_t = __half;
@@ -370,7 +369,7 @@ __builtin_amdgcn_sched_barrier(0);
                 uint32_t packed_val_second = (packed_val[k_tile] << 4) &  0xf0f0f0f0;
                 B_reg[n_tile * 2 + it][stage_b_flag][i].int2_array[k_tile][0] = *(int*)&packed_val_first;
                 B_reg[n_tile * 2 + it][stage_b_flag][i].int2_array[k_tile][1] = *(int*)&packed_val_second;
-            } 
+            }
         }
     }
 
@@ -471,7 +470,8 @@ k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (WARP_K * 2 / 2) * siz
    
 }
 
-    n_loop--;   
+    n_loop--;
+    wave_barrier();
     if(kloop <  k_loop_count - 1 ) {
 
         kloop++;
@@ -750,7 +750,7 @@ __global__ void __launch_bounds__(256,1) W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_CONTIG
         scalar_t store_pair[2];
         #pragma unroll
         for (int pair_id = 0; pair_id < 2; pair_id++) {
-          const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+          const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id];
           const float scaled =
               static_cast<float>(acc) * a_scale_value *
               b_scale_dwordx4[n_loop][reg_id * 2 + pair_id];
@@ -857,6 +857,7 @@ void launch_w4a8_hipc_contiguous_prefill(
   launch_w4a8_hipc_contiguous_direct<
       64, 128, 64, 64, 32, 64, 2, char, scalar_t, 4, true>(params);
 }
+
 torch::Tensor m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc(
   torch::Tensor input,
   torch::Tensor b_qweight,

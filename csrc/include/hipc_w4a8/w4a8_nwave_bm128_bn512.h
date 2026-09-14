@@ -487,9 +487,9 @@ __forceinline__ __device__ void compute_direct_7168(
           const float scale = input_scale[(expert_id * int(size_m) + row_safe) * stride_asm];
           vec_element_2<scalar_t> packed_store_value;
           packed_store_value.data[0] = b32_to_b16<scalar_t>(
-              (float(C_reg[0][even_tile_idx][reg_id]) / 16.0f) * scale * b0);
+              float(C_reg[0][even_tile_idx][reg_id]) * scale * b0);
           packed_store_value.data[1] = b32_to_b16<scalar_t>(
-              (float(C_reg[0][odd_tile_idx][reg_id]) / 16.0f) * scale * b1);
+              float(C_reg[0][odd_tile_idx][reg_id]) * scale * b1);
           *reinterpret_cast<vec_element_2<scalar_t>*>(
               &g_output[uint64_t(row) * size_n + uint64_t(n_idx)]) = packed_store_value;
         }
@@ -567,9 +567,9 @@ __forceinline__ __device__ void compute_direct_bn256_7168(
         const float scale = input_scale[(expert_id * int(size_m) + row_safe) * stride_asm];
         vec_element_2<scalar_t> packed_store_value;
         packed_store_value.data[0] = b32_to_b16<scalar_t>(
-            (float(C_reg[0][even_tile_idx][reg_id]) / 16.0f) * scale * b0);
+            float(C_reg[0][even_tile_idx][reg_id]) * scale * b0);
         packed_store_value.data[1] = b32_to_b16<scalar_t>(
-            (float(C_reg[0][odd_tile_idx][reg_id]) / 16.0f) * scale * b1);
+            float(C_reg[0][odd_tile_idx][reg_id]) * scale * b1);
         *reinterpret_cast<vec_element_2<scalar_t>*>(
             &g_output[uint64_t(row) * size_n + uint64_t(n_idx)]) = packed_store_value;
       }

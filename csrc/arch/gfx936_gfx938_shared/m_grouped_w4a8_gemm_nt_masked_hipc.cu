@@ -5,11 +5,12 @@
 #include <ATen/hip/HIPContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <hip/hip_hcc.h>
+#include <cstdlib>
+#include <numeric>
 #include <vector>
 
 #include "m_grouped_gemm_nt_masked.h"
 #include "hipc_w4a8/w4a8_intrinsics.h"
-#include "m_grouped_gemm_config.h"
 
 using half_t = __half;
 using bhalf_t = __hip_bfloat16;
@@ -22,6 +23,27 @@ using bhalf_t = __hip_bfloat16;
     TORCH_CHECK(                                                              \
         err == hipSuccess, #call " failed: ", hipGetErrorString(err));       \
   } while (0)
+
+template <int BLOCK_SIZE_M>
+__global__ void build_w4a8_masked_task_list(
+    const int32_t* __restrict__ masked_m,
+    int32_t* __restrict__ task_slots,
+    int32_t* __restrict__ task_count,
+    int experts,
+    int blocks_per_expert) {
+  const int expert = blockIdx.x * blockDim.x + threadIdx.x;
+  if (expert >= experts) return;
+
+  const int valid_m = masked_m[expert];
+  if (valid_m <= 0) return;
+
+  const int m_blocks = DIVIDE(valid_m, BLOCK_SIZE_M);
+  for (int block_in_expert = 0; block_in_expert < m_blocks;
+       block_in_expert++) {
+    const int task_id = atomicAdd(task_count, 1);
+    task_slots[task_id] = expert * blocks_per_expert + block_in_expert;
+  }
+}
 
 
 template <typename T, typename T_hidden = bhalf_t>
@@ -289,20 +311,19 @@ __builtin_amdgcn_sched_barrier(0);
 
 vmcnt_wait(2 *( WARP_N / 32 ) );
 
-    #pragma unroll
-    for(int i =0;i<2;i++){
-        #pragma unroll
-        for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
-            #pragma unroll
+	    #pragma unroll
+	    for(int i =0;i<2;i++){
+	        #pragma unroll
+	        for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
+	            #pragma unroll
             for(int k_tile = 0; k_tile < WARP_K / READ_K; k_tile++){ 
                 int s_index = m_tile * (16) * 64 + + (i) * WARP_M / 16 * (16) * WARP_K;
                 A_reg[m_tile][i].int4_array[k_tile] = *( vec<Element, 16> *) (&A_lds[ s_index + row_id * 64 + col_id * 16      ]);
 
             }
-        } 
-    }
-
-k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (WARP_K * 2 / 2) * size_n;
+	        } 
+	    }
+		k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (WARP_K * 2 / 2) * size_n;
 
 n_loop ++;
 
@@ -484,7 +505,8 @@ k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (WARP_K * 2 / 2) * siz
    
 }
 
-    n_loop--;   
+    n_loop--;
+    wave_barrier();
     if(kloop <  k_loop_count - 1 ) {
 
         kloop++;
@@ -676,7 +698,8 @@ template<
   int GROUP_K,
   int STAGES,
   int N_LOOP_NUM = 4,
-  bool DIRECT_DWORDX4 = false>
+  bool DIRECT_DWORDX4 = false,
+  bool PERSISTENT = false>
 __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_MASKED(
   const Element* __restrict__ input,
   const Element* __restrict__ qweight,
@@ -684,6 +707,8 @@ __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_
   float* __restrict__ input_scale,
   float* __restrict__ weight_scale,
   const int32_t* __restrict__ masked_m,
+  const int32_t* __restrict__ task_slots,
+  const int32_t* __restrict__ task_count,
   uint32_t size_m,
   uint32_t size_n, 
   uint32_t size_k, 
@@ -692,19 +717,42 @@ __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_
   uint32_t stride_bse,
   uint32_t stride_bsn, 
   uint32_t stride_bsk,
+  uint32_t experts,
   uint32_t blocks_per_expert
 ) {
 
-  const int bidx = blockIdx.z;
-  const int bidy = blockIdx.y;
-  const int expert_id = bidx / blocks_per_expert;
-  const int block_in_expert = bidx - expert_id * blocks_per_expert;
-  const int block_m_base = block_in_expert * BLOCK_SIZE_M;
-  const int valid_m = masked_m[expert_id];
+  int bidy = 0;
+  uint32_t expert_id = 0;
+  int block_in_expert = 0;
+  int block_m_base = 0;
+  int valid_m = 0;
+  int persistent_task = blockIdx.y;
+  bool static_done = false;
+
+  while (true) {
+    if constexpr (PERSISTENT) {
+      if (persistent_task >= task_count[0]) break;
+      const int slot = task_slots[persistent_task];
+      persistent_task += int(gridDim.y);
+      bidy = blockIdx.x;
+      expert_id = slot / blocks_per_expert;
+      block_in_expert = slot - int(expert_id) * int(blocks_per_expert);
+      block_m_base = block_in_expert * BLOCK_SIZE_M;
+      valid_m = masked_m[expert_id];
+    } else {
+      if (static_done) break;
+      static_done = true;
+      const int bidx = blockIdx.z;
+      bidy = blockIdx.y;
+      expert_id = bidx / blocks_per_expert;
+      block_in_expert = bidx - expert_id * blocks_per_expert;
+      block_m_base = block_in_expert * BLOCK_SIZE_M;
+      valid_m = masked_m[expert_id];
+    }
 
   if (block_m_base >= valid_m) return;
 
-  const uint64_t expert_offset = ((uint64_t)size_n) * size_k / 2* expert_id;
+  const uint64_t expert_offset = ((uint64_t)size_n) * size_k / 2 * expert_id;
   
 
   auto g_input = input  ;
@@ -819,7 +867,7 @@ constexpr int store_size = WARP_M  / 4;
         for(int reg_id =0; reg_id < 4 ; reg_id ++){
           #pragma unroll
           for (int pair_id = 0; pair_id < 2; pair_id++) {
-            const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+            const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id];
             const float scaled = static_cast<float>(acc) *
                                  a_scale_value *
                                  b_scale_dwordx4[n_loop][reg_id * 2 + pair_id];
@@ -884,7 +932,7 @@ constexpr int store_size = WARP_M  / 4;
                     scalar_t store_pair[2];
                     #pragma unroll
                     for (int pair_id = 0; pair_id < 2; pair_id++) {
-                      const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+                      const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id];
                       const float scaled = static_cast<float>(acc) *
                                            weight_dot_a_scale[min_tile_m][reg_id] *
                                            b_scale[n_loop][min_tile_n * 2 + pair_id];
@@ -902,7 +950,7 @@ constexpr int store_size = WARP_M  / 4;
                       scalar_t store_pair[2];
                       #pragma unroll
                       for (int pair_id = 0; pair_id < 2; pair_id++) {
-                        const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id] / 16;
+                        const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id];
                         const float scaled = static_cast<float>(acc) *
                                              weight_dot_a_scale[min_tile_m][reg_id] *
                                              b_scale[n_loop][min_tile_n * 2 + pair_id];
@@ -917,28 +965,56 @@ constexpr int store_size = WARP_M  / 4;
         }
       }
     }
-
+  }
 }
 
-template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4>
-void launch_w4a8_hipc_masked_prefill_kernel(const GemmParams_w4a8<T,T_hidden>& params) {
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4, bool PERSISTENT = false>
+void launch_w4a8_hipc_masked_prefill_kernel(
+    const GemmParams_w4a8<T,T_hidden>& params,
+    const int32_t* task_slots = nullptr,
+    const int32_t* task_count = nullptr) {
     const int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
     constexpr int GROUP_N = 1;
     constexpr int GROUP_K = 1;
     constexpr int n_loop_num = N_LOOP_NUM;
     dim3 blockDim(WARP_NUM * 64, 1, 1);
-    dim3 gridDim(1, DIVIDE(params.size_n, BLOCK_SIZE_N * n_loop_num), params.experts * params.blocks_per_expert);
+    dim3 gridDim;
+    if constexpr (PERSISTENT) {
+      const int n_blocks = DIVIDE(params.size_n, BLOCK_SIZE_N * n_loop_num);
+      int device = 0;
+      hipDeviceProp_t device_properties;
+      DG_HIP_CHECK(hipGetDevice(&device));
+      DG_HIP_CHECK(hipGetDeviceProperties(&device_properties, device));
+      int hcu_cus = device_properties.multiProcessorCount;
+      if (const char* env = std::getenv("DEEPGEMM_GPU_CUS")) {
+        const int env_cus = std::strtol(env, nullptr, 10);
+        if (env_cus > 0) hcu_cus = env_cus;
+      }
+      int persistent_multiplier = 2;
+      if (const char* env = std::getenv("DEEPGEMM_W4A8_MASKED_PERSISTENT_MULT")) {
+        const int env_multiplier = std::strtol(env, nullptr, 10);
+        if (env_multiplier > 0) persistent_multiplier = env_multiplier;
+      }
+      const int persistent_thread_blocks =
+          std::lcm(n_blocks, hcu_cus) * persistent_multiplier;
+      gridDim = dim3(n_blocks, persistent_thread_blocks / n_blocks, 1);
+    } else {
+      gridDim = dim3(1, DIVIDE(params.size_n, BLOCK_SIZE_N * n_loop_num),
+                     params.experts * params.blocks_per_expert);
+    }
     const int shared_mem_size = BLOCK_SIZE_M * WARP_K * 2;
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
 
     DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_MASKED<T_hidden,char, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
-    GROUP_N, GROUP_K, STAGES, N_LOOP_NUM, DIRECT_DWORDX4><<<gridDim, blockDim, shared_mem_size, stream>>>(
+    GROUP_N, GROUP_K, STAGES, N_LOOP_NUM, DIRECT_DWORDX4, PERSISTENT><<<gridDim, blockDim, shared_mem_size, stream>>>(
     params.ptr_A,
     params.ptr_B0,
     params.ptr_C,
     params.ptr_A_scale,
     params.ptr_B_scale,
     params.masked_m,
+    task_slots,
+    task_count,
     params.size_m,
     params.size_n,
     params.size_k,
@@ -947,12 +1023,69 @@ void launch_w4a8_hipc_masked_prefill_kernel(const GemmParams_w4a8<T,T_hidden>& p
     params.stride_bse,
     params.stride_bsn,
     params.stride_bsk,
+    params.experts,
     params.blocks_per_expert);
 }
 
 namespace deepgemm {
 
 constexpr int kW4A8HipcBlockM = 64;
+
+template <int BLOCK_SIZE_M, int N_LOOP_NUM, typename scalar_t>
+void launch_w4a8_hipc_masked_persistent(
+    const torch::Tensor& input,
+    const torch::Tensor& b_qweight,
+    torch::Tensor& output,
+    const torch::Tensor& a_scale,
+    const torch::Tensor& b_scale,
+    const torch::Tensor& masked_m,
+    int experts,
+    int size_m,
+    int size_n,
+    int size_k) {
+  const int persistent_blocks_per_expert = DIVIDE(size_m, BLOCK_SIZE_M);
+  GemmParams_w4a8<char, scalar_t> persistent_params(
+      reinterpret_cast<const char*>(input.data_ptr<int8_t>()),
+      reinterpret_cast<const char*>(b_qweight.data_ptr<int8_t>()),
+      reinterpret_cast<scalar_t*>(output.data_ptr()),
+      a_scale.data_ptr<float>(),
+      b_scale.data_ptr<float>(),
+      masked_m.data_ptr<int32_t>(),
+      experts,
+      size_m,
+      size_n,
+      size_k,
+      1,
+      1,
+      b_scale.stride(0),
+      b_scale.stride(1),
+      b_scale.stride(2),
+      persistent_blocks_per_expert);
+  const int task_capacity = experts * persistent_blocks_per_expert;
+  auto task_options = torch::TensorOptions()
+                          .dtype(torch::kInt32)
+                          .device(input.device());
+  torch::Tensor task_slots = torch::empty({task_capacity}, task_options);
+  torch::Tensor task_count = torch::empty({1}, task_options);
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+  DG_HIP_CHECK(hipMemsetAsync(task_count.data_ptr<int32_t>(), 0,
+                              sizeof(int32_t), stream));
+  constexpr int build_threads = 256;
+  const int build_blocks = DIVIDE(experts, build_threads);
+  build_w4a8_masked_task_list<BLOCK_SIZE_M>
+      <<<build_blocks, build_threads, 0, stream>>>(
+          masked_m.data_ptr<int32_t>(),
+          task_slots.data_ptr<int32_t>(),
+          task_count.data_ptr<int32_t>(),
+          experts,
+          persistent_blocks_per_expert);
+  launch_w4a8_hipc_masked_prefill_kernel<
+      BLOCK_SIZE_M, 128, 64, BLOCK_SIZE_M, 32, 64, 2,
+      char, scalar_t, N_LOOP_NUM, true, true>(
+          persistent_params,
+          task_slots.data_ptr<int32_t>(),
+          task_count.data_ptr<int32_t>());
+}
 
 template <typename scalar_t>
 void launch_w4a8_hipc_masked_prefill(
@@ -962,7 +1095,8 @@ void launch_w4a8_hipc_masked_prefill(
     const torch::Tensor& a_scale,
     const torch::Tensor& b_scale,
     const torch::Tensor& masked_m,
-    int direct_blocks_per_expert) {
+    int direct_blocks_per_expert,
+    int mode) {
   const int experts = input.size(0);
   const int size_m = input.size(1);
   const int size_k = input.size(2);
@@ -986,8 +1120,44 @@ void launch_w4a8_hipc_masked_prefill(
       b_scale.stride(2),
       direct_blocks_per_expert);
 
-  launch_w4a8_hipc_masked_prefill_kernel<
-      64, 128, 64, 64, 32, 64, 2, char, scalar_t, 4, true>(params);
+  if (mode == 1002 || mode == 1644) {
+    launch_w4a8_hipc_masked_prefill_kernel<
+        64, 128, 64, 64, 32, 64, 2, char, scalar_t, 4, true, false>(params);
+  } else if (mode == 1003 || mode == 1161) {
+    launch_w4a8_hipc_masked_persistent<16, 1, scalar_t>(
+        input, b_qweight, output, a_scale, b_scale, masked_m,
+        experts, size_m, size_n, size_k);
+  } else if (mode == 1016 || mode == 1162) {
+    launch_w4a8_hipc_masked_persistent<16, 2, scalar_t>(
+        input, b_qweight, output, a_scale, b_scale, masked_m,
+        experts, size_m, size_n, size_k);
+  } else if (mode == 1017 || mode == 1164) {
+    launch_w4a8_hipc_masked_persistent<16, 4, scalar_t>(
+        input, b_qweight, output, a_scale, b_scale, masked_m,
+        experts, size_m, size_n, size_k);
+  } else if (mode == 1031 || mode == 1321) {
+    launch_w4a8_hipc_masked_persistent<32, 1, scalar_t>(
+        input, b_qweight, output, a_scale, b_scale, masked_m,
+        experts, size_m, size_n, size_k);
+  } else if (mode == 1032 || mode == 1322) {
+    launch_w4a8_hipc_masked_persistent<32, 2, scalar_t>(
+        input, b_qweight, output, a_scale, b_scale, masked_m,
+        experts, size_m, size_n, size_k);
+  } else if (mode == 1034 || mode == 1324) {
+    launch_w4a8_hipc_masked_persistent<32, 4, scalar_t>(
+        input, b_qweight, output, a_scale, b_scale, masked_m,
+        experts, size_m, size_n, size_k);
+  } else if (mode == 1061 || mode == 1641) {
+    launch_w4a8_hipc_masked_persistent<64, 1, scalar_t>(
+        input, b_qweight, output, a_scale, b_scale, masked_m,
+        experts, size_m, size_n, size_k);
+  } else if (mode == 1062 || mode == 1642) {
+    launch_w4a8_hipc_masked_persistent<64, 2, scalar_t>(
+        input, b_qweight, output, a_scale, b_scale, masked_m,
+        experts, size_m, size_n, size_k);
+  } else {
+    TORCH_CHECK(false, mode, " mode error.");
+  }
 }
 
 void launch_m_grouped_w4a8_hipc_masked_fastpath(
@@ -997,19 +1167,18 @@ void launch_m_grouped_w4a8_hipc_masked_fastpath(
     torch::Tensor a_scale,
     torch::Tensor b_scale,
     torch::Tensor masked_m,
-    int expected_m_per_group) {
+    int mode) {
   const int size_m = input.size(1);
-  (void)expected_m_per_group;
   const int blocks_per_expert = DIVIDE(size_m, kW4A8HipcBlockM);
 
   if (output.scalar_type() == at::ScalarType::BFloat16) {
     launch_w4a8_hipc_masked_prefill<bhalf_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        blocks_per_expert);
+        blocks_per_expert, mode);
   } else if (output.scalar_type() == at::ScalarType::Half) {
     launch_w4a8_hipc_masked_prefill<half_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        blocks_per_expert);
+        blocks_per_expert, mode);
   } else {
     TORCH_CHECK(false, "HIPC W4A8 fastpath supports fp16/bf16 output only");
   }
@@ -1028,7 +1197,14 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
 
-  TORCH_CHECK(mode == 1002, mode, " mode error.");
+  TORCH_CHECK(
+      mode == 1002 || mode == 1003 || mode == 1016 || mode == 1017 ||
+          mode == 1031 || mode == 1032 || mode == 1034 ||
+          mode == 1061 || mode == 1062 ||
+          mode == 1161 || mode == 1162 || mode == 1164 ||
+          mode == 1321 || mode == 1322 || mode == 1324 ||
+          mode == 1641 || mode == 1642 || mode == 1644,
+      mode, " mode error.");
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda() &&
                   a_scale.is_cuda() && b_scale.is_cuda() && masked_m.is_cuda(),
               "m_grouped_marlin_w4a8_gemm_nt_masked_hipc expects CUDA tensors");
@@ -1061,7 +1237,7 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
 
   launch_m_grouped_w4a8_hipc_masked_fastpath(
       input, b_qweight, output, a_scale, b_scale, masked_m,
-      expected_m_per_group);
+      mode);
   DG_HIP_CHECK(hipGetLastError());
   return output;
 }

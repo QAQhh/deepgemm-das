@@ -10,7 +10,6 @@
 #include "hip_common.h"
 #include "m_grouped_gemm_nt_masked.h"
 #include "intrinsic.h"
-#include "m_grouped_gemm_config.h"
 #define DEBUG 0
 
 using half_t = __half;

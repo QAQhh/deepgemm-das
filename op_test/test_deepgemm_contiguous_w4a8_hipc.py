@@ -8,7 +8,18 @@ import torch
 import triton
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if ROOT not in sys.path:
+DEEPGEMM_PACKAGE_DIR = os.path.join(ROOT, "deepgemm")
+USE_SOURCE_TREE = (
+    os.environ.get("DEEPGEMM_USE_SOURCE_TREE") == "1"
+    or (
+        os.path.isdir(DEEPGEMM_PACKAGE_DIR)
+        and any(
+            name.startswith("op.") and name.endswith(".so")
+            for name in os.listdir(DEEPGEMM_PACKAGE_DIR)
+        )
+    )
+)
+if USE_SOURCE_TREE and ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from deepgemm import (
@@ -39,6 +50,7 @@ def _build_case(
     q_a = torch.randint(-8, 8, (size_m, k), device=device, dtype=torch.int8).contiguous()
     a_scale = torch.rand((size_m, 1), device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
     w_scale = torch.rand((e, n, 1), device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
+    kernel_w_scale = w_scale / 16.0
     weight_u4 = torch.randint(0, 15, (e, n, k), device=device, dtype=torch.int8)
 
     framework_packed_w = pack_w4a8_weight_k_contiguous(weight_u4)
@@ -66,7 +78,7 @@ def _build_case(
         "q_a": q_a,
         "a_scale": a_scale,
         "packed_w": packed_w,
-        "w_scale": w_scale,
+        "w_scale": kernel_w_scale,
         "m_indices": m_indices,
         "out": out,
         "ref": ref,
@@ -287,6 +299,9 @@ def main() -> None:
                     f"N={case['n']} K={case['k']}"
                     "\033[0m"
                 )
+            raise AssertionError(
+                f"deepgemm contiguous w4a8 hipc correctness failed: {len(failed_cases)} of {total_cases} cases failed"
+            )
         else:
             print(f"\033[32mcorrectness summary: PASS {passed_cases}/{total_cases}\033[0m")
     else:

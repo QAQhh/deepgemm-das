@@ -81,6 +81,13 @@ union union_vec_opt {
                :);                            \
   __builtin_amdgcn_sched_barrier(0);
 
+#ifndef wave_barrier
+#define wave_barrier()                        \
+  __builtin_amdgcn_sched_barrier(0);          \
+  asm volatile("s_barrier\n\t" :::);          \
+  __builtin_amdgcn_sched_barrier(0);
+#endif
+
 template <class DataType, const int shfl_count = 2>
 __forceinline__ __device__ void inline_buffer_load_dword_lds(
     DataType* const shared_addr, const vec4_uint global_addr,
