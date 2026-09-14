@@ -9,7 +9,18 @@ import triton
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OP_TEST = os.path.join(ROOT, "op_test")
-if ROOT not in sys.path:
+DEEPGEMM_PACKAGE_DIR = os.path.join(ROOT, "deepgemm")
+USE_SOURCE_TREE = (
+    os.environ.get("DEEPGEMM_USE_SOURCE_TREE") == "1"
+    or (
+        os.path.isdir(DEEPGEMM_PACKAGE_DIR)
+        and any(
+            name.startswith("op.") and name.endswith(".so")
+            for name in os.listdir(DEEPGEMM_PACKAGE_DIR)
+        )
+    )
+)
+if USE_SOURCE_TREE and ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 if OP_TEST not in sys.path:
     sys.path.insert(0, OP_TEST)
@@ -325,6 +336,9 @@ def run_cases(verify: bool = True, warmup: int = 20, iters: int = 100) -> None:
                     f"expected_m={case['expected_m']} valid_m={case['valid_m']}"
                     "\033[0m"
                 )
+            raise AssertionError(
+                f"deepgemm masked w4a8 hipc correctness failed: {len(failed_cases)} of {total_cases} cases failed"
+            )
         else:
             print(f"\033[32mcorrectness summary: PASS {passed_cases}/{total_cases}\033[0m")
     else:

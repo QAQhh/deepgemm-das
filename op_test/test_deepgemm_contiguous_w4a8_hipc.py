@@ -8,7 +8,18 @@ import torch
 import triton
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if ROOT not in sys.path:
+DEEPGEMM_PACKAGE_DIR = os.path.join(ROOT, "deepgemm")
+USE_SOURCE_TREE = (
+    os.environ.get("DEEPGEMM_USE_SOURCE_TREE") == "1"
+    or (
+        os.path.isdir(DEEPGEMM_PACKAGE_DIR)
+        and any(
+            name.startswith("op.") and name.endswith(".so")
+            for name in os.listdir(DEEPGEMM_PACKAGE_DIR)
+        )
+    )
+)
+if USE_SOURCE_TREE and ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from deepgemm import (
@@ -288,6 +299,9 @@ def main() -> None:
                     f"N={case['n']} K={case['k']}"
                     "\033[0m"
                 )
+            raise AssertionError(
+                f"deepgemm contiguous w4a8 hipc correctness failed: {len(failed_cases)} of {total_cases} cases failed"
+            )
         else:
             print(f"\033[32mcorrectness summary: PASS {passed_cases}/{total_cases}\033[0m")
     else:
