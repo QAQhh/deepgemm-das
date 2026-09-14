@@ -362,7 +362,7 @@ __forceinline__ __device__ void gemm_nt_wfp4a16_prefill_stage1_b128_k64_masked(
         }
       }
 
-      __builtin_amdgcn_sched_barrier(0);
+      __builtin_hcu_sched_barrier(0);
 
       const int global_k_b = k_start + g2r_b_col_id * ELEMENTS_PER_LD_B;
       union_vec_opt_w4a16<uint32_t, INT32S_PER_128BIT> b_val;
@@ -377,7 +377,7 @@ __forceinline__ __device__ void gemm_nt_wfp4a16_prefill_stage1_b128_k64_masked(
         b_val.int4_array[0] = {};
       }
 
-      __builtin_amdgcn_sched_barrier(0);
+      __builtin_hcu_sched_barrier(0);
 
       #pragma unroll
       for (int i = 0; i < G2S_LDA_COUNT; ++i) {
@@ -547,7 +547,7 @@ __global__ void __launch_bounds__(512, 1) GEMM_NT_1STAGE_WFP4A16_MASKED_PREFILL(
   constexpr int mfma_n = 16;
 
   int warp_id_vec = threadIdx.x / 64;
-  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
+  int warp_id = __builtin_hcu_readfirstlane(warp_id_vec);
   int lane_id = threadIdx.x & 63;
 
   constexpr int warp_n_num = BLOCK_SIZE_N / WARP_N;

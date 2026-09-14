@@ -80,7 +80,7 @@ __global__ void __launch_bounds__(512, 1) GEMM_NT_1STAGE_WFP4A16_CONTIGUOUS_PREF
   if (expert < 0 || expert >= static_cast<int>(experts)) {
     return;
   }
-  const int expert_s = __builtin_amdgcn_readfirstlane(expert);
+  const int expert_s = __builtin_hcu_readfirstlane(expert);
 
   using Dtype = ScalarType<Element>;
   using scalar_t2 = typename ScalarType<Element>::scalar_t2;
@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(512, 1) GEMM_NT_1STAGE_WFP4A16_CONTIGUOUS_PREF
   constexpr int mfma_n = 16;
 
   int warp_id_vec = threadIdx.x / 64;
-  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
+  int warp_id = __builtin_hcu_readfirstlane(warp_id_vec);
   int lane_id = threadIdx.x & 63;
 
   constexpr int warp_n_num = BLOCK_SIZE_N / WARP_N;

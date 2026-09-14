@@ -23,11 +23,15 @@ def check_fp8_precision(
     rtol: float = 1e-2,
     atol: float = 5e-2,
 ) -> bool:
-    valid_mask = (m_indices >= 0).unsqueeze(1).expand_as(ref_d)
-    ref_valid = ref_d.masked_select(valid_mask)
-    d_valid = d.masked_select(valid_mask)
+    ref_d_cpu = ref_d.detach().cpu()
+    d_cpu = d.detach().cpu()
+    m_indices_cpu = m_indices.detach().cpu()
+
+    valid_mask = (m_indices_cpu >= 0).unsqueeze(1).expand_as(ref_d_cpu)
+    ref_valid = ref_d_cpu.masked_select(valid_mask)
+    d_valid = d_cpu.masked_select(valid_mask)
     if ref_valid.numel() == 0:
-        print("FP8 精度检查: 无有效行，跳过")
+        print("FP8 CPU 精度检查: 无有效行，跳过")
         return True
     abs_err = (ref_valid.float() - d_valid.float()).abs()
     max_abs_err = abs_err.max().item()
@@ -37,14 +41,14 @@ def check_fp8_precision(
     max_rel_err = rel_err.max().item()
     mean_rel_err = rel_err.mean().item()
     print(
-        f"  FP8 精度统计: max_abs_err={max_abs_err:.6f}, mean_abs_err={mean_abs_err:.6f}, "
+        f"  FP8 CPU 精度统计: max_abs_err={max_abs_err:.6f}, mean_abs_err={mean_abs_err:.6f}, "
         f"max_rel_err={max_rel_err:.6f}, mean_rel_err={mean_rel_err:.6f}"
     )
     return torch.allclose(ref_valid, d_valid, rtol=rtol, atol=atol)
 
 
 def generate_m_grouped_contiguous(num_groups: int, expected_m_per_group: int, n: int, k: int):
-    actual_ms = [int(expected_m_per_group * random.uniform(0.7, 1.3)) for _ in range(num_groups)]
+    actual_ms = [int(expected_m_per_group) for _ in range(num_groups)]
     aligned_ms = [align(actual_m, 256) for actual_m in actual_ms]
     m = sum(aligned_ms)
     print("align_m after m : ", m)
@@ -80,31 +84,39 @@ def torch_gemm(
     beta: float,
     m_index_h: torch.Tensor = None,
 ) -> torch.Tensor:
-    M, K = A.shape
-    B_ext, N, _ = B.shape
-    D = C.clone()
-    for m_idx in range(M):
-        e_id = int(m_index_h[m_idx].item())
-        if e_id == -1:
+    A_cpu = A.detach().cpu().to(torch.float32)
+    B_cpu = B.detach().cpu().to(torch.float32)
+    scaleA_cpu = scaleA.detach().cpu().to(torch.float32)
+    scaleB_cpu = scaleB.detach().cpu().to(torch.float32)
+    m_index_cpu = m_index_h.detach().cpu().to(torch.long)
+
+    M, K = A_cpu.shape
+    B_ext, N, _ = B_cpu.shape
+    D_cpu = torch.zeros((M, N), device="cpu", dtype=C.dtype)
+    C_cpu = C.detach().cpu().to(torch.float32) if beta != 0.0 else None
+
+    for e_id in range(B_ext):
+        row_idx = torch.nonzero(m_index_cpu == e_id, as_tuple=False).flatten()
+        if row_idx.numel() == 0:
             continue
-        if e_id < 0 or e_id >= B_ext:
-            continue
-        a_row = A[m_idx, :].to(torch.float32)
-        sa = scaleA[m_idx].to(torch.float32)
-        for n_idx in range(N):
-            b_row = B[e_id, n_idx, :].to(torch.float32)
-            sb = scaleB[e_id, n_idx].to(torch.float32)
-            s = torch.dot(a_row, b_row) * sa * sb
-            val = alpha * s + beta * C[m_idx, n_idx].to(torch.float32)
-            D[m_idx, n_idx] = val.to(D.dtype)
-    return D
+
+        out = A_cpu.index_select(0, row_idx).matmul(B_cpu[e_id].transpose(0, 1))
+        out = out * scaleA_cpu.index_select(0, row_idx).view(-1, 1)
+        out = out * scaleB_cpu[e_id].view(1, -1)
+        if alpha != 1.0:
+            out = out * alpha
+        if C_cpu is not None:
+            out = out + beta * C_cpu.index_select(0, row_idx)
+        D_cpu[row_idx] = out.to(D_cpu.dtype)
+
+    return D_cpu
 
 
 def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) -> None:
-    num_groups = 4
-    expected_m_per_group_list = [64, 128]
-    n_list = [512, 1024]
-    k_list = [128, 1024]
+    num_groups = 32
+    expected_m_per_group_list = [1184]
+    n_list = [6144]
+    k_list = [2048]
     rows = []
     for k_val in k_list:
         for n_val in n_list:

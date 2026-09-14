@@ -65,21 +65,21 @@ union union_vec_opt {
 };
 
 #define vmcnt_wait(X)                         \
-  __builtin_amdgcn_sched_barrier(0);          \
+  __builtin_hcu_sched_barrier(0);          \
   asm volatile("s_waitcnt vmcnt(%0)\n\t"      \
                "s_barrier\n"                 \
                :                              \
                : "i"(X)                       \
                :);                            \
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 
 #define vmcnt_only_wait(X)                    \
-  __builtin_amdgcn_sched_barrier(0);          \
+  __builtin_hcu_sched_barrier(0);          \
   asm volatile("s_waitcnt vmcnt(%0)\n\t"      \
                :                              \
                : "i"(X)                       \
                :);                            \
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 
 #ifndef wave_barrier
 #define wave_barrier()                        \
@@ -162,10 +162,10 @@ static __device__ inline T b32_to_b16(float f) {
     } out = {uint16_t(rounded >> 16)};
     return out.bf16;
 #elif defined(__gfx938__)
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     __hip_bfloat16 res;
     asm volatile("v_cvt_bf16_f32  %0, %1 \n\t" : "=v"(res) : "v"(f));
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     return res;
 #else
     return __float2bfloat16(f);

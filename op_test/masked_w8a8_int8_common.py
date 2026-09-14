@@ -59,10 +59,13 @@ def torch_gemm(
     w_scale: torch.Tensor,
     output_dtype: Type[torch.dtype],
 ) -> torch.Tensor:
-    a = q_a.to(torch.float32)
-    b = weight.to(torch.float32)
+    a = q_a.detach().cpu().to(torch.float32)
+    b = weight.detach().cpu().to(torch.float32)
+    a_scale_cpu = a_scale.detach().cpu().to(torch.float32)
+    w_scale_cpu = w_scale.detach().cpu().to(torch.float32)
+
     c = torch.bmm(a, b.transpose(1, 2))
-    c = a_scale * c * w_scale.transpose(1, 2)
+    c = a_scale_cpu * c * w_scale_cpu.transpose(1, 2)
     return c.to(output_dtype)
 
 
@@ -73,19 +76,23 @@ def check_w8a8_precision(
     rtol: float = 1e-2,
     atol: float = 1e-2,
 ) -> bool:
+    ref_d_cpu = ref_d.detach().cpu()
+    d_cpu = d.detach().cpu()
+    masked_m_cpu = masked_m.detach().cpu()
+
     valid = True
-    for expert_id in range(masked_m.shape[0]):
-        cur_valid_m = int(masked_m[expert_id].item())
+    for expert_id in range(masked_m_cpu.shape[0]):
+        cur_valid_m = int(masked_m_cpu[expert_id].item())
         if cur_valid_m == 0:
             continue
 
-        ref_valid = ref_d[expert_id, :cur_valid_m, :]
-        d_valid = d[expert_id, :cur_valid_m, :]
+        ref_valid = ref_d_cpu[expert_id, :cur_valid_m, :]
+        d_valid = d_cpu[expert_id, :cur_valid_m, :]
         abs_err = (ref_valid.float() - d_valid.float()).abs()
         ref_abs = ref_valid.float().abs().clamp(min=1e-7)
         rel_err = abs_err / ref_abs
         print(
-            f"  expert {expert_id}: valid_m={cur_valid_m}, "
+            f"  CPU expert {expert_id}: valid_m={cur_valid_m}, "
             f"max_abs_err={abs_err.max().item():.6f}, mean_abs_err={abs_err.mean().item():.6f}, "
             f"max_rel_err={rel_err.max().item():.6f}, mean_rel_err={rel_err.mean().item():.6f}"
         )
@@ -94,5 +101,5 @@ def check_w8a8_precision(
             valid = False
             break
 
-    print("W8A8 精度检查合格！！！" if valid else "W8A8 精度检查不合格！！！")
+    print("W8A8 CPU 精度检查合格！！！" if valid else "W8A8 CPU 精度检查不合格！！！")
     return valid

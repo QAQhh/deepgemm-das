@@ -197,7 +197,7 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
 
 for(kloop  ;kloop < k_loop_count ;kloop++){
 
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     vmcnt_wait(0);
 
     int k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (128 / 2) * size_n;
@@ -236,7 +236,7 @@ int i =0;
 int stage_b_flag =0;
 int n_loop =0;
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 #pragma unroll
 for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
 
@@ -250,14 +250,14 @@ for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
 
 }
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 i = 1;
 
 k_start_b += stage_offset_b;
 
       
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 #pragma unroll
 for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
@@ -271,7 +271,7 @@ for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
         }
 
 }
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 vmcnt_wait(2 *( WARP_N / 32 ) );
 
@@ -299,7 +299,7 @@ stage_b_flag ^= 1;
 cur_weight_ptr  +=   BLOCK_N * 32;
 int i =0;
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 #pragma unroll
 for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
@@ -314,13 +314,13 @@ for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
         }
 
 }
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 i = 1;
 
 k_start_b += stage_offset_b;
         
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 #pragma unroll
 for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
 
@@ -333,11 +333,11 @@ for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
         }
 
 }
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
    
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 vmcnt_only_wait( 3* ( WARP_N / 32 ));
 
     
@@ -345,9 +345,9 @@ n_loop--;
 i = 0;
 stage_b_flag ^= 1;
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
     
 
@@ -373,7 +373,7 @@ __builtin_amdgcn_sched_barrier(0);
         }
     }
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 #pragma unroll 
 for(int m_tile = 0; m_tile <  WARP_M / MFMA_M; m_tile++){
@@ -400,13 +400,13 @@ for(int m_tile = 0; m_tile <  WARP_M / MFMA_M; m_tile++){
     }
 }
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 vmcnt_only_wait( 2* ( WARP_N / 32 ));
 
 i = 1;
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
     
 
@@ -434,7 +434,7 @@ __builtin_amdgcn_sched_barrier(0);
         }
     }
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 #pragma unroll
 for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
@@ -462,7 +462,7 @@ for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
 }
 
     
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 stage_b_flag ^= 1;
 n_loop ++;
 
@@ -518,7 +518,7 @@ if(kloop == k_loop_count - 1 ){
 
 i = 0;
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
     
 
@@ -545,7 +545,7 @@ __builtin_amdgcn_sched_barrier(0);
         }
     }
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 #pragma unroll
 for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
@@ -571,7 +571,7 @@ for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
     }
 }
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
     vmcnt_wait(2 * (WARP_M / MFMA_M) * (WARP_K / READ_K));
 
@@ -582,7 +582,7 @@ __builtin_amdgcn_sched_barrier(0);
 
 i = 1;
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
     
 
@@ -612,7 +612,7 @@ __builtin_amdgcn_sched_barrier(0);
 
   
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 #pragma unroll
 for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
@@ -637,9 +637,9 @@ for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
         }
     }
 }
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
     }
 else if constexpr (STAGE == 1){
@@ -698,7 +698,7 @@ __global__ void __launch_bounds__(256,1) W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_CONTIG
   constexpr int mfma_n = 16;
   constexpr int n_loop_num = N_LOOP_NUM;
   int warp_id_vec = threadIdx.x / 64;
-  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
+  int warp_id = __builtin_hcu_readfirstlane(warp_id_vec);
   int lane_id = threadIdx.x & 63;
   int row_id = lane_id % 16;
   int col_id = lane_id / 16;
@@ -718,7 +718,7 @@ __global__ void __launch_bounds__(256,1) W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_CONTIG
   auto g_weight_scale = weight_scale + weight_scale_offset;
 
   float b_scale_dwordx4[n_loop_num][8];
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   constexpr int SIZE_K = 0;
   gemm_nt_marlin_prefill_w4a8<
       false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
@@ -727,7 +727,7 @@ __global__ void __launch_bounds__(256,1) W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_CONTIG
       input, g_qweight, input_lds, qweight_lds, input_scale, g_weight_scale,
       size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, 1,
       stride_bse, stride_bsn, stride_bsk, bidx);
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 
   if constexpr (DIRECT_DWORDX4) {
     #pragma unroll

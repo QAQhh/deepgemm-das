@@ -70,7 +70,7 @@ __device__ __forceinline__ vec2_i32 load_i32x2(const char* ptr) {
 __forceinline__ __device__ void buffer_load_i32x2(const char* base,
                                                   vec2_i32& value,
                                                   int byte_offset) {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   using intx4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
   intx4 resource;
   *reinterpret_cast<uint64_t*>(&resource) = reinterpret_cast<uint64_t>(base);
@@ -87,7 +87,7 @@ __forceinline__ __device__ void buffer_load_i32x2(const char* base,
 __forceinline__ __device__ void buffer_load_i32x4(const char* base,
                                                   vec4_i32& value,
                                                   int byte_offset) {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   using intx4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
   intx4 resource;
   *reinterpret_cast<uint64_t*>(&resource) = reinterpret_cast<uint64_t>(base);
@@ -102,81 +102,81 @@ __forceinline__ __device__ void buffer_load_i32x4(const char* base,
 }
 
 __device__ __forceinline__ void wait_vmcnt_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt4_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(4)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt7_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(7)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt5_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(5)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt3_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(3)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt1_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(1)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt2_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(2)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt2_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(2)\n\ts_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt4_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(4)\n\ts_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt1_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(1)\n\ts_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_lgkmcnt_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_lgkmcnt_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 #define MATRIX_LOAD_128X16_B8_T_LDS(LDSADDR, SRSRC)                           \
@@ -423,11 +423,11 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
   if (expert_id < 0 || expert_id >= experts) {
     return;
   }
-  const int32_t expert_id_s = __builtin_amdgcn_readfirstlane(expert_id);
+  const int32_t expert_id_s = __builtin_hcu_readfirstlane(expert_id);
 
   const int thread_id = threadIdx.x;
   const int warp_id_v = thread_id >> 6;
-  const int warp_id = __builtin_amdgcn_readfirstlane(warp_id_v);
+  const int warp_id = __builtin_hcu_readfirstlane(warp_id_v);
   const int lane_id = thread_id & (kWarpSize - 1);
   const int lane_row = lane_id & 15;
   const int lane_group = lane_id >> 4;

@@ -111,58 +111,58 @@ union union_vec_opt_w4a16_A{
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装vmcnt wait
 // #define vmcnt_wait(X)\
-// __builtin_amdgcn_sched_barrier(0);\
+// __builtin_hcu_sched_barrier(0);\
 //     asm volatile(\
 //       "s_waitcnt vmcnt(%0)\n\t"\
 //       "s_barrier\n"\
 //       :: "I"(X)\
 //       :);\
-// __builtin_amdgcn_sched_barrier(0);
+// __builtin_hcu_sched_barrier(0);
 // 小i 可以让计数器的范围更大
 #define vmcnt_wait(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
     asm volatile(\
       "s_waitcnt vmcnt(%0)\n\t"\
       "s_barrier\n"\
       :: "i"(X)\
       :);\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 #define vmcnt_wait_w4a16(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
     asm volatile(\
       "s_waitcnt vmcnt(%0)\n\t"\
       :: "i"(X)\
       :);\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 #define vmcnt_only_wait(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
     asm volatile(\
       "s_waitcnt vmcnt(%0)\n\t"\
       :: "i"(X)\
       :);\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装lgkmcnt wait
 #define lgkmcnt_wait(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
 asm volatile("s_waitcnt lgkmcnt(%0)": : "I"(X));\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装lgkmcnt wait
 #define lgkmcnt_wait_barrier(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
 asm volatile(\
   "s_waitcnt lgkmcnt(%0)\n\t"\
   "s_barrier\n"\
   :: "I"(X)\
   :);\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 // 共享内存地址转换（32位偏移量）
 __device__ __forceinline__ int cvta_to_shared(const void* ptr) {
@@ -227,7 +227,7 @@ __forceinline__ __device__ void builtin_buffer_load_dword_lds_opt(src_type *cons
 //   rsrc[2] = 0x80000000;
 //   rsrc[3] = 0x00020000;
 
-// //   rsrc = __builtin_amdgcn_buffer_load_dwordx4(rsrc, vindex, offset, false, false); // vindx -> sgpr offser->sgpr
+// //   rsrc = __builtin_hcu_buffer_load_dwordx4(rsrc, vindex, offset, false, false); // vindx -> sgpr offser->sgpr
   
 
 // //   asm volatile("buffer_load_dwordx4 %0,%1,%2,0, offen offset:0 \n"
@@ -239,7 +239,7 @@ __forceinline__ __device__ void builtin_buffer_load_dword_lds_opt(src_type *cons
 
 template<typename T>	
 __forceinline__ __device__ void buffer_load_reg_dwordx2(const T* ptr,   vec<int,2> & rsrc , const int vindex, int offset){ // const int offset
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
   intx4 global_ptr;
   *(uint64_t*)&global_ptr = reinterpret_cast<uint64_t>(ptr); //res[0]放首地址信息
 //   global_ptr[1] += 0x40400000;
@@ -252,12 +252,12 @@ __builtin_amdgcn_sched_barrier(0);
     : "=v"(rsrc), "+v"(offset), "+s"(global_ptr));
 
   return ;
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 // buferr_load_reg
 template<typename T>	
 __forceinline__ __device__ void buffer_load_reg_dwordx4(const T* ptr,   vec<int,4> & rsrc , const int vindex, int offset){ // const int offset
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
   intx4 global_ptr;
   *(uint64_t*)&global_ptr = reinterpret_cast<uint64_t>(ptr); //res[0]放首地址信息
   global_ptr[1] += 0x40400000;
@@ -270,14 +270,14 @@ __builtin_amdgcn_sched_barrier(0);
     : "=v"(rsrc), "+v"(offset), "+s"(global_ptr));
 
   return ;
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 
 // buferr_load_reg
 template<typename T>	
 __forceinline__ __device__ void buffer_load_reg_dwordx4_w4a8(const T* ptr,   vec<int,4> & rsrc , const int s_offset, int v_offset){ // const int offset
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
   intx4 global_ptr;
   *(uint64_t*)&global_ptr = reinterpret_cast<uint64_t>(ptr); //res[0]放首地址信息
 //   global_ptr[1] += 0x40400000;
@@ -295,7 +295,7 @@ __builtin_amdgcn_sched_barrier(0);
                : "v"(v_offset),  "s"(global_ptr), "s"(s_offset)
                :"memory");
   return ;
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 
@@ -430,14 +430,14 @@ __device__  vec<int, 4>  mmac(const   vec<Element, 8> &v1, const  vec<Element, 8
     // auto a = reinterpret_cast<const long*>(&v1);
     // auto b = reinterpret_cast<const long*>(&v2);
     // intx4 v4i;
-    // __builtin_amdgcn_sched_barrier(0);
+    // __builtin_hcu_sched_barrier(0);
     #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__) || defined(__gfx938__)
         v3 = __builtin_hcu_mmac_i32_16x16x32_i8(v1, v2, v3);
     #endif
 
    
     
-    // __builtin_amdgcn_sched_barrier(0);
+    // __builtin_hcu_sched_barrier(0);
     return v3;
 }
 
@@ -447,14 +447,14 @@ __device__  vec4_fp32  mmac_fp8(const   vec<Element, 8> &v1, const  vec<Element,
     // auto a = reinterpret_cast<const long*>(&v1);
     // auto b = reinterpret_cast<const long*>(&v2);
     // intx4 v4i;
-    // __builtin_amdgcn_sched_barrier(0);
+    // __builtin_hcu_sched_barrier(0);
     #if defined(__gfx938__)
     v3 = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(v1, v2, v3,0,0);
     #else
     v3 = {0,0,0,0};
     #endif
     
-    // __builtin_amdgcn_sched_barrier(0);
+    // __builtin_hcu_sched_barrier(0);
     return v3;
     
 }
@@ -466,13 +466,13 @@ __device__  vec<int, 4>  mmac_int8(const  vec<Element, 8>  &v1, const  vec<Eleme
     auto a = reinterpret_cast<const long*>(&v1);
     auto b = reinterpret_cast<const long*>(&v2);
     #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile(
         "v_mmac_i32_16x16x32_i8 %0, %1, %2, %0 \n"
         : "+v"(v3)
         : "v"(*a), "v"(*b)
       );
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     #endif
     return v3;
 }
@@ -846,4 +846,4 @@ __device__ __forceinline__ void GetBLockIdx(
   }
 
 
-#endif 
+#endif 

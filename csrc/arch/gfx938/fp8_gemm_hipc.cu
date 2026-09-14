@@ -99,31 +99,31 @@ __device__ constexpr int ceil_div(int a, int b) { return (a + b - 1) / b; }
 namespace flash {
 
 __forceinline__ __device__ void wait_all_warp_arrived() {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_barrier\n");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 template<bool Sync>
 __forceinline__ __device__ void wait_all_buffer_data_arrived(int wait_count = 0) {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     if constexpr (Sync) {
         asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier\n" :: "n"(wait_count));
     } else {
         asm volatile("s_waitcnt vmcnt(%0)\n" :: "n"(wait_count));
     }
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 template<bool Sync>
 __forceinline__ __device__ void wait_lds_data_arrived(int wait_count = 0) {
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     if constexpr (Sync) {
         asm volatile("s_waitcnt lgkmcnt(%0)\n\ts_barrier\n" :: "n"(wait_count));
     } else {
         asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(wait_count));
     }
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 // s_setprio N (N = 0..3): hint to the CU wave scheduler that this wave should
@@ -136,9 +136,9 @@ __forceinline__ __device__ void wait_lds_data_arrived(int wait_count = 0) {
 template<int PRIO>
 __forceinline__ __device__ void set_prio() {
     static_assert(PRIO >= 0 && PRIO <= 3, "s_setprio operand must be 0..3");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_setprio %0" :: "n"(PRIO));
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 }
 
 } // namespace flash
@@ -556,9 +556,9 @@ __device__ __forceinline__ void epi_load_lds_and_store_global_pc(
                 = *(const int64_t*)((const char*)lds_slab + off);
         }
     }
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt lgkmcnt(0)\n");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 
     // Phase B: back-to-back global stores.
     bool all_rows_in_bounds = true;
@@ -755,9 +755,9 @@ __device__ __forceinline__ void gemm_epilogue_writeback_via_lds_pc(
         epi_store_half_to_lds_pc<Element_O, WARP_M, WARP_N>(
             lds_slab, lane_id, half, acc_bf16);
 
-        __builtin_amdgcn_sched_barrier(0);
+        __builtin_hcu_sched_barrier(0);
         asm volatile("s_waitcnt lgkmcnt(0)\n");
-        __builtin_amdgcn_sched_barrier(0);
+        __builtin_hcu_sched_barrier(0);
 
         epi_load_lds_and_store_global_pc<Element_O, WARP_M, WARP_N>(
             lds_slab, d_ptr, ldd,
@@ -766,9 +766,9 @@ __device__ __forceinline__ void gemm_epilogue_writeback_via_lds_pc(
             M, N, lane_id);
 
         if (half + 1 < kEpiHalvesPerWarpPC) {
-            __builtin_amdgcn_sched_barrier(0);
+            __builtin_hcu_sched_barrier(0);
             asm volatile("s_waitcnt lgkmcnt(0)\n");
-            __builtin_amdgcn_sched_barrier(0);
+            __builtin_hcu_sched_barrier(0);
         }
     }
 }
@@ -911,9 +911,9 @@ __device__ __forceinline__ void epi_load_lds_and_store_global_f32(
         epi_unit_read_f32<WARP_N, Element_O>(
             lds_slab, row_in_slab, col_in_wave, buf[pass].v);
     }
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile("s_waitcnt lgkmcnt(0)\n");
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
 
     // Phase B: back-to-back global stores.
     bool all_rows_in_bounds = true;
@@ -972,9 +972,9 @@ __device__ __forceinline__ void epi_writeback_slices_f32(
         epi_store_slice_f32<Element_O, WARP_M, WARP_N>(
             lds_slab, lane_id, slice, unit_src);
 
-        __builtin_amdgcn_sched_barrier(0);
+        __builtin_hcu_sched_barrier(0);
         asm volatile("s_waitcnt lgkmcnt(0)\n");
-        __builtin_amdgcn_sched_barrier(0);
+        __builtin_hcu_sched_barrier(0);
 
         epi_load_lds_and_store_global_f32<Element_O, WARP_M, WARP_N>(
             lds_slab, d_ptr, ldd,
@@ -983,9 +983,9 @@ __device__ __forceinline__ void epi_writeback_slices_f32(
             M, N, lane_id);
 
         if (slice + 1 < kPasses) {
-            __builtin_amdgcn_sched_barrier(0);
+            __builtin_hcu_sched_barrier(0);
             asm volatile("s_waitcnt lgkmcnt(0)\n");
-            __builtin_amdgcn_sched_barrier(0);
+            __builtin_hcu_sched_barrier(0);
         }
     }
 }
@@ -1700,7 +1700,7 @@ __device__ void compute_fp8_gemm_hipc(const DeepGemm_params& params) {
 
     const int bx = blockIdx.x;
     const int by = blockIdx.y;
-    const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+    const int warp_id = __builtin_hcu_readfirstlane(threadIdx.x / 64);
     const int lane_id = threadIdx.x & 63;
 
     extern __shared__ Element smem[];

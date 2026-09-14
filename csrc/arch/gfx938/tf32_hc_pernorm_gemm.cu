@@ -47,9 +47,9 @@ __global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
     const uint32_t kRemainKBlocks = kNumBlocks % num_splits;        // 0
 
     //确定block_idx, split_idx
-    const uint32_t block_idx = __builtin_amdgcn_readfirstlane(blockIdx.x);    // 0
-    const uint32_t block_idy = __builtin_amdgcn_readfirstlane(blockIdx.y);    // 0
-    const uint32_t warp_idx = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);   // 0 - 3
+    const uint32_t block_idx = __builtin_hcu_readfirstlane(blockIdx.x);    // 0
+    const uint32_t block_idy = __builtin_hcu_readfirstlane(blockIdx.y);    // 0
+    const uint32_t warp_idx = __builtin_hcu_readfirstlane(threadIdx.x >> 6);   // 0 - 3
 
     const uint32_t m_block_idx = block_idx / num_splits;                    // 0
     const uint32_t k_split_idx = block_idx % num_splits;                    // 0

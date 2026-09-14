@@ -794,7 +794,7 @@ __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(
     constexpr int mfma_k = 16;
 
     int warp_id_vec = threadIdx.x / 64;
-    int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec); // 让整个wave中所有线程读取lane0的值
+    int warp_id = __builtin_hcu_readfirstlane(warp_id_vec); // 让整个wave中所有线程读取lane0的值
     int lane_id = threadIdx.x & 63;
     int row_id = lane_id % 16;  // 一个warp中16行4列lane时的行索引 行主序
     int col_id = lane_id / 16; // 一个warp中16行4列lane时的行索引 行主序

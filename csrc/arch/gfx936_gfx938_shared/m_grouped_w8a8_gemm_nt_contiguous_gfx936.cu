@@ -66,7 +66,7 @@ __device__ __forceinline__ vec4_u32 make_matrix_resource(const T* ptr,
 __forceinline__ __device__ void buffer_load_i32x4(const char* base,
                                                   vec4_i32& value,
                                                   int byte_offset) {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   using intx4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
   intx4 resource;
   *reinterpret_cast<uint64_t*>(&resource) = reinterpret_cast<uint64_t>(base);
@@ -83,7 +83,7 @@ __forceinline__ __device__ void buffer_load_i32x4(const char* base,
 __forceinline__ __device__ void buffer_load_dword_lds(const char* base,
                                                       int global_dword_offset,
                                                       int lds_dword_offset) {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   using intx4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
   intx4 resource;
   *reinterpret_cast<uint64_t*>(&resource) = reinterpret_cast<uint64_t>(base);
@@ -111,7 +111,7 @@ __device__ __forceinline__ void load_a_m128_k64_buffer_to_rowmajor_lds(
   constexpr int kMmacRows = 16;
   constexpr int kWarpK = 64;
   const int warp_id_v = thread_id >> 6;
-  const int warp_id = __builtin_amdgcn_readfirstlane(warp_id_v);
+  const int warp_id = __builtin_hcu_readfirstlane(warp_id_v);
   const int lane_id = thread_id & 63;
   const int row_id = lane_id & 15;
   const int col_id = lane_id >> 4;
@@ -132,51 +132,51 @@ __device__ __forceinline__ void load_a_m128_k64_buffer_to_rowmajor_lds(
 }
 
 __device__ __forceinline__ void wait_vmcnt_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt12_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(12)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt16_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(16)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt4_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(4)\n\ts_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt8_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(8)\n\ts_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_lgkmcnt_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_lgkmcnt_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 #if defined(__gfx938__)
@@ -299,11 +299,11 @@ __global__ __launch_bounds__(256, 1) void i8_contig_ll_kernel(
   if (expert_id < 0) {
     return;
   }
-  const int32_t expert_id_s = __builtin_amdgcn_readfirstlane(expert_id);
+  const int32_t expert_id_s = __builtin_hcu_readfirstlane(expert_id);
 
   const int thread_id = threadIdx.x;       // 0..255。
   const int warp_id_v = thread_id >> 6;    // 0..3，每 64 lanes 一个 warp。
-  const int warp_id = __builtin_amdgcn_readfirstlane(warp_id_v);
+  const int warp_id = __builtin_hcu_readfirstlane(warp_id_v);
   const int warp_m_group = 0;              // 4 个 warp 都复用同一个 M128 区域。
   const int warp_n_group = warp_id;        // 0..3，选择 4 个 N64 分片。
   const int lane_id = thread_id & (kWarpSize - 1);  // warp 内 0..63。

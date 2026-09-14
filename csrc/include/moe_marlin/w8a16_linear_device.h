@@ -1,6 +1,5 @@
 #pragma once
 
-#include <ATen/dtk_macros.h>
 #include <ATen/hip/HIPContext.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -51,10 +50,10 @@ __device__ __forceinline__ void buffer_load_dwordx4_reg(const T* ptr, Vec& dst, 
 
 #define DG_VMCNT_WAIT_0()                 \
   do {                                    \
-    __builtin_amdgcn_sched_barrier(0);    \
+    __builtin_hcu_sched_barrier(0);    \
     asm volatile("s_waitcnt vmcnt(0)\n\t" \
                  ::: "memory");          \
-    __builtin_amdgcn_sched_barrier(0);    \
+    __builtin_hcu_sched_barrier(0);    \
   } while (0)
 
 __device__ __forceinline__ half4_t dequant_int8x4(int32_t packed, half_t scale) {
@@ -196,7 +195,7 @@ inline __device__ void builtin_amdgcn_mmac(
     const half4_t& reg_b,
     float4_t& reg_c) {
 #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
-  reg_c = __builtin_amdgcn_mmac_f32_16x16x16f16(reg_a, reg_b, reg_c);
+  reg_c = __builtin_hcu_mmac_f32_16x16x16_f16(reg_a, reg_b, reg_c);
 #elif defined(__gfx938__)
   reg_c = __builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(reg_a, reg_b, reg_c, false, false);
 #endif
