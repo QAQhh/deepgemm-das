@@ -35,3 +35,4 @@ csrc/**/*_hip.h
 
 # Ignore output .csv files.
 op_test/*.csv
+op_test/*/*.csv

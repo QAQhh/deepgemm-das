@@ -80,6 +80,15 @@ def run_case(name, experts, size_m, size_n, size_k, active_m, seed):
         )
     )
     bytes_moved = _bytes_per_case(experts, size_m, size_n, size_k, active_m)
+    tflops = _tflops(experts, size_n, size_k, active_m, best_us)
+    bandwidth = bytes_moved / (best_us * 1e-6) / 1e9
+
+
+    print("------------------------------------------------------")
+    print("deepgemm test cases: e: {} m: {} n: {} k: {} masked_m: {}".format(experts, size_m, size_n, size_k, active_m))
+    print("deepgemm cost: {:.2f} us, {:.2f} TFlops".format(median_us, tflops))
+    print("deepgemm bandwidth: {:.2f} GB/s".format(bandwidth))
+    print("------------------------------------------------------")
     return {
         "case": name,
         "E": experts,
@@ -90,8 +99,8 @@ def run_case(name, experts, size_m, size_n, size_k, active_m, seed):
         "variant": "small_m" if active_m <= 64 else "prefetch",
         "best_us": f"{best_us:.2f}",
         "median_us": f"{median_us:.2f}",
-        "tflops": f"{_tflops(experts, size_n, size_k, active_m, best_us):.2f}",
-        "algo_bw_GBps": f"{bytes_moved / (best_us * 1e-6) / 1e9:.2f}",
+        "tflops": f"{tflops:.2f}",
+        "algo_bw_GBps": f"{bandwidth:.2f}",
         "max_err": f"{max_err:.4f}",
         "status": "PASS",
     }
@@ -102,7 +111,7 @@ def main():
     for idx, case in enumerate(CASES):
         row = run_case(*case, seed=20260811 + idx)
         rows.append(row)
-        print(row)
+
 
     out_path = Path(__file__).parent / "test_deepgemm_masked_w16a16_bf16.csv"
     with out_path.open("w", newline="") as f:
