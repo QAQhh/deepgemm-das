@@ -5,11 +5,11 @@
 
 #ifndef lgkmcnt_wait
 #define lgkmcnt_wait(X)                    \
-  __builtin_amdgcn_sched_barrier(0);       \
+  __builtin_hcu_sched_barrier(0);       \
   asm volatile("s_waitcnt lgkmcnt(%0)"     \
                :                           \
                : "I"(X));                  \
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 #endif
 
 namespace w4a8_nwave_bm128_bn512 {
@@ -139,7 +139,7 @@ __forceinline__ __device__ void load_a_tiles_direct(
   a_global_ptr[2] = 0x80000000;
   a_global_ptr[3] = 0x00020000;
 
-  const int a_lds_base = __builtin_amdgcn_readfirstlane(
+  const int a_lds_base = __builtin_hcu_readfirstlane(
       static_cast<int>(reinterpret_cast<size_t>(A_lds)));
   load_a_to_lds_direct<M_TILES>(
       input, A_lds, a_global_ptr, a_lds_base, a_row_offsets, 0, 0,
@@ -155,7 +155,7 @@ __forceinline__ __device__ void load_a_tiles_direct(
           input, A_lds, a_global_ptr, a_lds_base, a_row_offsets, next_slot,
           (kloop + 1) * K_LOOP_STEP, loader_wave_id);
     }
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     vmcnt_only_wait(0);
   }
 }
@@ -179,13 +179,13 @@ __forceinline__ __device__ void read_a_mtile_kgroup(
 }
 
 __forceinline__ __device__ void set_mmac_prio() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_setprio 1\n" ::: "memory");
 }
 
 __forceinline__ __device__ void clear_mmac_prio() {
   asm volatile("s_setprio 0\n" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 template<int M_TILES>
@@ -459,7 +459,7 @@ __forceinline__ __device__ void compute_direct_7168(
     set_mmac_prio();
     mmac_rolling_mtile2_bn512<M_TILES>(A_lds, B_reg, C_reg, a_current_slot, row_id, col_id);
     clear_mmac_prio();
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     if (kloop + 1 < KLOOPS) {
       load_unpack_b_w4_bn512(
           qweight, B_reg, warp_n_id, lane_id, (kloop + 1) * K_LOOP_STEP,
@@ -467,7 +467,7 @@ __forceinline__ __device__ void compute_direct_7168(
     }
   }
 
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   vmcnt_only_wait(0);
 
 #pragma unroll
@@ -541,7 +541,7 @@ __forceinline__ __device__ void compute_direct_bn256_7168(
     set_mmac_prio();
     mmac_rolling_mtile2_bn256<M_TILES>(A_lds, B_reg, C_reg, a_current_slot, row_id, col_id);
     clear_mmac_prio();
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     if (kloop + 1 < KLOOPS) {
       load_unpack_b_w4_bn256(
           qweight, B_reg, warp_n_id, lane_id, (kloop + 1) * K_LOOP_STEP,
@@ -549,7 +549,7 @@ __forceinline__ __device__ void compute_direct_bn256_7168(
     }
   }
 
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   vmcnt_only_wait(0);
 
 #pragma unroll
@@ -605,7 +605,7 @@ __forceinline__ __device__ void run_direct_7168(
   const int valid_m = masked_m[expert_id];
   if (block_m_base >= valid_m) return;
 
-  const int physical_warp_id = __builtin_amdgcn_readfirstlane(int(threadIdx.x / 64));
+  const int physical_warp_id = __builtin_hcu_readfirstlane(int(threadIdx.x / 64));
   const uint64_t expert_offset = uint64_t(size_n) * SIZE_K / 2 * expert_id;
   const uint64_t qweight_offset = expert_offset + uint64_t(bidy) * BLOCK_N * 32;
   const char* g_qweight = qweight + qweight_offset;
@@ -655,7 +655,7 @@ __forceinline__ __device__ void run_direct_bn256_7168(
   const int valid_m = masked_m[expert_id];
   if (block_m_base >= valid_m) return;
 
-  const int physical_warp_id = __builtin_amdgcn_readfirstlane(int(threadIdx.x / 64));
+  const int physical_warp_id = __builtin_hcu_readfirstlane(int(threadIdx.x / 64));
   const uint64_t expert_offset = uint64_t(size_n) * SIZE_K / 2 * expert_id;
   const uint64_t qweight_offset = expert_offset + uint64_t(bidy) * BLOCK_N * 32;
   const char* g_qweight = qweight + qweight_offset;

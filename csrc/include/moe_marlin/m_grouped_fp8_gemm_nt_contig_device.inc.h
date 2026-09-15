@@ -66,7 +66,7 @@ __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
   constexpr int mfma_k = 32;
 
   int warp_id_vec = threadIdx.x / 64;
-  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
+  int warp_id = __builtin_hcu_readfirstlane(warp_id_vec);
   int lane_id = threadIdx.x & 63;
   int row_id = lane_id % 16;
   int col_id = lane_id / 16;
@@ -160,7 +160,7 @@ __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
   }
 
   vec4_fp32 C_reg[n_loop_num][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0};
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 
   // float tmp[n_loop_num][WARP_M / mfma_m][4][WARP_N / mfma_n];
 
@@ -182,7 +182,7 @@ __global__ void __launch_bounds__(512,1) M_GROUPED_FP8_GEMM_NT_CONTIG_MARLIN(
      sorted_token_ids_element_store, tok_ids_store, token_index_store,
      weight_dot_a_scale, b_scale, nullptr, /*real_topk=*/1);
 
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 
  scalar_t value[n_loop_num][WARP_M / mfma_m][4][WARP_N / mfma_n];
   #pragma unroll

@@ -53,7 +53,7 @@ namespace deepgemm
 #pragma unroll
         for (int i = 0; i < 4; ++i)
         {
-          sgpr_resource[i] = __builtin_amdgcn_readfirstlane(resource[i]);
+          sgpr_resource[i] = __builtin_hcu_readfirstlane(resource[i]);
         }
         return sgpr_resource;
       }
@@ -449,7 +449,7 @@ namespace deepgemm
 #if defined(__gfx938__)
               wait_vmcnt_5();
 #endif
-              __builtin_amdgcn_sched_barrier(0);
+              __builtin_hcu_sched_barrier(0);
               for (int32_t r = 0; r < 4; ++r)
               {
                 rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int_arr[0][r] = __shfl(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int_arr[0][r], shfl_src_lane);
@@ -856,7 +856,7 @@ namespace deepgemm
             {
               if (k_o % 2 == 0)
               {
-                //__builtin_amdgcn_sched_barrier(0);
+                //__builtin_hcu_sched_barrier(0);
               }
               vec<Acc_Type, 4> rC[N_REPEAT] = {0};
               // TODO: add load matrix A & B scaler factor
@@ -890,7 +890,7 @@ namespace deepgemm
                   rA[k_in].int_arr[0][r] = __shfl(rA[k_in].int_arr[0][r], shfl_src_lane);
                 }
               }
-              __builtin_amdgcn_sched_barrier(0);
+              __builtin_hcu_sched_barrier(0);
               for (int32_t k_in = 0; k_in < K_IN_ITERS; k_in++)
               {
                 for (int32_t n = 0; n < N_REPEAT; ++n)

@@ -73,7 +73,7 @@ __device__ __forceinline__ fp32x4 bf16_mmac_16x16x16(const bf16x4& a,
                                                      const bf16x4& b,
                                                      fp32x4 acc) {
 #if defined(__gfx936__) || defined(__gfx928__) || defined(__gfx92a__)
-  return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, acc);
+  return __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, acc);
 #elif defined(__gfx938__)
   return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(a, b, acc, false, false);
 #else
@@ -82,25 +82,25 @@ __device__ __forceinline__ fp32x4 bf16_mmac_16x16x16(const bf16x4& a,
 }
 
 __device__ __forceinline__ void mmac_priority_on() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_setprio 1\n" ::: "memory");
 }
 
 __device__ __forceinline__ void mmac_priority_off() {
   asm volatile("s_setprio 0\n" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt_barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void wait_vmcnt_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void buffer_load_dwordx4_to_lds(
@@ -109,8 +109,8 @@ __device__ __forceinline__ void buffer_load_dwordx4_to_lds(
     const uintx4& global_ptr,
     int global_byte_offset) {
   char* lds_ptr = lds_base + lds_byte_offset;
-  __builtin_amdgcn_sched_barrier(0);
-  __builtin_amdgcn_raw_buffer_load_lds(
+  __builtin_hcu_sched_barrier(0);
+  __builtin_hcu_raw_buffer_load_lds(
       global_ptr,
       (__attribute__((address_space(3))) int*)lds_ptr,
       16,
@@ -118,7 +118,7 @@ __device__ __forceinline__ void buffer_load_dwordx4_to_lds(
       0,
       0,
       0);
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ bf16x8 buffer_load_dwordx4_to_vgpr(
@@ -146,15 +146,15 @@ __device__ __forceinline__ bf16x8 ds_read_b128_bf16(
 }
 
 __device__ __forceinline__ void wait_lgkmcnt_zero() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 __device__ __forceinline__ void barrier() {
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("s_barrier\n\t" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 template <int kBlockM, int kBlockK>

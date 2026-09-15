@@ -168,9 +168,17 @@ __device__ __forceinline__ uint64_t pack_bf16x4_from_f32(
   return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
 }
 
-__device__ __forceinline__ float bpermute_float(float x, int lane) {
+__device__ __forceinline__ int32_t ds_bpermute_b32(int byte_offset, int32_t src) {
+  int32_t out;
+  asm volatile("ds_bpermute_b32 %0, %1, %2"
+               : "=v"(out)
+               : "v"(byte_offset), "v"(src));
+  return out;
+}
+
+__device__ __forceinline__ float bpermute_float(float x, int src_lane) {
   const int32_t bits = __builtin_bit_cast(int32_t, x);
-  const int32_t out = __builtin_amdgcn_ds_bpermute(lane << 2, bits);
+  const int32_t out = ds_bpermute_b32(src_lane << 2, bits);
   return __builtin_bit_cast(float, out);
 }
 
@@ -440,7 +448,7 @@ __global__ void __launch_bounds__(NUM_WARPS * 64, 1) w4a16_masked_mfma_kernel(
         ? static_cast<uint64_t>(expert_id) * (size_k / WARP_K) * (size_n / TILE_N) *
               (WARP_K / GROUP_WISE_K) * TILE_N
         : static_cast<uint64_t>(expert_id) * size_n * (size_k / GROUP_WISE_K);
-    const int warp_id_s = __builtin_amdgcn_readfirstlane(warp_id);
+    const int warp_id_s = __builtin_hcu_readfirstlane(warp_id);
 
     if constexpr (B_LDS_BUFFER_LOAD) {
       #pragma unroll
@@ -449,7 +457,7 @@ __global__ void __launch_bounds__(NUM_WARPS * 64, 1) w4a16_masked_mfma_kernel(
           const uint64_t b_tile_base =
               b_base + static_cast<uint64_t>(n_tile_idx_arr[nr]) * 4 * 16 * 4 +
               static_cast<uint64_t>(col_id) * 16 * 4 + static_cast<uint64_t>(row_id) * 4;
-          const int lds_offset = __builtin_amdgcn_readfirstlane(
+          const int lds_offset = __builtin_hcu_readfirstlane(
               nr * NUM_WARPS * B_LDS_DWORDS_PER_WARP +
               warp_id_s * B_LDS_DWORDS_PER_WARP);
           inline_buffer_load_dwordx4_lds<uint32_t, 2>(
@@ -541,7 +549,7 @@ __global__ void __launch_bounds__(NUM_WARPS * 64, 1) w4a16_masked_mfma_kernel(
               const uint64_t b_tile_base =
                   b_base + static_cast<uint64_t>(n_tile_idx_arr[nr]) * 4 * 16 * 4 +
                   static_cast<uint64_t>(col_id) * 16 * 4 + static_cast<uint64_t>(row_id) * 4;
-              const int lds_offset = __builtin_amdgcn_readfirstlane(
+              const int lds_offset = __builtin_hcu_readfirstlane(
                   next_stage_base + nr * NUM_WARPS * B_LDS_DWORDS_PER_WARP +
                   warp_id_s * B_LDS_DWORDS_PER_WARP);
               const uint64_t b_offset =

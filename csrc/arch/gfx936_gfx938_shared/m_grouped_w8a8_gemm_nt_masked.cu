@@ -1023,7 +1023,7 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_PREFILL_MARLIN_TN_GROUP
   OutputType* g_output = output + output_offset;
 
   int warp_id_vec = threadIdx.x / 64; //warp id in a block
-  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
+  int warp_id = __builtin_hcu_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
   int lane_id = threadIdx.x & 63; // thread_id
   int row_id = lane_id % 16;
   int col_id = lane_id / 16;
@@ -1142,7 +1142,7 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_BYPASS
   OutputType* g_output = output + output_offset;
 
   int warp_id_vec = threadIdx.x / 64; //warp id in a block
-  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
+  int warp_id = __builtin_hcu_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
   int lane_id = threadIdx.x & 63; // thread_id
   int row_id = lane_id % 16;
   int col_id = lane_id / 16;
@@ -1276,7 +1276,7 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
   OutputType* g_output = output + output_offset;
 
   int warp_id_vec = threadIdx.x / 64; //warp id in a block
-  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
+  int warp_id = __builtin_hcu_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
   int lane_id = threadIdx.x & 63; // thread_id
   int row_id = lane_id % 16;
   int col_id = lane_id / 16;
@@ -1397,7 +1397,7 @@ __global__ void __launch_bounds__(1024) DEEPGEMM_W8A8_I8_DECODE_MARLIN_TN_GROUPG
       OutputType* g_output = output + output_offset;
 
       int warp_id_vec = threadIdx.x / 64; //warp id in a block
-      int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
+      int warp_id = __builtin_hcu_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
       int lane_id = threadIdx.x & 63; // thread_id
       int row_id = lane_id % 16;
       int col_id = lane_id / 16;
@@ -1755,88 +1755,10 @@ torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
         }
       }
     );
-  } else if(mode < 100) {
-    // CUDA 版本 - 通过 kernel map 查找
-    if (output.scalar_type() == at::ScalarType::BFloat16) {
-      // 创建参数结构体
-      GroupGemmParams<int8_t, bhalf_t> params(
-        input.data_ptr<int8_t>(),
-        b_qweight.data_ptr<int8_t>(),
-        (bhalf_t*)output.data_ptr(),
-        a_scale.data_ptr<float>(),
-        b_scale.data_ptr<float>(),
-        masked_m.data_ptr<int32_t>(),
-        experts_num,
-        size_m,
-        size_n,
-        size_k,
-        expected_m_per_group
-      );
-
-      // 查找 kernel map
-      if(size_k == 7168){ // gemm1
-        auto it = kernel_maps_groupgemm1_decode.find(mode);
-        if (it != kernel_maps_groupgemm1_decode.end()) {
-            it->second(params);
-        } else {
-            // 未找到对应的 mode，使用默认配置
-            printf("DeepGEMM_Decode: No matching kernel configuration found for mode %d, using default settings\n", mode);
-            launch_grouped_marlin_w8a8_gemm_nt_masked_decode<16, 32, 64, 16, 16, 64, 2, int8_t, bhalf_t>(params);
-        }
-      } else { // gemm2
-        auto it = kernel_maps_groupgemm2_decode.find(mode);
-        if (it != kernel_maps_groupgemm2_decode.end()) {
-            it->second(params);
-        } else {
-            // 未找到对应的 mode，使用默认配置
-            printf("DeepGEMM_Decode: No matching kernel configuration found for mode %d, using default settings\n", mode);
-            launch_grouped_marlin_w8a8_gemm_nt_masked_decode<16, 32, 64, 16, 16, 64, 2, int8_t, bhalf_t>(params);
-        }
-      }
-    } else {
-      TORCH_CHECK(false, "m_grouped_marlin_w8a8_gemm_nt_masked only supports BFloat16 output");
-    }
-  }else{
-    // CUDA  版本 持久化kernel- 通过 kernel map 查找
-    if (output.scalar_type() == at::ScalarType::BFloat16) {
-      // 创建参数结构体
-      GroupGemmParams<int8_t, bhalf_t> params(
-        input.data_ptr<int8_t>(),
-        b_qweight.data_ptr<int8_t>(),
-        (bhalf_t*)output.data_ptr(),
-        a_scale.data_ptr<float>(),
-        b_scale.data_ptr<float>(),
-        masked_m.data_ptr<int32_t>(),
-        experts_num,
-        size_m,
-        size_n,
-        size_k,
-        expected_m_per_group
-      );
-
-      // 查找 kernel map
-      if(size_k == 7168){ // gemm1
-        auto it = kernel_maps_groupgemm1_decode.find(mode);
-        if (it != kernel_maps_groupgemm1_decode.end()) {
-            it->second(params);
-        } else {
-            // 未找到对应的 mode，使用默认配置
-            printf("DeepGEMM_Decode: No matching kernel configuration found for mode %d, using default settings\n", mode);
-            launch_grouped_marlin_w8a8_gemm_nt_masked_decode_persistent<16, 32, 64, 16, 16, 64, 2, int8_t, bhalf_t>(params);
-        }
-      } else { // gemm2
-        auto it = kernel_maps_groupgemm2_decode.find(mode);
-        if (it != kernel_maps_groupgemm2_decode.end()) {
-            it->second(params);
-        } else {
-            // 未找到对应的 mode，使用默认配置
-            printf("DeepGEMM_Decode: No matching kernel configuration found for mode %d, using default settings\n", mode);
-            launch_grouped_marlin_w8a8_gemm_nt_masked_decode_persistent<16, 32, 64, 16, 16, 64, 2, int8_t, bhalf_t>(params);
-        }
-      }
-    } else {
-      TORCH_CHECK(false, "m_grouped_marlin_w8a8_gemm_nt_masked only supports BFloat16 output");
-    }
+  } else {
+    TORCH_CHECK(false,
+                "m_grouped_marlin_w8a8_gemm_nt_masked mode < 1000 is disabled; "
+                "use ASM mode 1000/1001/1002 or the gfx936 low-latency path.");
   }
 #endif
   return output;

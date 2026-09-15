@@ -80,7 +80,7 @@ __global__ void __launch_bounds__(512,1) MOE_W8A8_I8_PERCHANNEL_MARLIN_HIP_NT_PR
   constexpr int mfma_k = 32;
 
   int warp_id_vec = threadIdx.x / 64; //warp id in a block
-  int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
+  int warp_id = __builtin_hcu_readfirstlane(warp_id_vec); // 用于对warp id直接进行广播，不同一个block中的每个线程都去计算threadIdx.x / 64
   int lane_id = threadIdx.x & 63; // thread_id
   int row_id = lane_id % 16;
   int col_id = lane_id / 16;
@@ -214,14 +214,14 @@ __global__ void __launch_bounds__(512,1) MOE_W8A8_I8_PERCHANNEL_MARLIN_HIP_NT_PR
 
     
     vec4_fp32 C_reg[n_loop_num][(WARP_M/16)*(WARP_N/16)] = {0,0,0,0}; // [4][2]  每个warp在n方向重复两次 tileN = 16*2
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
       
       // scalar_t value[n_loop_num][WARP_M / mfma_m][4][WARP_N / mfma_n];
       float tmp[n_loop_num][WARP_M / mfma_m][4][WARP_N / mfma_n];
         gemm_nt_marlin_prefill_2_fp8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, Element , scalar_t>
         (g_input, g_qweight, input_lds, qweight_lds, g_input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, top_k, sorted_token_ids, sorted_token_lens, expert_id, bidx,sorted_token_ids_element_store,tok_ids_store,token_index_store, weight_dot_a_scale,b_scale, tmp ,real_topk);
       
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     
 
 

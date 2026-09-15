@@ -95,28 +95,28 @@ __device__ __forceinline__ typename vec<uint, 4>::type tcp_cache_swizzle_func(co
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装vmcnt wait
 // #define vmcnt_wait(X)\
-// __builtin_amdgcn_sched_barrier(0);\
+// __builtin_hcu_sched_barrier(0);\
 //     asm volatile(\
 //       "s_waitcnt vmcnt(%0)\n\t"\
 //       "s_barrier\n"\
 //       :: "I"(X)\
 //       :);\
-// __builtin_amdgcn_sched_barrier(0);
+// __builtin_hcu_sched_barrier(0);
 // 小i 可以让计数器的范围更大
 #define vmcnt_wait(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
     asm volatile(\
       "s_waitcnt vmcnt(%0)\n\t"\
       "s_barrier\n"\
       :: "i"(X)\
       :);\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装lgkmcnt wait
 #define lgkmcnt_wait(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
 asm volatile("s_waitcnt lgkmcnt(%0)": : "I"(X));\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装ds_read2
 template<typename VEC, typename dwordx2>
@@ -132,13 +132,13 @@ __forceinline__  __device__ void  inline_ds_read2_b32_no_wait(VEC *shared_addr, 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装lgkmcnt wait
 #define lgkmcnt_wait_barrier(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
 asm volatile(\
   "s_waitcnt lgkmcnt(%0)\n\t"\
   "s_barrier\n"\
   :: "I"(X)\
   :);\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 #define MATRIX_LOAD_B8_LDS_TRANS(LDSADDR, SRSRC, R, T, INSTM, INSTNM) \
     int soffset = (LDSADDR) + 0x80000000; \
@@ -273,7 +273,7 @@ template<typename src_type=int8_t, typename dst_type=float, const int dword_coun
 __forceinline__ __device__ void builtin_buffer_load_dword_lds(src_type *const shared_addr, const typename vec<uint,4>::type rsrc, const int &lds_offset, const int gvOffset_s, const int &gvOffset_v) {
     constexpr int bytes_per_element = sizeof(dst_type);
     dst_type *ptr = reinterpret_cast<dst_type*>(shared_addr) + lds_offset;
-    __builtin_amdgcn_raw_buffer_load_lds(
+    __builtin_hcu_raw_buffer_load_lds(
         rsrc,
         (__attribute__((address_space(3))) int*)ptr,
         dword_count * 4, // dword读取
@@ -299,7 +299,7 @@ __forceinline__ __device__ intx4 builtin_amdgcn_buffer_load_reg_dwordx4(const T*
   rsrc[2] = 0x80000000;
   rsrc[3] = 0x00020000;
 
-  rsrc = __builtin_amdgcn_buffer_load_dwordx4(rsrc, vindex, offset, false, false); // vindx -> sgpr offser->sgpr
+  rsrc = __builtin_hcu_buffer_load_dwordx4(rsrc, vindex, offset, false, false); // vindx -> sgpr offser->sgpr
 
 //   asm volatile("buffer_load_dwordx4 %0,%1,%2,0, offen offset:0 \n"
 //     : "=v"(rsrc), "+v"(offset), "+s"(rsrc));
@@ -485,7 +485,7 @@ __device__ typename vec<float, 4>::type mmac(const typename vec<Element, 4>::typ
 {
     floatx4 v4f;
     #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
-        v4f = __builtin_amdgcn_mmac_f32_16x16x16f16(v1, v2, v3);
+        v4f = __builtin_hcu_mmac_f32_16x16x16_f16(v1, v2, v3);
     #elif defined(__gfx938__)
         v4f =__builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(v1, v2, v3, false, false);
     #endif
@@ -495,18 +495,18 @@ __device__ typename vec<float, 4>::type mmac(const typename vec<Element, 4>::typ
 template<class Element>
 __device__ typename vec<int, 4>::type mmac(const typename vec<Element, 8>::type &v1, const typename vec<Element, 8>::type &v2, const typename vec<int, 4>::type &v3)
 {
-    auto a = reinterpret_cast<const long*>(&v1);
-    auto b = reinterpret_cast<const long*>(&v2);
     intx4 v4i;
-    // __builtin_amdgcn_sched_barrier(0);
+    // __builtin_hcu_sched_barrier(0);
     #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
-        v4i = __builtin_amdgcn_mmac_i32_16x16x32i8(*a, *b, v3);
+        const intx2 A = *(reinterpret_cast<const intx2 *>(&v1));
+        const intx2 B = *(reinterpret_cast<const intx2 *>(&v2));
+        v4i = __builtin_hcu_mmac_i32_16x16x32_i8(A, B, v3);
     #elif defined(__gfx938__)
         const intx2 A = *(reinterpret_cast<const intx2 *>(&v1));
         const intx2 B = *(reinterpret_cast<const intx2 *>(&v2));
         v4i =__builtin_hcu_mmac_i32_16x16x32_i8_lit_clamp_lts(A, B, v3, false, false, false);
     #endif
-    // __builtin_amdgcn_sched_barrier(0);
+    // __builtin_hcu_sched_barrier(0);
     return v4i;
 }
 
@@ -517,13 +517,13 @@ __device__ typename vec<int, 4>::type mmac_int8(const typename vec<Element, 8>::
     auto a = reinterpret_cast<const long*>(&v1);
     auto b = reinterpret_cast<const long*>(&v2);
     #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile(
         "v_mmac_i32_16x16x32_i8 %0, %1, %2, %0 \n"
         : "+v"(v3)
         : "v"(*a), "v"(*b)
       );
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     #elif defined(__gfx938__)
         const intx2 A = *(reinterpret_cast<const intx2 *>(&v1));
         const intx2 B = *(reinterpret_cast<const intx2 *>(&v2));
@@ -563,7 +563,7 @@ __device__ typename vec<float, 4>::type mmac<half>(const typename vec<half, 4>::
 {
     floatx4 v4f;
     #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
-        v4f = __builtin_amdgcn_mmac_f32_16x16x16f16(v1, v2, v3);
+        v4f = __builtin_hcu_mmac_f32_16x16x16_f16(v1, v2, v3);
     #endif
     return v4f;
 
@@ -572,11 +572,11 @@ __device__ typename vec<float, 4>::type mmac<half>(const typename vec<half, 4>::
 template<>
 __device__ typename vec<int, 4>::type mmac<int8_t>(const typename vec<int8_t, 8>::type &v1, const typename vec<int8_t, 8>::type &v2, const typename vec<int, 4>::type &v3)
 {
-    auto a = reinterpret_cast<const long*>(&v1);
-    auto b = reinterpret_cast<const long*>(&v2);
     intx4 v4i;
     #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
-        v4i = __builtin_amdgcn_mmac_i32_16x16x32i8(*a, *b, v3);
+        const intx2 A = *(reinterpret_cast<const intx2 *>(&v1));
+        const intx2 B = *(reinterpret_cast<const intx2 *>(&v2));
+        v4i = __builtin_hcu_mmac_i32_16x16x32_i8(A, B, v3);
     #elif defined(__gfx938__)
         const intx2 A = *(reinterpret_cast<const intx2 *>(&v1));
         const intx2 B = *(reinterpret_cast<const intx2 *>(&v2));
@@ -590,7 +590,7 @@ __device__ typename vec<float, 4>::type mmac<bhalf_t>(const typename vec<bhalf_t
 {
     floatx4 v4f;
     #if defined(__gfx936__) || defined(__gfx92a__) || defined(__gfx928__)
-        v4f = __builtin_amdgcn_mmac_f32_16x16x16bf16(v1, v2, v3);
+        v4f = __builtin_hcu_mmac_f32_16x16x16_bf16(v1, v2, v3);
     #endif
     return v4f;
 }
@@ -924,7 +924,7 @@ template<typename src_type=int8_t, typename dst_type=float, const int dword_coun
 __forceinline__ __device__ void builtin_buffer_load_dword_lds4(src_type *const shared_addr, const typename vec<uint,4>::type rsrc, const int &lds_offset, const int gvOffset_s, const int &gvOffset_v) {
     constexpr int bytes_per_element = sizeof(dst_type);
     dst_type *ptr = reinterpret_cast<dst_type*>(shared_addr) + lds_offset;
-    __builtin_amdgcn_raw_buffer_load_lds(
+    __builtin_hcu_raw_buffer_load_lds(
         rsrc,
         (__attribute__((address_space(3))) int*)ptr,
         dword_count * 4, // dword读取

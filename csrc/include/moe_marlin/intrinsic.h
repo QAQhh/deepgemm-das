@@ -565,7 +565,7 @@ __device__ __forceinline__ vec<uint,4> tcp_cache_swizzle_func_b8(const T* ptr) {
 
 
 #define DS_READ_MATRIX_64x16_B8(OFFSET, REG) \
-        int lds_offset_s = __builtin_amdgcn_readfirstlane(OFFSET);\
+        int lds_offset_s = __builtin_hcu_readfirstlane(OFFSET);\
         asm volatile( \
             "s_add_u32 m0, %1, 0x80000000\n\t" \
             "s_nop 0\n\t" \

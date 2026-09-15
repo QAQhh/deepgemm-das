@@ -7,10 +7,13 @@ import shlex
 import subprocess
 import sys
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension, ROCM_HOME
+from torch.utils.hipify import hipify_python
 from setuptools import find_packages, setup
 from setuptools.command.build_ext import build_ext
 from pkg_resources import packaging  # type: ignore[attr-defined]
 from get_version import get_version, get_dtk_version
+
+hipify_python.HIPIFY_HEADER_FILE = ""
 
 dtk_version = get_dtk_version(ROCM_HOME)
 COMMON_SOURCES = [

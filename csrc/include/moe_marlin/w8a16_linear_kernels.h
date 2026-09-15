@@ -44,7 +44,7 @@ gemm_w8a16_int8_kernel(
     const int warp_n_idx = threadIdx.y;
     const int bwid       = blockIdx.y * NUM_N_WARPS + warp_n_idx;
     const int tid        = threadIdx.x;
-    const int warp_idx   = __builtin_amdgcn_readfirstlane(tid / 64);
+    const int warp_idx   = __builtin_hcu_readfirstlane(tid / 64);
     const int lane       = tid % 64;
     const int row_id     = lane % NSizePerWarp;
     const int col_id     = lane / NSizePerWarp;
@@ -227,7 +227,7 @@ gemm_w8a16_int8_bm32_kernel(
     const int warp_n_idx = threadIdx.y;
     const int bwid       = blockIdx.y * NUM_N_WARPS + warp_n_idx;
     const int tid        = threadIdx.x;
-    const int warp_idx   = __builtin_amdgcn_readfirstlane(tid / 64);
+    const int warp_idx   = __builtin_hcu_readfirstlane(tid / 64);
     const int lane       = tid % 64;
     const int row_id     = lane % NSizePerWarp;
     const int col_id     = lane / NSizePerWarp;
@@ -542,7 +542,7 @@ gemm_w8a16_int8_bm64_kernel(
     const int warp_n_idx = threadIdx.y;
     const int bwid       = blockIdx.y * NUM_N_WARPS + warp_n_idx;
     const int tid        = threadIdx.x;
-    const int warp_idx   = __builtin_amdgcn_readfirstlane(tid / 64);
+    const int warp_idx   = __builtin_hcu_readfirstlane(tid / 64);
     const int lane       = tid % 64;
     const int row_id     = lane % NSizePerWarp;
     const int col_id     = lane / NSizePerWarp;
@@ -749,7 +749,7 @@ gemm_w8a16_int8_splitk_kernel(
     const int warp_n_idx = threadIdx.y;
     const int bwid       = bidy * NUM_N_WARPS + warp_n_idx;
     const int tid        = threadIdx.x;
-    const int warp_idx   = __builtin_amdgcn_readfirstlane(tid / 64);
+    const int warp_idx   = __builtin_hcu_readfirstlane(tid / 64);
     const int lane       = tid % 64;
     const int row_id     = lane % NSizePerWarp;
     const int col_id     = lane / NSizePerWarp;

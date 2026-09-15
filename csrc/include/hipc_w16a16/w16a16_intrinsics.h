@@ -180,35 +180,35 @@ __device__ __forceinline__ typename w16_vec<uint, 4>::type w16_tcp_cache_swizzle
     return res;
 }
 #define S_BARRIER \
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
 asm volatile("s_barrier");\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装vmcnt wait
 #define vmcnt_wait(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
     asm volatile(\
       "s_waitcnt vmcnt(%0)\n\t"\
       "s_barrier\n"\
       :: "I"(X)\
       :);\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 //封装vmcnt
 #define vmcnt(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
     asm volatile(\
       "s_waitcnt vmcnt(%0)\n\t"\
       :: "I"(X)\
       :);\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装lgkmcnt wait
 #define lgkmcnt_wait(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
 asm volatile("s_waitcnt lgkmcnt(%0)": : "I"(X));\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装ds_read2
 template<typename VEC, typename dwordx2>
@@ -238,13 +238,13 @@ __forceinline__  __device__ void  inline_ds_read_b32_no_wait(VEC *shared_addr, c
 template<typename VEC, typename dwordx4>
 __forceinline__  __device__ void  inline_ds_read_b128_no_wait(VEC *shared_addr,  dwordx4& reg_val) {
   int ldsAddr = reinterpret_cast<size_t>(shared_addr) ;
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile(
       "\n ds_read_b128 %0 ,%1\n"
       : "=v"(reg_val)
       : "v"(ldsAddr)
       :);
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -252,26 +252,26 @@ __forceinline__  __device__ void  inline_ds_read_b128_no_wait(VEC *shared_addr, 
 template<typename VEC, typename dwordx4>
 __forceinline__  __device__ void  inline_ds_read_b128_no_wait_marlin(VEC *shared_addr, const int &lds_offset, dwordx4& reg_val) {
   int ldsAddr = reinterpret_cast<size_t>(shared_addr) + lds_offset;
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile(
       "ds_read_b128 %0, %1\n"
       : "=v"(reg_val)
       : "v"(ldsAddr)
       :);
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
 }
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //封装lgkmcnt wait
 #define lgkmcnt_wait_barrier(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
 asm volatile(\
   "s_waitcnt lgkmcnt(%0)\n\t"\
   "s_barrier\n"\
   :: "I"(X)\
   :);\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 // 共享内存地址转换（32位偏移量）
 __device__ __forceinline__ int w16_cvta_to_shared(const void* ptr) {
@@ -293,7 +293,7 @@ template<typename src_type=bhalf_t, typename dst_type=bhalf_t, const int dword_c
 __forceinline__ __device__ void builtin_buffer_load_dword_lds2(src_type *const shared_addr, const typename w16_vec<uint,4>::type rsrc, const int &lds_offset, const int gvOffset_s, const int &gvOffset_v) {
     constexpr int bytes_per_element = sizeof(float);
     dst_type *ptr = reinterpret_cast<dst_type*>(shared_addr) + lds_offset * 2;
-    __builtin_amdgcn_raw_buffer_load_lds(
+    __builtin_hcu_raw_buffer_load_lds(
         rsrc,
         (__attribute__((address_space(3))) int*)ptr,
         dword_count * 4, // dword读取
@@ -313,7 +313,7 @@ template<typename src_type=int8_t, typename dst_type=float, const int dword_coun
 __forceinline__ __device__ void builtin_buffer_load_dword_lds4(src_type *const shared_addr, const typename w16_vec<uint,4>::type rsrc, const int &lds_offset, const int gvOffset_s, const int &gvOffset_v) {
     constexpr int bytes_per_element = sizeof(dst_type);
     dst_type *ptr = reinterpret_cast<dst_type*>(shared_addr) + lds_offset;
-    __builtin_amdgcn_raw_buffer_load_lds(
+    __builtin_hcu_raw_buffer_load_lds(
         rsrc,
         (__attribute__((address_space(3))) int*)ptr,
         dword_count * 4, // dword读取
@@ -335,7 +335,7 @@ template<typename src_type=bhalf_t, typename dst_type=float, const int dword_cou
 __forceinline__ __device__ void w16_builtin_buffer_load_dword_lds(src_type *const shared_addr, const typename w16_vec<uint,4>::type rsrc, const int &lds_offset, const int gvOffset_s, const int &gvOffset_v) {
     constexpr int bytes_per_element = sizeof(dst_type);
     dst_type *ptr = reinterpret_cast<dst_type*>(shared_addr) + lds_offset;
-    __builtin_amdgcn_raw_buffer_load_lds(
+    __builtin_hcu_raw_buffer_load_lds(
         rsrc,
         (__attribute__((address_space(3))) int*)ptr,
         dword_count * 4, // dword读取
@@ -367,18 +367,18 @@ __forceinline__ __device__ void buffer_load_lds_dwordx4(const T* ptr, T* lds_ptr
 
   int smem_offset;
   #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__))
-    smem_offset = __builtin_amdgcn_readfirstlane(w16_cvta_to_shared(dst_ptr));
+    smem_offset = __builtin_hcu_readfirstlane(w16_cvta_to_shared(dst_ptr));
   #elif defined(__gfx938__)
     smem_offset = __builtin_hcu_readfirstlane(w16_cvta_to_shared(dst_ptr));
   #endif
   #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx938__))
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile(
         "s_mov_b32 m0, %1 \n\t"
         "buffer_load_dwordx4 %0, %2, %3 ,offen  offset:0, lds \n" ::"v"(offset_v),
         "s"(smem_offset), "s"(global_ptr), "s"(offset_s)
     :);
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
   #endif
 }
 
@@ -395,18 +395,18 @@ __forceinline__ __device__ void buffer_load_lds_dwordx1(const T* ptr, T* lds_ptr
 
   int smem_offset;
   #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__))
-    smem_offset = __builtin_amdgcn_readfirstlane(w16_cvta_to_shared(dst_ptr));
+    smem_offset = __builtin_hcu_readfirstlane(w16_cvta_to_shared(dst_ptr));
   #elif defined(__gfx938__)
     smem_offset = __builtin_hcu_readfirstlane(w16_cvta_to_shared(dst_ptr));
   #endif
   #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx938__))
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile(
         "s_mov_b32 m0, %1 \n\t"
         "buffer_load_dword %0, %2, %3 ,offen  offset:0, lds \n" ::"v"(offset_v),
         "s"(smem_offset), "s"(global_ptr), "s"(offset_s)
     :);
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
   #endif
 }
 
@@ -423,19 +423,19 @@ __forceinline__ __device__ void buffer_load_lds_dwordx2(const T* ptr, T* lds_ptr
   T *dst_ptr = reinterpret_cast<T*>(lds_ptr) + lds_offset;
   int smem_offset;
   #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__))
-    smem_offset = __builtin_amdgcn_readfirstlane(w16_cvta_to_shared(dst_ptr));
+    smem_offset = __builtin_hcu_readfirstlane(w16_cvta_to_shared(dst_ptr));
   #elif defined(__gfx938__)
     smem_offset = __builtin_hcu_readfirstlane(w16_cvta_to_shared(dst_ptr));
   #endif
 
   #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx938__))
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
     asm volatile(
         "s_mov_b32 m0, %1 \n\t"
         "buffer_load_dwordx2 %0, %2, %3 ,offen  offset:0, lds \n" ::"v"(offset_v),
         "s"(smem_offset), "s"(global_ptr), "s"(offset_s)
     :);
-    __builtin_amdgcn_sched_barrier(0);
+    __builtin_hcu_sched_barrier(0);
   #endif
 }
 
@@ -445,7 +445,7 @@ __device__ inline void amdgcn_buffer_load_dwordx4_lds(void* smem_ptr, const T* g
   // int smem_offset = w16_cvta_to_shared(smem_ptr);
   int smem_offset_sgpr;
   #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__))
-    smem_offset_sgpr = __builtin_amdgcn_readfirstlane(w16_cvta_to_shared(smem_ptr));
+    smem_offset_sgpr = __builtin_hcu_readfirstlane(w16_cvta_to_shared(smem_ptr));
   #elif defined(__gfx938__)
     smem_offset_sgpr = __builtin_hcu_readfirstlane(w16_cvta_to_shared(smem_ptr));
   #endif
@@ -457,13 +457,13 @@ __device__ inline void amdgcn_buffer_load_dwordx4_lds(void* smem_ptr, const T* g
   global_addr[3] = 0x00020000; // 0000 0000 0000 0010 0000 0000 0000 0000
 //   int offset_s = offset_s;
   #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx938__))
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile(
       "s_mov_b32 m0, %1 \n\t"
       "buffer_load_dwordx4 %0, %2, %3 ,offen  offset:0, lds \n" ::"v"(offset_v),
       "s"(smem_offset_sgpr), "s"(global_addr), "s"(offset_s)
   :);
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   #endif
 }
 
@@ -471,7 +471,7 @@ __device__ inline void amdgcn_buffer_load_dwordx4_lds(void* smem_ptr, const T* g
 __device__ __forceinline__ void cp_async_buffer_load_dwordx4(void* smem_ptr, uintx4 global_addr, const int gvOffset_s, const int &gvOffset_v) {
   int smem_offset_sgpr;
   #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__))
-    smem_offset_sgpr = __builtin_amdgcn_readfirstlane(w16_cvta_to_shared(smem_ptr));
+    smem_offset_sgpr = __builtin_hcu_readfirstlane(w16_cvta_to_shared(smem_ptr));
   #elif defined(__gfx938__)
     smem_offset_sgpr = __builtin_hcu_readfirstlane(w16_cvta_to_shared(smem_ptr));
   #endif
@@ -490,7 +490,7 @@ template<typename src_type=bhalf_t, typename dst_type=char, const int dword_coun
 __forceinline__ __device__ void builtin_buffer_load_dwordx4_lds(src_type *const shared_addr, const typename w16_vec<uint,4>::type rsrc, const int &lds_offset, const int gvOffset_s, const int &gvOffset_v) {
     constexpr int bytes_per_element = sizeof(dst_type);
     dst_type *ptr = reinterpret_cast<dst_type*>(shared_addr) + lds_offset/*bytes*/;
-    __builtin_amdgcn_raw_buffer_load_lds(
+    __builtin_hcu_raw_buffer_load_lds(
         rsrc,
         (__attribute__((address_space(3))) int*)ptr,
         dword_count * 4, // dword读取
@@ -504,12 +504,12 @@ __forceinline__ __device__ void builtin_buffer_load_dwordx4_lds(src_type *const 
 
 //封装s_setprio 1
 #define s_setprio(X)\
-__builtin_amdgcn_sched_barrier(0);\
+__builtin_hcu_sched_barrier(0);\
     asm volatile(\
       "s_setprio %0\n\t"\
       :: "I"(X)\
       :);\
-__builtin_amdgcn_sched_barrier(0);
+__builtin_hcu_sched_barrier(0);
 
 // 进行 64bit的 load
 template<typename T>
@@ -517,7 +517,7 @@ __device__ inline void amdgcn_buffer_load_dwordx2_lds(void* smem_ptr, T* glob_pt
   // int smem_offset = w16_cvta_to_shared(smem_ptr);
   int smem_offset_sgpr;
   #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__))
-    smem_offset_sgpr = __builtin_amdgcn_readfirstlane(w16_cvta_to_shared(smem_ptr));
+    smem_offset_sgpr = __builtin_hcu_readfirstlane(w16_cvta_to_shared(smem_ptr));
   #elif defined(__gfx938__)
     smem_offset_sgpr = __builtin_hcu_readfirstlane(w16_cvta_to_shared(smem_ptr));
   #endif
@@ -547,7 +547,7 @@ __forceinline__ __device__ intx4 builtin_amdgcn_buffer_load_reg_dwordx4(const T*
   rsrc[2] = 0x80000000;
   rsrc[3] = 0x00020000;
 
-  rsrc = __builtin_amdgcn_buffer_load_dwordx4(rsrc, vindex, offset, false, false);
+  rsrc = __builtin_hcu_buffer_load_dwordx4(rsrc, vindex, offset, false, false);
 
 //   asm volatile("buffer_load_dwordx4 %0,%1,%2,0, offen offset:0 \n"
 //     : "=v"(rsrc), "+v"(offset), "+s"(rsrc));
@@ -562,7 +562,7 @@ __forceinline__ __device__ intx2 builtin_amdgcn_buffer_load_reg_dwordx2(const T*
   rsrc[1] += 0x41000000;
   rsrc[2] = 0x80000000;
   rsrc[3] = 0x00020000;
-  rsrc1 = __builtin_amdgcn_buffer_load_dwordx2(rsrc, vindex, offset, false, false);
+  rsrc1 = __builtin_hcu_buffer_load_dwordx2(rsrc, vindex, offset, false, false);
   return rsrc1;
 }
 
@@ -571,7 +571,7 @@ __forceinline__ __device__ intx2 builtin_amdgcn_buffer_load_reg_dwordx2(const T*
 //   intx4 global_ptr;
 
 // *(uint64_t*)&global_ptr = reinterpret_cast<uint64_t>(ptr1); //res[0]放首地址信息
-// //   global_ptr[0] = __builtin_amdgcn_readfirstlane(global_ptr[0]);
+// //   global_ptr[0] = __builtin_hcu_readfirstlane(global_ptr[0]);
 //   global_ptr[1] += 0x41000000;
 //   global_ptr[2] = 0x80000000;
 //   global_ptr[3] = 0x00020000;
@@ -584,7 +584,7 @@ __forceinline__ __device__ intx2 buffer_load_reg_dwordx2(const T* ptr1,int vinde
   intx4 global_ptr;
   intx2 value;
 *(uint64_t*)&global_ptr = reinterpret_cast<uint64_t>(ptr1); //res[0]放首地址信息
-//   global_ptr[0] = __builtin_amdgcn_readfirstlane(global_ptr[0]);
+//   global_ptr[0] = __builtin_hcu_readfirstlane(global_ptr[0]);
   global_ptr[1] += 0x41000000;
   global_ptr[2] = 0x80000000;
   global_ptr[3] = 0x00020000;
@@ -601,10 +601,10 @@ __forceinline__ __device__ void w16_buffer_load_reg_dwordx4(const T* ptr, typena
   global_ptr[1] += 0x40800000;
   global_ptr[2] = 0x80000000;
   global_ptr[3] = 0x00020000;
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   asm volatile("buffer_load_dwordx4 %0,%1,%2,0, offen offset:0 \n"
     : "=v"(rsrc), "+v"(offset), "+s"(global_ptr));
-  __builtin_amdgcn_sched_barrier(0);
+  __builtin_hcu_sched_barrier(0);
   return ;
 }
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -618,7 +618,7 @@ __device__ floatx4 mmac(const typename w16_vec<Element, 4>::type &v1, const type
 {
     floatx4 v4f;
     #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__))
-        v4f = __builtin_amdgcn_mmac_f32_16x16x16f16(v1, v2, v3);
+        v4f = __builtin_hcu_mmac_f32_16x16x16_f16(v1, v2, v3);
     #elif defined(__gfx938__)
         v4f = __builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(v1, v2, v3,false,false);
     #endif
@@ -631,11 +631,11 @@ __device__ floatx4 mmac(const typename w16_vec<Element, 4>::type &v1, const type
 //     auto a = reinterpret_cast<const long*>(&v1);
 //     auto b = reinterpret_cast<const long*>(&v2);
 //     intx4 v4i;
-//     __builtin_amdgcn_sched_barrier(0);
+//     __builtin_hcu_sched_barrier(0);
 //     #if defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__)
 //         v4i = __builtin_amdgcn_mmac_i32_16x16x32i8(*a, *b, v3);
 //     #endif
-//     __builtin_amdgcn_sched_barrier(0);
+//     __builtin_hcu_sched_barrier(0);
 //     return v4i;
 // }
 
@@ -646,13 +646,13 @@ __device__ floatx4 mmac(const typename w16_vec<Element, 4>::type &v1, const type
 //     auto a = reinterpret_cast<const long*>(&v1);
 //     auto b = reinterpret_cast<const long*>(&v2);
 //     #if defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__)
-//     __builtin_amdgcn_sched_barrier(0);
+//     __builtin_hcu_sched_barrier(0);
 //     asm volatile(
 //         "v_mmac_i32_16x16x32_i8 %0, %1, %2, %0 \n"
 //         : "+v"(v3)
 //         : "v"(*a), "v"(*b)
 //       );
-//     __builtin_amdgcn_sched_barrier(0);
+//     __builtin_hcu_sched_barrier(0);
 //     #endif
 //     return v3;
 // }
@@ -664,13 +664,13 @@ __device__ floatx4 mmac(const typename w16_vec<Element, 4>::type &v1, const type
 //     auto a = reinterpret_cast<const long*>(&v1);
 //     auto b = reinterpret_cast<const long*>(v2);
 //     #if defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__)
-//     __builtin_amdgcn_sched_barrier(0);
+//     __builtin_hcu_sched_barrier(0);
 //     asm volatile(
 //         "\n s_nop 1 \n v_mmac_i32_16x16x32_i8 %0, %1, %2, %0 \n"
 //         : "+v"(v3)
 //         : "v"(*a), "v"(*b)
 //       );
-//       __builtin_amdgcn_sched_barrier(0);
+//       __builtin_hcu_sched_barrier(0);
 //     #endif
 //     return v3;
 // }
@@ -682,13 +682,13 @@ __device__ floatx4 mmac(const typename w16_vec<Element, 4>::type &v1, const type
 //     auto a = reinterpret_cast<const long*>(&v1);
 //     auto b = reinterpret_cast<const long*>(v2);
 //     #if defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__)
-//     __builtin_amdgcn_sched_barrier(0);
+//     __builtin_hcu_sched_barrier(0);
 //     asm volatile(
 //         "\n v_mmac_i32_16x16x32_i8 %0, %1, %2, %0 \n"
 //         : "+v"(v3)
 //         : "v"(*a), "v"(*b)
 //       );
-//       __builtin_amdgcn_sched_barrier(0);
+//       __builtin_hcu_sched_barrier(0);
 //     #endif
 //     return v3;
 // }
@@ -721,7 +721,7 @@ __device__ typename w16_vec<float, 4>::type mmac<half>(const typename w16_vec<ha
 {
     floatx4 v4f;
     #if defined(__gfx92a__) || (defined(__gfx936__) || defined(__gfx928__))
-        v4f = __builtin_amdgcn_mmac_f32_16x16x16f16(v1, v2, v3);
+        v4f = __builtin_hcu_mmac_f32_16x16x16_f16(v1, v2, v3);
     #elif defined(__gfx938__)
         v4f = __builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(v1, v2, v3,false,false);
     #endif
@@ -746,7 +746,7 @@ __device__ floatx4 mmac<bhalf_t>(const typename w16_vec<bhalf_t, 4>::type &v1, c
 {
     floatx4 v4f;
     #if (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__))
-        v4f = __builtin_amdgcn_mmac_f32_16x16x16bf16(v1, v2, v3);
+        v4f = __builtin_hcu_mmac_f32_16x16x16_bf16(v1, v2, v3);
     #elif defined(__gfx938__)
         v4f = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(v1, v2, v3,false,false);
     #endif
@@ -758,7 +758,7 @@ __device__ floatx4 mmac<bhalf_t>(const typename w16_vec<bhalf_t, 4>::type &v1, c
 // {
 //     floatx4 v4f;
 //     #if defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx928__)
-//         v4f = __builtin_amdgcn_mmac_f32_16x16x16bf16(v1, v2, v3);
+//         v4f = __builtin_hcu_mmac_f32_16x16x16_bf16(v1, v2, v3);
 //     #endif
 //     return v4f;
 // }

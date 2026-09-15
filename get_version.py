@@ -51,6 +51,9 @@ def _make_version_file(version, sha, abi, dtk, torch_version, branch):
 
 def get_dtk_version(ROCM_HOME):
     dtk_version = _run_cmd(["cat", os.path.join(ROCM_HOME, '.info/rocm_version')])
+    if dtk_version is None:
+        dtk_version = _run_cmd(["cat", os.path.join(ROCM_HOME, '.info/version')])
+    dtk_version = dtk_version.split('-')[0]
     dtk_version = ''.join(dtk_version.split('.'))
     dtk_version = int(dtk_version)
     return dtk_version
@@ -78,6 +81,9 @@ def get_version(ROCM_HOME):
     abi = _run_cmd(["echo '#include <string>' | gcc -x c++ -E -dM - | fgrep _GLIBCXX_USE_CXX11_ABI | awk '{print $3}'"], shell=True)
     print("-- _GLIBCXX_USE_CXX11_ABI:", abi)
     dtk = _run_cmd(["cat", os.path.join(ROCM_HOME, '.info/rocm_version')])
+    if dtk is None:
+        dtk = _run_cmd(["cat", os.path.join(ROCM_HOME, '.info/version')])
+    dtk = dtk.split('-')[0]
     dtk = ''.join(dtk.split('.'))
     print("-- DTK:", dtk)
 

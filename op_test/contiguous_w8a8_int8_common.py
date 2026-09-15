@@ -84,22 +84,29 @@ def torch_gemm(
     if m_index_h is None:
         raise ValueError('m_index_h is required for contiguous grouped GEMM')
 
-    D = C.clone()
-    B_ext = B.shape[0]
+    A_cpu = A.detach().cpu().to(torch.float32)
+    B_cpu = B.detach().cpu().to(torch.float32)
+    C_cpu = C.detach().cpu().to(torch.float32)
+    scaleA_cpu = scaleA.detach().cpu().to(torch.float32)
+    scaleB_cpu = scaleB.detach().cpu().to(torch.float32)
+    m_index_cpu = m_index_h.detach().cpu().to(torch.long)
+
+    D_cpu = torch.zeros(C_cpu.shape, device='cpu', dtype=C.dtype)
+    B_ext = B_cpu.shape[0]
     for e_id in range(B_ext):
-        rows = m_index_h == e_id
+        rows = m_index_cpu == e_id
         if not torch.any(rows):
             continue
-        out = A[rows].to(torch.float32) @ B[e_id].to(torch.float32).t()
-        out = out * scaleA[rows].to(torch.float32).reshape(-1, 1)
-        out = out * scaleB[e_id].to(torch.float32).reshape(1, -1)
+        out = A_cpu[rows] @ B_cpu[e_id].t()
+        out = out * scaleA_cpu[rows].reshape(-1, 1)
+        out = out * scaleB_cpu[e_id].reshape(1, -1)
         if beta != 0:
-            out = alpha * out + beta * C[rows].to(torch.float32)
+            out = alpha * out + beta * C_cpu[rows]
         elif alpha != 1:
             out = alpha * out
-        D[rows] = out.to(D.dtype)
+        D_cpu[rows] = out.to(D_cpu.dtype)
 
-    return D
+    return D_cpu
 
 
 def check_w8a8_precision(
@@ -109,18 +116,22 @@ def check_w8a8_precision(
     rtol: float = 1e-2,
     atol: float = 5e-2,
 ) -> bool:
-    valid_mask = (m_indices >= 0).unsqueeze(1).expand_as(ref_d)
-    ref_valid = ref_d.masked_select(valid_mask)
-    d_valid = d.masked_select(valid_mask)
+    ref_d_cpu = ref_d.detach().cpu()
+    d_cpu = d.detach().cpu()
+    m_indices_cpu = m_indices.detach().cpu()
+
+    valid_mask = (m_indices_cpu >= 0).unsqueeze(1).expand_as(ref_d_cpu)
+    ref_valid = ref_d_cpu.masked_select(valid_mask)
+    d_valid = d_cpu.masked_select(valid_mask)
     if ref_valid.numel() == 0:
-        print('W8A8 精度检查: 无有效行，跳过')
+        print('W8A8 CPU 精度检查: 无有效行，跳过')
         return True
 
     abs_err = (ref_valid.float() - d_valid.float()).abs()
     ref_abs = ref_valid.float().abs().clamp(min=1e-7)
     rel_err = abs_err / ref_abs
     print(
-        f'  W8A8 精度统计: max_abs_err={abs_err.max().item():.6f}, '
+        f'  W8A8 CPU 精度统计: max_abs_err={abs_err.max().item():.6f}, '
         f'mean_abs_err={abs_err.mean().item():.6f}, '
         f'max_rel_err={rel_err.max().item():.6f}, '
         f'mean_rel_err={rel_err.mean().item():.6f}'

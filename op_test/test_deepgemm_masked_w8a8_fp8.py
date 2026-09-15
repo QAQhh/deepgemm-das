@@ -12,21 +12,23 @@ from deepgemm import m_grouped_fp8_gemm_nt_masked, marlin_fp8_masked_weight
 num_cus= torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
-def native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale, output_dtype):
+def native_fp8_perChannel_batch_matmul_cpu(input, weight, input_scale, weight_scale, output_dtype):
 
-    A = input.to(torch.float32)
-    B = weight.to(torch.float32)
+    A = input.detach().cpu().to(torch.float32)
+    B = weight.detach().cpu().to(torch.float32)
+    input_scale_cpu = input_scale.detach().cpu().to(torch.float32)
+    weight_scale_cpu = weight_scale.detach().cpu().to(torch.float32)
 
     # print("A shape:", A.shape)
     # print("B shape:", B.shape)
 
     assert A.shape[-1] == B.shape[-1], "Dimension mismatch"
 
-    C = torch.bmm(A, B.transpose(1,2))  # [E, M, K]
+    C = torch.bmm(A, B.transpose(1,2))  # CPU: [E, M, N]
     # print("C shape after bmm:", C.shape)
     # print("input_scale shape:", input_scale.shape)
     # print("weight_scale shape:", weight_scale.shape)
-    C = input_scale * C * weight_scale.transpose(1,2)  # Broadcast per-column scale
+    C = input_scale_cpu * C * weight_scale_cpu.transpose(1,2)  # Broadcast per-column scale
     C = C.to(output_dtype)
 
     return C
@@ -44,13 +46,13 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
             "csrc/include/low_latency_fp8_masked_utils.h; "
             f"got N={n_ll}, K={k_ll}, E={e_ll}"
         )
-    inter_out_gemm1 = native_fp8_perChannel_batch_matmul(input, weight, input_scale, weight_scale, output_dtype=out_dtype)
+    inter_out_gemm1 = native_fp8_perChannel_batch_matmul_cpu(input, weight, input_scale, weight_scale, output_dtype=out_dtype)
     weight_ll = marlin_fp8_masked_weight(weight)
     print("weight shape:", weight.shape)
     print("weight_ll shape:", weight_ll.shape)
 
     if len(inter_out_gemm1) > 0:
-        gemm1_out_cuda = torch.zeros_like(inter_out_gemm1)
+        gemm1_out_cuda = torch.empty((input.size(0), input.size(1), weight.size(1)), device=input.device, dtype=out_dtype)
 
     torch.cuda.synchronize()
 
@@ -91,9 +93,11 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
     if(verify_precision):
         correct = True
         for i in range(len(masked_m)):
-            valid_rows = masked_m[i]
-            if not torch.allclose(inter_out_gemm1[i, 0:valid_rows, :],
-                                gemm1_out_cuda[i, 0:valid_rows, :],
+            valid_rows = int(masked_m[i].item())
+            ref = inter_out_gemm1[i, 0:valid_rows, :]
+            asm = gemm1_out_cuda[i, 0:valid_rows, :].detach().cpu()
+            if not torch.allclose(ref,
+                                asm,
                                 rtol=1e-2, atol=1e-2):
 
                 correct = False
@@ -101,14 +105,11 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
 
                 print(f"第{i}组 valid_rows: {valid_rows}")
 
-                ref = inter_out_gemm1[i, 0:valid_rows, :]
-                asm = gemm1_out_cuda[i, 0:valid_rows, :]
-
                 # 计算差异
                 diff = torch.abs(ref - asm)
 
                 # 构造与 allclose 一致的 mask
-                mask = diff > (1e-2 + 1e-2 * torch.abs(asm))
+                mask = diff > (1e-2 + 1e-2 * torch.abs(ref))
 
                 # 找到不一致坐标
                 mismatch_indices = torch.nonzero(mask)
