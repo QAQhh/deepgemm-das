@@ -7,9 +7,9 @@ import pandas as pd
 import torch
 import triton
 
-# ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# if ROOT not in sys.path:
-#     sys.path.insert(0, ROOT)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 from deepgemm import (
     m_grouped_w4a8_gemm_nt_contiguous_hipc,
@@ -172,19 +172,10 @@ def run_case(
 
 
 def main() -> None:
-    # parser = argparse.ArgumentParser()
-    # parser.add_argument("--e", type=int, default=16)
-    # parser.add_argument("--m", type=int, nargs="*", default=[128, 512, 1024, 2048, 4096, 131072, 262144])
-    # parser.add_argument("--shapes", nargs="*", default=["2048x3584", "3072x3584", "4096x6144", "6144x2048"])
-    # parser.add_argument("--no-verify", action="store_true")
-    # parser.add_argument("--warmup", type=int, default=20)
-    # parser.add_argument("--iters", type=int, default=100)
-    # args = parser.parse_args()
-
     parser = argparse.ArgumentParser()
     parser.add_argument("--e", type=int, default=16)
-    parser.add_argument("--m", type=int, nargs="*", default=[2048])
-    parser.add_argument("--shapes", nargs="*", default=["2048x6144", "6144x2048"])
+    parser.add_argument("--m", type=int, nargs="*", default=[128, 512, 1024, 2048, 4096, 131072, 262144])
+    parser.add_argument("--shapes", nargs="*", default=["2048x3584", "3072x3584", "4096x6144", "6144x2048"])
     parser.add_argument("--no-verify", action="store_true")
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iters", type=int, default=100)

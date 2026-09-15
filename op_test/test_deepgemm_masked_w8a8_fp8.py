@@ -116,27 +116,27 @@ def deepgemm_masked_impl_fp8_ep_benchmark(input, input_scale, weight, weight_sca
                 print(f"不一致元素个数: {mismatch_indices.shape[0]}")
 
                 # 打印前 N 个不一致点
-                # max_print = 20
-                # for idx in mismatch_indices[:max_print]:
-                #     r, c = idx.tolist()
-                #     print(f"[{r}, {c}] rocblas={ref[r, c].item():.6f}, "
-                #         f"asm={asm[r, c].item():.6f}, "
-                #         f"diff={diff[r, c].item():.6f}")
+                max_print = 20
+                for idx in mismatch_indices[:max_print]:
+                    r, c = idx.tolist()
+                    print(f"[{r}, {c}] rocblas={ref[r, c].item():.6f}, "
+                        f"asm={asm[r, c].item():.6f}, "
+                        f"diff={diff[r, c].item():.6f}")
 
-                # if mismatch_indices.shape[0] > max_print:
-                #     print(f"... 还有 {mismatch_indices.shape[0] - max_print} 个未显示")
+                if mismatch_indices.shape[0] > max_print:
+                    print(f"... 还有 {mismatch_indices.shape[0] - max_print} 个未显示")
 
                 # 额外统计信息（强烈建议保留）
                 print("max diff:", diff.max().item())
                 print("mean diff:", diff.mean().item())
 
-                # # 最大误差位置
-                # max_idx = torch.argmax(diff)
-                # r = (max_idx // diff.shape[1]).item()
-                # c = (max_idx % diff.shape[1]).item()
-                # print(f"最大误差位置: [{r}, {c}] -> "
-                #     f"rocblas={ref[r, c].item():.6f}, "
-                #     f"asm={asm[r, c].item():.6f}")
+                # 最大误差位置
+                max_idx = torch.argmax(diff)
+                r = (max_idx // diff.shape[1]).item()
+                c = (max_idx % diff.shape[1]).item()
+                print(f"最大误差位置: [{r}, {c}] -> "
+                    f"rocblas={ref[r, c].item():.6f}, "
+                    f"asm={asm[r, c].item():.6f}")
                 break
                 # # 原始输出（可选，数据大会很长）
                 # print("rocblas:", ref)
