@@ -360,7 +360,6 @@ namespace deepgemm
             const int32_t lane_offset_N = ld_row_N * LD_N_ROW_STRIDE + ld_col * LD_N_COL_STRIDE;
             // base ptr
             const char *cur_M_base = cur_matrixA + tile_m * BLOCK_M * K;
-#if defined(__gfx938__)
             const uintx4 matrixA_resource =
                 force_buffer_resource_sgpr(
                     make_no_swizzle_buffer_resource(
@@ -369,11 +368,6 @@ namespace deepgemm
                 force_buffer_resource_sgpr(
                     make_no_swizzle_buffer_resource(
                         cur_matrixB, static_cast<uint32_t>(N * K)));
-#else
-            const char *cur_N_base = cur_matrixB + tile_n * LD_ELEMENTS_PER_BLOCK;
-            const char *cur_M_warp_base = cur_M_base;
-            const char *cur_N_warp_base = cur_N_base + warp_offset_N;
-#endif
             bhalf_t *cur_matrixC_warp_base = cur_matrixC + tile_m * BLOCK_M * N + tile_n * BLOCK_N + warp_idx * MMA_N;
             int32_t sa_offset = e * M + tile_m * BLOCK_M + ld_row;
             float input_scale = matrixA_scale[sa_offset];
@@ -392,63 +386,37 @@ namespace deepgemm
 #pragma unroll
             for (int k = 0; k < (PIPE_STAGE - 1); k++)
             {
-#if defined(__gfx938__)
               const int a_byte_offset = k * LD_M_ITERK_STRIDE + lane_offset_M_;
               rA[k % PIPE_STAGE].int_arr[0] =
                   buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);
-#else
-              const vec<int32_t, 4> *addr_a_next =
-                  reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-              rA[k % PIPE_STAGE].int_arr[0] = addr_a_next[0];
-#endif
 #pragma unroll
               for (int n = 0; n < N_REPEAT; ++n)
               {
-#if defined(__gfx938__)
                 const int b_byte_offset =
                     tile_n * LD_ELEMENTS_PER_BLOCK + warp_offset_N +
                     k * LD_N_ITERK_STRIDE + lane_offset_N +
                     n * NUM_WARPS * LD_ELEMENTS_PER_WARP;
                 rB[k % PIPE_STAGE][n].int_arr[0] =
                     buffer_load_dwordx4_to_vgpr_i32(matrixB_resource, b_byte_offset);
-#else
-                const vec<int32_t, 4> *addr_b_next =
-                    reinterpret_cast<const vec<int32_t, 4> *>(cur_N_warp_base + k * LD_N_ITERK_STRIDE + lane_offset_N + n * NUM_WARPS * LD_ELEMENTS_PER_WARP);
-                rB[k % PIPE_STAGE][n].int_arr[0] = addr_b_next[0];
-#endif
               }
             }
 #pragma unroll
             for (int k = (PIPE_STAGE - 1); k < K_ITERS; k++)
             {
-#if defined(__gfx938__)
               const int a_byte_offset = k * LD_M_ITERK_STRIDE + lane_offset_M_;
               rA[k % PIPE_STAGE].int_arr[0] =
                   buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);
-#else
-              const vec<int32_t, 4> *addr_a_next =
-                  reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-              rA[k % PIPE_STAGE].int_arr[0] = addr_a_next[0];
-#endif
 #pragma unroll
               for (int n = 0; n < N_REPEAT; ++n)
               {
-#if defined(__gfx938__)
                 const int b_byte_offset =
                     tile_n * LD_ELEMENTS_PER_BLOCK + warp_offset_N +
                     k * LD_N_ITERK_STRIDE + lane_offset_N +
                     n * NUM_WARPS * LD_ELEMENTS_PER_WARP;
                 rB[k % PIPE_STAGE][n].int_arr[0] =
                     buffer_load_dwordx4_to_vgpr_i32(matrixB_resource, b_byte_offset);
-#else
-                const vec<int32_t, 4> *addr_b_next =
-                    reinterpret_cast<const vec<int32_t, 4> *>(cur_N_warp_base + k * LD_N_ITERK_STRIDE + lane_offset_N + n * NUM_WARPS * LD_ELEMENTS_PER_WARP);
-                rB[k % PIPE_STAGE][n].int_arr[0] = addr_b_next[0];
-#endif
               }
-#if defined(__gfx938__)
               wait_vmcnt_5();
-#endif
               __builtin_amdgcn_sched_barrier(0);
               for (int32_t r = 0; r < 4; ++r)
               {
@@ -465,9 +433,7 @@ namespace deepgemm
             for (int k = K_ITERS; k < K_ITERS + (PIPE_STAGE - 1); k++)
             {
 
-#if defined(__gfx938__)
               wait_vmcnt_0();
-#endif
               for (int32_t r = 0; r < 4; ++r)
               {
                 rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int_arr[0][r] = __shfl(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int_arr[0][r], shfl_src_lane);
