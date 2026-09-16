@@ -24,28 +24,6 @@ using bhalf_t = __hip_bfloat16;
         err == hipSuccess, #call " failed: ", hipGetErrorString(err));       \
   } while (0)
 
-template <int BLOCK_SIZE_M>
-__global__ void build_w4a8_masked_task_list(
-    const int32_t* __restrict__ masked_m,
-    int32_t* __restrict__ task_slots,
-    int32_t* __restrict__ task_count,
-    int experts,
-    int blocks_per_expert) {
-  const int expert = blockIdx.x * blockDim.x + threadIdx.x;
-  if (expert >= experts) return;
-
-  const int valid_m = masked_m[expert];
-  if (valid_m <= 0) return;
-
-  const int m_blocks = DIVIDE(valid_m, BLOCK_SIZE_M);
-  for (int block_in_expert = 0; block_in_expert < m_blocks;
-       block_in_expert++) {
-    const int task_id = atomicAdd(task_count, 1);
-    task_slots[task_id] = expert * blocks_per_expert + block_in_expert;
-  }
-}
-
-
 template <typename T, typename T_hidden = bhalf_t>
 struct GemmParams_w4a8 {
     GemmParams_w4a8(const T* ptr_A,
@@ -100,9 +78,6 @@ struct GemmParams_w4a8 {
     uint32_t stride_bsk;
     uint32_t blocks_per_expert;
 };
-
-template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T,typename T_hidden, int N_LOOP_NUM = 4, bool DIRECT_DWORDX4 = false>
-void launch_w4a8_hipc_masked_prefill_kernel(const GemmParams_w4a8<T,T_hidden>& params);
 
 template<bool Is_store_A, 
     int A_prefetch_level, 
@@ -707,8 +682,6 @@ __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_
   float* __restrict__ input_scale,
   float* __restrict__ weight_scale,
   const int32_t* __restrict__ masked_m,
-  const int32_t* __restrict__ task_slots,
-  const int32_t* __restrict__ task_count,
   uint32_t size_m,
   uint32_t size_n, 
   uint32_t size_k, 
@@ -726,19 +699,40 @@ __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_
   int block_in_expert = 0;
   int block_m_base = 0;
   int valid_m = 0;
-  int persistent_task = blockIdx.y;
+  int scan_task = blockIdx.x;
+  int scan_n_blocks = 0;
+  int scan_expert = 0;
+  int scan_last_expert_end = 0;
   bool static_done = false;
 
   while (true) {
     if constexpr (PERSISTENT) {
-      if (persistent_task >= task_count[0]) break;
-      const int slot = task_slots[persistent_task];
-      persistent_task += int(gridDim.y);
-      bidy = blockIdx.x;
-      expert_id = slot / blocks_per_expert;
-      block_in_expert = slot - int(expert_id) * int(blocks_per_expert);
-      block_m_base = block_in_expert * BLOCK_SIZE_M;
-      valid_m = masked_m[expert_id];
+      if (scan_n_blocks == 0) {
+        scan_n_blocks = DIVIDE(size_n, BLOCK_SIZE_N * N_LOOP_NUM);
+      }
+      bool found_task = false;
+      #pragma unroll 1
+      for (; scan_expert < int(experts); scan_expert++) {
+        const int cur_valid_m = masked_m[scan_expert];
+        const int m_blocks =
+            cur_valid_m > 0 ? DIVIDE(cur_valid_m, BLOCK_SIZE_M) : 0;
+        const int cur_expert_tiles = m_blocks * scan_n_blocks;
+        while (scan_task >= scan_last_expert_end &&
+               scan_task < scan_last_expert_end + cur_expert_tiles) {
+          const int local_tile = scan_task - scan_last_expert_end;
+          block_in_expert = local_tile / scan_n_blocks;
+          bidy = local_tile - block_in_expert * scan_n_blocks;
+          expert_id = scan_expert;
+          block_m_base = block_in_expert * BLOCK_SIZE_M;
+          valid_m = cur_valid_m;
+          scan_task += int(gridDim.x);
+          found_task = true;
+          break;
+        }
+        if (found_task) break;
+        scan_last_expert_end += cur_expert_tiles;
+      }
+      if (!found_task) break;
     } else {
       if (static_done) break;
       static_done = true;
@@ -970,9 +964,7 @@ constexpr int store_size = WARP_M  / 4;
 
 template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4, bool PERSISTENT = false>
 void launch_w4a8_hipc_masked_prefill_kernel(
-    const GemmParams_w4a8<T,T_hidden>& params,
-    const int32_t* task_slots = nullptr,
-    const int32_t* task_count = nullptr) {
+    const GemmParams_w4a8<T,T_hidden>& params) {
     const int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
     constexpr int GROUP_N = 1;
     constexpr int GROUP_K = 1;
@@ -997,7 +989,7 @@ void launch_w4a8_hipc_masked_prefill_kernel(
       }
       const int persistent_thread_blocks =
           std::lcm(n_blocks, hcu_cus) * persistent_multiplier;
-      gridDim = dim3(n_blocks, persistent_thread_blocks / n_blocks, 1);
+      gridDim = dim3(persistent_thread_blocks, 1, 1);
     } else {
       gridDim = dim3(1, DIVIDE(params.size_n, BLOCK_SIZE_N * n_loop_num),
                      params.experts * params.blocks_per_expert);
@@ -1013,8 +1005,6 @@ void launch_w4a8_hipc_masked_prefill_kernel(
     params.ptr_A_scale,
     params.ptr_B_scale,
     params.masked_m,
-    task_slots,
-    task_count,
     params.size_m,
     params.size_n,
     params.size_k,
@@ -1061,30 +1051,10 @@ void launch_w4a8_hipc_masked_persistent(
       b_scale.stride(1),
       b_scale.stride(2),
       persistent_blocks_per_expert);
-  const int task_capacity = experts * persistent_blocks_per_expert;
-  auto task_options = torch::TensorOptions()
-                          .dtype(torch::kInt32)
-                          .device(input.device());
-  torch::Tensor task_slots = torch::empty({task_capacity}, task_options);
-  torch::Tensor task_count = torch::empty({1}, task_options);
-  const hipStream_t stream = at::cuda::getCurrentHIPStream();
-  DG_HIP_CHECK(hipMemsetAsync(task_count.data_ptr<int32_t>(), 0,
-                              sizeof(int32_t), stream));
-  constexpr int build_threads = 256;
-  const int build_blocks = DIVIDE(experts, build_threads);
-  build_w4a8_masked_task_list<BLOCK_SIZE_M>
-      <<<build_blocks, build_threads, 0, stream>>>(
-          masked_m.data_ptr<int32_t>(),
-          task_slots.data_ptr<int32_t>(),
-          task_count.data_ptr<int32_t>(),
-          experts,
-          persistent_blocks_per_expert);
   launch_w4a8_hipc_masked_prefill_kernel<
       BLOCK_SIZE_M, 128, 64, BLOCK_SIZE_M, 32, 64, 2,
       char, scalar_t, N_LOOP_NUM, true, true>(
-          persistent_params,
-          task_slots.data_ptr<int32_t>(),
-          task_count.data_ptr<int32_t>());
+          persistent_params);
 }
 
 template <typename scalar_t>
