@@ -62,6 +62,7 @@ build:deepgemm-wheel:
 
 publish:
   stage: publish
+  image: "${BUILD_IMAGE}"
   timeout: 3h
   tags:
     - nmz
