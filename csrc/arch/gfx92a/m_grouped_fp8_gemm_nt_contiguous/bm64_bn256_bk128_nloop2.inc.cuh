@@ -30,7 +30,7 @@ union BOperand {
 };
 
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
-#if defined(__gfx938__) || defined(__gfx92a__)
+#if defined(__gfx92a__)
   using bf16x2_t = __attribute__((__vector_size__(2 * sizeof(__bf16)))) __bf16;
   const bf16x2_t packed = __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
   return *reinterpret_cast<const uint32_t*>(&packed);
@@ -219,9 +219,7 @@ __device__ __forceinline__ vec4_f32 fp8_mmac_16x16x32_direct(
     const vec8_i8& a,
     const vec8_i8& b,
     vec4_f32 acc) {
-#if defined(__gfx938__)
-  acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a, b, acc, 1, 0);
-#elif defined(__gfx92a__)
+#if defined(__gfx92a__)
   acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a, b, acc);
 #endif
   return acc;
@@ -232,13 +230,8 @@ __device__ __forceinline__ vec4_f32 fp8_mmac_16x16x64_direct(
     const vec8_i8& a1,
     const BOperand& b,
     vec4_f32 acc) {
-#if defined(__gfx938__)
+#if defined(__gfx92a__)
   acc =
-      __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a0, b.fp8x8[0], acc, 1, 0);
-  acc =
-      __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a1, b.fp8x8[1], acc, 1, 0);
-#elif defined(__gfx92a__)
-  acc = 
       __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a0, b.fp8x8[0], acc);
   acc =
       __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a1, b.fp8x8[1], acc);
@@ -269,11 +262,6 @@ __device__ __forceinline__ void compute_k64_from_lds(
   const int logic_row = logic_addr >> 3;
   const int logic_col_swizzle = logic_row ^ logic_col;
   const int addr_bytes = (logic_row * 8 + logic_col_swizzle) * 16;
-#elif defined(__gfx938__)
-  const int a_lane_row_pair = (lane_id & 15) >> 1;
-  const int a_lane_col_group = lane_id >> 4;
-  const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3; // 0 1 具有相同sw, 2 3具有相同sw
-  const int a_lane_odd_k = (lane_id & 1) * K64Tile;
 #endif
 
   // const int a_lds_stage_addr =
@@ -288,14 +276,6 @@ __device__ __forceinline__ void compute_k64_from_lds(
         a_lds_load_base + addr_bytes; // yy
     ds_read_b128_lds(a_lds_stage, a_lds_load_offset,
               a_regs[m_loop].i32x4[0]);
-#elif defined(__gfx938__)
-    const int a_lds_load_base =
-        m_loop * ALdsTileBytes + K64Loop * K64Tile * MmacRows; // m_loop * 2048 + K64Loop * 1024
-    const int a_lds_load_offset =
-        a_lds_load_base + a_lane_row_pair * BlockK + a_col_swizzle * 16 +
-        a_lane_odd_k;
-    ds_read_b128_lds(a_lds_stage, a_lds_load_offset,
-      a_regs[m_loop].i32x4[0]);
 #endif
 
     // const int a_lds_tile_offset =
@@ -389,7 +369,7 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
   static_assert(NumWarps == 4, "contiguous FP8 uses four waves per CTA");
   static_assert(NLoopNum == 2, "contiguous FP8 uses four N fragments per warp");
 
-#if !(defined(__gfx938__) || defined(__gfx92a__))
+#if !(defined(__gfx92a__))
   return;
 #else
 
@@ -456,8 +436,6 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
 
 #if defined(__gfx92a__)
   const int a_lds_write_bytes = warp_id * 1024; // yy不一样
-#elif defined(__gfx938__)
-  const int a_lds_write_bytes = local_m * BlockK; // nmz => a_lds_write_bytes = warp_id * 2048
 #endif
 
   const int a_lds_base_addr =
@@ -468,8 +446,6 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
   // kALdsTileBytes m方向偏移
 #if defined(__gfx92a__)
   constexpr int kALdsTileBytes = 1024; // yy不一样
-#elif defined(__gfx938__)
-  constexpr int kALdsTileBytes = kMmacRows * BlockK; // nmz => kALdsTileBytes = 2048
 #endif
  
 
@@ -756,7 +732,7 @@ bool current_device_is_valid() {
   TORCH_CHECK(err == hipSuccess, "failed to get HIP device properties");
 
   std::string arch(prop.gcnArchName);
-  return arch.rfind("gfx938", 0) == 0 || arch.rfind("gfx92a", 0) == 0;
+  return arch.rfind("gfx92a", 0) == 0;
 }
 
 
@@ -775,7 +751,7 @@ torch::Tensor run(torch::Tensor input,
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda(),
               "input, packed weight, and output must be CUDA tensors");
   TORCH_CHECK(current_device_is_valid(),
-              "m_grouped_fp8_gemm_nt_contiguous requires gfx92a/gfx938");
+              "m_grouped_fp8_gemm_nt_contiguous requires gfx92a");
   TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
   TORCH_CHECK(b_qweight.is_contiguous(), "packed weight must be contiguous");
   TORCH_CHECK(output.is_contiguous(), "output must be contiguous");

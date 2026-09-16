@@ -69,7 +69,7 @@ __device__ inline uint32_t cvt_pk_bf16_f32(float a, float b)
 
 
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
-#if defined(__gfx938__) || defined(__gfx92a__)
+#if defined(__gfx92a__)
   using bf16x2_t = __attribute__((__vector_size__(2 * sizeof(__bf16)))) __bf16;
   const bf16x2_t packed = __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
   return *reinterpret_cast<const uint32_t*>(&packed);
@@ -264,9 +264,7 @@ __device__ __forceinline__ vec4_fp32 fp8_mmac_16x16x32_direct(
     const vec8_i8& a,
     const vec8_i8& b,
     vec4_fp32 acc) {
-#if defined(__gfx938__)
-  acc.f32x4 = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a, b, acc.f32x4, 1, 0);
-#elif defined(__gfx92a__)
+#if defined(__gfx92a__)
   acc.f32x4 = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a, b, acc.f32x4);
 #endif
   return acc;
@@ -277,13 +275,8 @@ __device__ __forceinline__ vec4_fp32 fp8_mmac_16x16x64_direct(
     const vec8_i8& a1,
     const BOperand& b,
     vec4_fp32 acc) {
-#if defined(__gfx938__)
+#if defined(__gfx92a__)
   acc.f32x4 =
-      __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a0, b.fp8x8[0], acc, 1, 0);
-  acc.f32x4 =
-      __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a1, b.fp8x8[1], acc, 1, 0);
-#elif defined(__gfx92a__)
-  acc.f32x4 = 
       __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a0, b.fp8x8[0], acc.f32x4);
   acc.f32x4 =
       __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(a1, b.fp8x8[1], acc.f32x4);
@@ -314,11 +307,6 @@ __device__ __forceinline__ void compute_k64_from_lds(
   const int logic_row = logic_addr >> 3;
   const int logic_col_swizzle = logic_row ^ logic_col;
   const int addr_bytes = (logic_row * 8 + logic_col_swizzle) * 16;
-#elif defined(__gfx938__)
-  const int a_lane_row_pair = (lane_id & 15) >> 1;
-  const int a_lane_col_group = lane_id >> 4;
-  const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3; // 0 1 具有相同sw, 2 3具有相同sw
-  const int a_lane_odd_k = (lane_id & 1) * K64Tile;
 #endif
 
   // const int a_lds_stage_addr =
@@ -333,14 +321,6 @@ __device__ __forceinline__ void compute_k64_from_lds(
         a_lds_load_base + addr_bytes; // yy
     ds_read_b128_lds(a_lds_stage, a_lds_load_offset,
               a_regs[m_loop].i32x4[0]);
-#elif defined(__gfx938__)
-    const int a_lds_load_base =
-        m_loop * ALdsTileBytes + K64Loop * K64Tile * MmacRows; // m_loop * 2048 + K64Loop * 1024
-    const int a_lds_load_offset =
-        a_lds_load_base + a_lane_row_pair * BlockK + a_col_swizzle * 16 +
-        a_lane_odd_k;
-    ds_read_b128_lds(a_lds_stage, a_lds_load_offset,
-      a_regs[m_loop].i32x4[0]);
 #endif
 
     // const int a_lds_tile_offset =
@@ -434,7 +414,7 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
   static_assert(NumWarps == 4, "contiguous FP8 uses four waves per CTA");
   static_assert(NLoopNum == 2, "contiguous FP8 uses four N fragments per warp");
 
-#if !(defined(__gfx938__) || defined(__gfx92a__))
+#if !(defined(__gfx92a__))
   return;
 #else
 
@@ -501,8 +481,6 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
 
 #if defined(__gfx92a__)
   const int a_lds_write_bytes = warp_id * 1024; // yy不一样
-#elif defined(__gfx938__)
-  const int a_lds_write_bytes = local_m * BlockK; // nmz => a_lds_write_bytes = warp_id * 2048
 #endif
 
   const int a_lds_base_addr =
@@ -513,8 +491,6 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
   // kALdsTileBytes m方向偏移
 #if defined(__gfx92a__)
   constexpr int kALdsTileBytes = 1024; // yy不一样
-#elif defined(__gfx938__)
-  constexpr int kALdsTileBytes = kMmacRows * BlockK; // nmz => kALdsTileBytes = 2048
 #endif
  
 
@@ -649,21 +625,6 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
       row_scale[m_loop] = input_scale[row];
     }
 
-// #pragma unroll
-//   for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
-//     const int col_base = n_block_start +
-//                          warp_id * kNFragments * kMmacCols +
-//                          n_frag * kMmacCols + lane_group * kMmacVgprs;
-// // #pragma unroll
-//     // for (int elem = 0; elem < kMmacVgprs; ++elem) {
-//     //   col_scale[n_frag][elem] =
-//     //       // weight_scale[static_cast<int64_t>(expert_id_s) * size_n +
-//     //       //              col_base + elem];
-//     //       weight_scale[static_cast<int64_t>(expert_id_s)]; // tensor_wise scale
-//     // }
-    
-//   }
-
   const bool full_block_valid =
       (m_block_start + BlockM <= size_m) &&
       (m_indices[m_block_start + BlockM - 1] >= 0);
@@ -682,7 +643,6 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
                              n_frag * kMmacCols + lane_group * kMmacVgprs;
         const int col = col_base;
 
-        // pkmul
         acc[m_loop][n_frag].f32x2[0] = __builtin_hcu_pk_mul_f32(acc[m_loop][n_frag].f32x2[0], scale_pair);
         asm volatile("" ::: "memory");
         const bf16x2_t lo = __builtin_hcu_cvt_pk_bf16_f32(acc[m_loop][n_frag].fp32[0], acc[m_loop][n_frag].fp32[1], false);
@@ -693,22 +653,8 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
         asm volatile("" ::: "memory");
         *reinterpret_cast<uint64_t*>(output + static_cast<int64_t>(row) *
                                       size_n + col) =
-            // pack_bf16x4(acc[m_loop][n_frag]);
             static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&lo)) | (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&hi)) << 32);
         asm volatile("" ::: "memory");
-
-        // // original
-        // const float value0 = acc[m_loop][n_frag].f32x4[0] * row_scale *
-        //                      col_scale;
-        // const float value1 = acc[m_loop][n_frag].f32x4[1] * row_scale *
-        //                      col_scale;
-        // const float value2 = acc[m_loop][n_frag].f32x4[2] * row_scale *
-        //                      col_scale;
-        // const float value3 = acc[m_loop][n_frag].f32x4[3] * row_scale *
-        //                      col_scale;
-        // *reinterpret_cast<uint64_t*>(output + static_cast<int64_t>(row) *
-        //                                      size_n + col) =
-        //     pack_bf16x4(value0, value1, value2, value3);
       }
     }
   } else {
@@ -739,21 +685,8 @@ __global__ __launch_bounds__(256, 1) void m_grouped_fp8_gemm_nt_contiguous_kerne
         asm volatile("" ::: "memory");
         *reinterpret_cast<uint64_t*>(output + static_cast<int64_t>(row) *
                                       size_n + col) =
-            // pack_bf16x4(acc[m_loop][n_frag]);
         static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&lo)) | (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&hi)) << 32);
         asm volatile("" ::: "memory");
-        // const float value0 = acc[m_loop][n_frag].f32x4[0] * row_scale *
-        //                      col_scale;
-        // const float value1 = acc[m_loop][n_frag].f32x4[1] * row_scale *
-        //                      col_scale;
-        // const float value2 = acc[m_loop][n_frag].f32x4[2] * row_scale *
-        //                      col_scale;
-        // const float value3 = acc[m_loop][n_frag].f32x4[3] * row_scale *
-        //                      col_scale;
-
-        // *reinterpret_cast<uint64_t*>(output + static_cast<int64_t>(row) *
-        //                                      size_n + col) =
-        //     pack_bf16x4(value0, value1, value2, value3);
       }
     }
   }
@@ -829,7 +762,7 @@ bool current_device_is_valid() {
   TORCH_CHECK(err == hipSuccess, "failed to get HIP device properties");
 
   std::string arch(prop.gcnArchName);
-  return arch.rfind("gfx938", 0) == 0 || arch.rfind("gfx92a", 0) == 0;
+  return arch.rfind("gfx92a", 0) == 0;
 }
 
 
@@ -848,7 +781,7 @@ torch::Tensor run(torch::Tensor input,
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda(),
               "input, packed weight, and output must be CUDA tensors");
   TORCH_CHECK(current_device_is_valid(),
-              "m_grouped_fp8_gemm_nt_contiguous requires gfx92a/gfx938");
+              "m_grouped_fp8_gemm_nt_contiguous requires gfx92a");
   TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
   TORCH_CHECK(b_qweight.is_contiguous(), "packed weight must be contiguous");
   TORCH_CHECK(output.is_contiguous(), "output must be contiguous");

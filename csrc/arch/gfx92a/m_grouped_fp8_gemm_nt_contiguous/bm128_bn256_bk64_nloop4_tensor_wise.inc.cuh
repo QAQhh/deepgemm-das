@@ -41,7 +41,7 @@ union BOperand {
 };
 
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
-#if defined(__gfx938__) || defined(__gfx92a__)
+#if defined(__gfx92a__)
   using bf16x2_t = __attribute__((__vector_size__(2 * sizeof(__bf16)))) __bf16;
   const bf16x2_t packed = __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
   return *reinterpret_cast<const uint32_t*>(&packed);
@@ -187,37 +187,12 @@ __device__ __forceinline__ void wait_lgkmcnt_zero() {
     __builtin_amdgcn_sched_barrier(0);                                         \
   } while (0)
 
-#if defined(__gfx938__)
-#define MMAC_FP8_K32(ACC, A_REG, B_REG)                                        \
-  do {                                                                         \
-    (ACC) = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(                   \
-        (A_REG), (B_REG), (ACC), 1, 0);                                        \
-  } while (0)                                                                  
-#elif defined(__gfx92a__)
 #define MMAC_FP8_K32(ACC, A_REG, B_REG)                                        \
   do {                                                                         \
     (ACC) = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(                           \
         (A_REG), (B_REG), (ACC));                                               \
-  } while (0)                                                                   
-#else
-#define MMAC_FP8_K32(ACC, A_REG, B_REG) do { } while (0)
-#endif
-
-#if defined(__gfx938__)
-#define DS_READ_A_M16_FROM_LDS(STAGE_BASE, M_LOOP, A_REG)                     \
-  do {                                                                         \
-    const int a_lds_load_base = (M_LOOP) * kALdsTileBytes;                     \
-#if defined(__gfx938__)
-    const int a_lds_load_offset =                                              \
-        a_lds_load_base + a_lane_row_pair * kALdsRowPairStride +               \
-        a_col_swizzle * 16 + a_lane_odd_k;                                     \
-    const int a_lds_read_addr = (STAGE_BASE) + a_lds_load_offset;              \
-    asm volatile("ds_read_b128 %0, %1\n\t"                                    \
-                 : "=v"((A_REG).i32x4[0])                                     \
-                 : "v"(a_lds_read_addr)                                      \
-                 : "memory");                                                \
   } while (0)
-#elif defined(__gfx92a__)
+
 #define DS_READ_A_M16_FROM_LDS(STAGE_BASE, M_LOOP, A_REG)                     \
   do {                                                                         \
     const int a_lds_load_base = (M_LOOP) * kALdsTileBytes;                     \
@@ -229,7 +204,6 @@ __device__ __forceinline__ void wait_lgkmcnt_zero() {
                  : "v"(a_lds_read_addr)                                      \
                  : "memory");                                                \
   } while (0)
-#endif
 
 #define B_EVEN_AT(IDX)                                                         \
   ((IDX) == 0 ? b_even0 :                                                       \
@@ -260,7 +234,7 @@ __global__ __launch_bounds__(256, 1) void kernel(
   static_assert(NLoopNum == 4,
                 "contiguous FP8 uses four N fragments per warp");
 
-#if !(defined(__gfx938__) || defined(__gfx92a__))
+#if !(defined(__gfx92a__))
   return;
 #else
     
@@ -355,16 +329,6 @@ __global__ __launch_bounds__(256, 1) void kernel(
   const int logic_row = logic_addr >> 3;
   const int logic_col_swizzle = logic_row ^ logic_col;
   const int addr_bytes = (logic_row * 8 + logic_col_swizzle) * 16;
-#elif defined(__gfx938__)
-  // const int a_lane_row_pair = (lane_id & 15) >> 1;
-  // const int a_lane_col_group = lane_id >> 4;
-  // const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3; // 0 1 具有相同sw, 2 3具有相同sw
-  // const int a_lane_odd_k = (lane_id & 1) * K64Tile;
-
-  const int a_lane_row_pair = lane_row >> 1;
-  const int a_lane_col_group = lane_group;
-  const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3;
-  const int a_lane_odd_k = (lane_id & 1) * kK64Tile;
 #endif
 
   const int a_stage0_base_addr = a_lds_base_addr;
@@ -633,19 +597,12 @@ __global__ __launch_bounds__(256, 1) void kernel(
 
   // float col_scale[kNFragments][kMmacVgprs];
   float col_scale = weight_scale[static_cast<int64_t>(expert_id_s)];
+  float row_scale[kMSubtiles];
 #pragma unroll
-  for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
-    const int col_base =
-        n_block_start + warp_n_group * kNFragments * kMmacCols +
-        n_frag * kMmacCols + lane_group * kMmacVgprs;
-// #pragma unroll
-//     for (int elem = 0; elem < kMmacVgprs; ++elem) {
-//       col_scale[n_frag][elem] =
-//           // weight_scale[static_cast<int64_t>(expert_id_s) * size_n +
-//           //              col_base + elem];
-//           weight_scale[static_cast<int64_t>(expert_id_s)];  // tensor_wise scale
-//     }
-  }
+    for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+      const int row = m_block_start + m_loop * kMmacRows + lane_row;
+      row_scale[m_loop] = input_scale[row];
+    }
 
   const bool full_block_valid =
       (m_block_start + BlockM <= size_m) &&
@@ -655,8 +612,8 @@ __global__ __launch_bounds__(256, 1) void kernel(
 #pragma unroll
     for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
       const int row = m_block_start + warp_m_start + m_loop * kMmacRows + lane_row;
-      const float row_scale = input_scale[row];
-      float2 scale_pair = {row_scale *col_scale, row_scale *col_scale};
+      // const float row_scale = input_scale[row];
+      float2 scale_pair = {row_scale[m_loop] *col_scale, row_scale[m_loop] *col_scale};
 #pragma unroll
       for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
         const int col_base =
@@ -677,17 +634,6 @@ __global__ __launch_bounds__(256, 1) void kernel(
         static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&lo)) | (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&hi)) << 32);
         asm volatile("" ::: "memory");
 
-        // const float value0 = acc[m_loop][n_frag].f32x4[0] * row_scale *
-        //                      col_scale;
-        // const float value1 = acc[m_loop][n_frag].f32x4[1] * row_scale *
-        //                      col_scale;
-        // const float value2 = acc[m_loop][n_frag].f32x4[2] * row_scale *
-        //                      col_scale;
-        // const float value3 = acc[m_loop][n_frag].f32x4[3] * row_scale *
-        //                      col_scale;
-        // *reinterpret_cast<uint64_t*>(output + static_cast<int64_t>(row) *
-        //                                      size_n + col) =
-        //     pack_bf16x4(value0, value1, value2, value3);
       }
     }
   } else {
@@ -720,17 +666,6 @@ __global__ __launch_bounds__(256, 1) void kernel(
             static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&lo)) | (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&hi)) << 32);
         asm volatile("" ::: "memory");
 
-        // const float value0 = acc[m_loop][n_frag].f32x4[0] * row_scale *
-        //                      col_scale;
-        // const float value1 = acc[m_loop][n_frag].f32x4[1] * row_scale *
-        //                      col_scale;
-        // const float value2 = acc[m_loop][n_frag].f32x4[2] * row_scale *
-        //                      col_scale;
-        // const float value3 = acc[m_loop][n_frag].f32x4[3] * row_scale *
-        //                      col_scale;
-        // *reinterpret_cast<uint64_t*>(output + static_cast<int64_t>(row) *
-        //                                      size_n + col) =
-        //     pack_bf16x4(value0, value1, value2, value3);
       }
     }
   }
@@ -808,7 +743,7 @@ bool current_device_is_valid() {
   TORCH_CHECK(err == hipSuccess, "failed to get HIP device properties");
 
   std::string arch(prop.gcnArchName);
-  return arch.rfind("gfx938", 0) == 0 || arch.rfind("gfx92a", 0) == 0;
+  return arch.rfind("gfx92a", 0) == 0;
 }
 
 
@@ -826,7 +761,7 @@ torch::Tensor run(torch::Tensor input,
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda(),
               "input, packed weight, and output must be CUDA tensors");
   TORCH_CHECK(current_device_is_valid(),
-              "contiguous FP8 kernel requires gfx938/gfx92a");
+              "contiguous FP8 kernel requires gfx92a");
   TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
   TORCH_CHECK(b_qweight.is_contiguous(), "packed weight must be contiguous");
   TORCH_CHECK(output.is_contiguous(), "output must be contiguous");
