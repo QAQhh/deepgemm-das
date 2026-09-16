@@ -70,10 +70,36 @@ namespace deepgemm
         return *reinterpret_cast<vec<int32_t, 4> *>(&data_words);
       }
 
+      __device__ __forceinline__ void wait_vmcnt_3()
+      {
+        asm volatile("s_waitcnt vmcnt(3)" ::: "memory");
+      }
+
+      __device__ __forceinline__ void wait_vmcnt_4()
+      {
+        asm volatile("s_waitcnt vmcnt(4)" ::: "memory");
+      }
+
       __device__ __forceinline__ void wait_vmcnt_5()
       {
         asm volatile("s_waitcnt vmcnt(5)" ::: "memory");
       }
+
+      __device__ __forceinline__ void wait_vmcnt_6()
+      {
+        asm volatile("s_waitcnt vmcnt(6)" ::: "memory");
+      }
+
+      __device__ __forceinline__ void wait_vmcnt_7()
+      {
+        asm volatile("s_waitcnt vmcnt(7)" ::: "memory");
+      }
+
+      __device__ __forceinline__ void wait_vmcnt_8()
+      {
+        asm volatile("s_waitcnt vmcnt(8)" ::: "memory");
+      }
+
 
       __device__ __forceinline__ void wait_vmcnt_0()
       {
@@ -243,7 +269,7 @@ namespace deepgemm
         }
       }
 
-      template <class Acc_Type, int N, int K, int BLOCK_M, int BLOCK_N, int BLOCK_K, int WARP_M, int WARP_N, int NUM_WARPS, int K_SCALE_RANGE, int N_SCALE_RANGE, int CUs, bool B_TENSOR_WISE = false>
+      template <class Acc_Type, int N, int K, int BLOCK_M, int BLOCK_N, int BLOCK_K, int WARP_M, int WARP_N, int NUM_WARPS, int K_SCALE_RANGE, int N_SCALE_RANGE, int CUs, int ACTIVE_M_SUBTILES, bool B_TENSOR_WISE = false>
       __global__ __launch_bounds__(256, 1) void kGroupGemm(const char *__restrict__ matrixA,
                                                            const char *__restrict__ matrixB,
                                                            const float *__restrict__ matrixA_scale,
@@ -346,12 +372,21 @@ namespace deepgemm
           while ((tile_id >= last_expert_end) && (tile_id < last_expert_end + cur_expert_tiles))
           {
 
-            v_type rA[PIPE_STAGE];
-            v_type rB[PIPE_STAGE][N_REPEAT];
-            vec<Acc_Type, 4> rC[N_REPEAT] = {0};
             int local_tile_id = tile_id - last_expert_end;
             int tile_m = local_tile_id / N_TILES;
             int tile_n = local_tile_id % N_TILES;
+            constexpr int32_t M_SUBTILES = BLOCK_M / 16;
+            static_assert(ACTIVE_M_SUBTILES >= 1 && ACTIVE_M_SUBTILES <= M_SUBTILES, "invalid ACTIVE_M_SUBTILES");
+            const int32_t m_block_start = tile_m * BLOCK_M;
+            int32_t valid_rows_in_tile = cur_tokens - m_block_start;
+            valid_rows_in_tile = valid_rows_in_tile <= 0 ? 0 : (valid_rows_in_tile >= BLOCK_M ? BLOCK_M : valid_rows_in_tile);
+            constexpr int32_t active_m_subtiles = ACTIVE_M_SUBTILES;
+
+            v_type rA[PIPE_STAGE][M_SUBTILES];
+            v_type rB[PIPE_STAGE][N_REPEAT];
+            vec<Acc_Type, 4> rC[M_SUBTILES][N_REPEAT] = {0};
+            float input_scale[M_SUBTILES];
+
             // offset
             const int32_t warp_offset_M = 0;
             const int32_t warp_offset_N = warp_idx * LD_ELEMENTS_PER_WARP;
@@ -359,7 +394,7 @@ namespace deepgemm
             const int32_t lane_offset_M_ = ld_row_ * LD_M_ROW_STRIDE + ld_col_ * LD_M_COL_STRIDE; // coalesce global load
             const int32_t lane_offset_N = ld_row_N * LD_N_ROW_STRIDE + ld_col * LD_N_COL_STRIDE;
             // base ptr
-            const char *cur_M_base = cur_matrixA + tile_m * BLOCK_M * K;
+            const char *cur_M_base = cur_matrixA + m_block_start * K;
 #if defined(__gfx938__)
             const uintx4 matrixA_resource =
                 force_buffer_resource_sgpr(
@@ -374,9 +409,13 @@ namespace deepgemm
             const char *cur_M_warp_base = cur_M_base;
             const char *cur_N_warp_base = cur_N_base + warp_offset_N;
 #endif
-            bhalf_t *cur_matrixC_warp_base = cur_matrixC + tile_m * BLOCK_M * N + tile_n * BLOCK_N + warp_idx * MMA_N;
-            int32_t sa_offset = e * M + tile_m * BLOCK_M + ld_row;
-            float input_scale = matrixA_scale[sa_offset];
+            bhalf_t *cur_matrixC_warp_base = cur_matrixC + m_block_start * N + tile_n * BLOCK_N + warp_idx * MMA_N;
+#pragma unroll
+            for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
+            {
+              int32_t sa_offset = e * M + m_block_start + m_loop * 16 + ld_row;
+              input_scale[m_loop] = matrixA_scale[sa_offset];
+            }
             // int32_t sb_offset = e * N + tile_n * BLOCK_N + ld_row;
             vec<float, MMA_C_REGS> weight_scale[N_REPEAT];
             if constexpr (!B_TENSOR_WISE)
@@ -392,15 +431,22 @@ namespace deepgemm
 #pragma unroll
             for (int k = 0; k < (PIPE_STAGE - 1); k++)
             {
+#pragma unroll
+              for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
+              {
+                if (m_loop < active_m_subtiles)
+                {
 #if defined(__gfx938__)
-              const int a_byte_offset = k * LD_M_ITERK_STRIDE + lane_offset_M_;
-              rA[k % PIPE_STAGE].int_arr[0] =
-                  buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);
+                  const int a_byte_offset = m_loop * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_;
+                  rA[k % PIPE_STAGE][m_loop].int_arr[0] =
+                      buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);
 #else
-              const vec<int32_t, 4> *addr_a_next =
-                  reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-              rA[k % PIPE_STAGE].int_arr[0] = addr_a_next[0];
+                  const vec<int32_t, 4> *addr_a_next =
+                      reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + m_loop * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_);
+                  rA[k % PIPE_STAGE][m_loop].int_arr[0] = addr_a_next[0];
 #endif
+                }
+              }
 #pragma unroll
               for (int n = 0; n < N_REPEAT; ++n)
               {
@@ -421,15 +467,22 @@ namespace deepgemm
 #pragma unroll
             for (int k = (PIPE_STAGE - 1); k < K_ITERS; k++)
             {
+#pragma unroll
+              for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
+              {
+                if (m_loop < active_m_subtiles)
+                {
 #if defined(__gfx938__)
-              const int a_byte_offset = k * LD_M_ITERK_STRIDE + lane_offset_M_;
-              rA[k % PIPE_STAGE].int_arr[0] =
-                  buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);
+                  const int a_byte_offset = m_loop * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_;
+                  rA[k % PIPE_STAGE][m_loop].int_arr[0] =
+                      buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);
 #else
-              const vec<int32_t, 4> *addr_a_next =
-                  reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-              rA[k % PIPE_STAGE].int_arr[0] = addr_a_next[0];
+                  const vec<int32_t, 4> *addr_a_next =
+                      reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + m_loop * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_);
+                  rA[k % PIPE_STAGE][m_loop].int_arr[0] = addr_a_next[0];
 #endif
+                }
+              }
 #pragma unroll
               for (int n = 0; n < N_REPEAT; ++n)
               {
@@ -447,17 +500,38 @@ namespace deepgemm
 #endif
               }
 #if defined(__gfx938__)
-              wait_vmcnt_5();
+              constexpr int32_t VMEM_LOADS_PER_STAGE = active_m_subtiles + N_REPEAT;
+              if constexpr (VMEM_LOADS_PER_STAGE <= 3)
+                wait_vmcnt_3();
+              else if constexpr (VMEM_LOADS_PER_STAGE == 4)
+                wait_vmcnt_4();
+              else if constexpr (VMEM_LOADS_PER_STAGE == 5)
+                wait_vmcnt_5();
+              else if constexpr (VMEM_LOADS_PER_STAGE == 6)
+                wait_vmcnt_6();
+              else if constexpr (VMEM_LOADS_PER_STAGE == 7)
+                wait_vmcnt_7();
+              else
+                wait_vmcnt_8();
 #endif
               __builtin_hcu_sched_barrier(0);
-              for (int32_t r = 0; r < 4; ++r)
+#pragma unroll
+              for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
               {
-                rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int_arr[0][r] = __shfl(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int_arr[0][r], shfl_src_lane);
-              }
-              for (int n = 0; n < N_REPEAT; ++n)
-              {
-                rC[n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int8_arr[0], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[0], rC[n]);
-                rC[n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int8_arr[1], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[1], rC[n]);
+                if (m_loop < active_m_subtiles)
+                {
+#pragma unroll
+                  for (int32_t r = 0; r < 4; ++r)
+                  {
+                    rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int_arr[0][r] = __shfl(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int_arr[0][r], shfl_src_lane);
+                  }
+#pragma unroll
+                  for (int n = 0; n < N_REPEAT; ++n)
+                  {
+                    rC[m_loop][n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int8_arr[0], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[0], rC[m_loop][n]);
+                    rC[m_loop][n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int8_arr[1], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[1], rC[m_loop][n]);
+                  }
+                }
               }
             }
 // epilogue
@@ -468,39 +542,59 @@ namespace deepgemm
 #if defined(__gfx938__)
               wait_vmcnt_0();
 #endif
-              for (int32_t r = 0; r < 4; ++r)
+#pragma unroll
+              for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
               {
-                rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int_arr[0][r] = __shfl(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int_arr[0][r], shfl_src_lane);
-              }
-              for (int n = 0; n < N_REPEAT; ++n)
-              {
-                rC[n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int8_arr[0], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[0], rC[n]);
-                rC[n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE].int8_arr[1], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[1], rC[n]);
+                if (m_loop < active_m_subtiles)
+                {
+#pragma unroll
+                  for (int32_t r = 0; r < 4; ++r)
+                  {
+                    rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int_arr[0][r] = __shfl(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int_arr[0][r], shfl_src_lane);
+                  }
+#pragma unroll
+                  for (int n = 0; n < N_REPEAT; ++n)
+                  {
+                    rC[m_loop][n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int8_arr[0], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[0], rC[m_loop][n]);
+                    rC[m_loop][n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int8_arr[1], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[1], rC[m_loop][n]);
+                  }
+                }
               }
             }
             // dequant
-
-            for (int n = 0; n < N_REPEAT; n++)
+#pragma unroll
+            for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
             {
-              vec4_bf16 st;
-              for (int32_t i = 0; i < MMA_C_REGS; i++)
+              if (m_loop < active_m_subtiles)
               {
-                float r_st;
-                if constexpr (B_TENSOR_WISE)
+#pragma unroll
+                for (int n = 0; n < N_REPEAT; n++)
                 {
-                  r_st = float(rC[n][i]) * input_scale * tensor_weight_scale;
-                }
-                else
-                {
-                  r_st = float(rC[n][i]) * input_scale * weight_scale[n][i];
-                }
+                  vec4_bf16 st;
+#pragma unroll
+                  for (int32_t i = 0; i < MMA_C_REGS; i++)
+                  {
+                    float r_st;
+                    if constexpr (B_TENSOR_WISE)
+                    {
+                      r_st = float(rC[m_loop][n][i]) * input_scale[m_loop] * tensor_weight_scale;
+                    }
+                    else
+                    {
+                      r_st = float(rC[m_loop][n][i]) * input_scale[m_loop] * weight_scale[n][i];
+                    }
 
-                bhalf_t tmp = bhalf_t(r_st);
-                st[i] = reinterpret_cast<unsigned short &>(tmp);
+                    bhalf_t tmp = bhalf_t(r_st);
+                    st[i] = reinterpret_cast<unsigned short &>(tmp);
+                  }
+                  if (m_loop * 16 + ld_row < valid_rows_in_tile)
+                  {
+                    int32_t st_lane_offset = (m_loop * 16 + ld_row) * N + ld_col * MMA_C_REGS;
+                    vec4_bf16 *p_st = reinterpret_cast<vec4_bf16 *>(cur_matrixC_warp_base + st_lane_offset + n * NUM_WARPS * MMA_N);
+                    p_st[0] = st;
+                  }
+                }
               }
-              int32_t st_lane_offset = ld_row * N + ld_col * MMA_C_REGS;
-              vec4_bf16 *p_st = reinterpret_cast<vec4_bf16 *>(cur_matrixC_warp_base + st_lane_offset + n * NUM_WARPS * MMA_N);
-              p_st[0] = st;
             }
 
             tile_id += CUs;
@@ -1051,6 +1145,7 @@ namespace deepgemm
         constexpr int32_t WARP_SIZE = 64;
         // constexpr int32_t CUs = 80 * 4;
         dim3 block(NUM_WARPS * WARP_SIZE, 1, 1);
+        TORCH_CHECK(!b_overlap, "low_latency_grouped_gemm does not support overlap");
         const hipStream_t stream = at::cuda::getCurrentHIPStream();
         MOE_LL_OVERLAP_SWITCH(b_overlap, [&]
                               { MOE_LL_TYPE_SWITCH(type_a, [&]
@@ -1058,14 +1153,12 @@ namespace deepgemm
                                                                       { MOE_LL_N_SWITCH(n, [&]
                                                                                                           { MOE_LL_K_SWITCH(k, [&]
                                                                                                                             { dim3 grid(CUs, 1, 1);
-                                                                                                if (b_block_wise)
-                                                                                                {
-                                                                                                  kGroupGemmBlockWise_<Acc_Type, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs,SBO><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC,d_signal);
-
-                                                                                                }else{
-                                                                                                  kGroupGemm<Acc_Type, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
-
-                                                                                                } }) }) }) }) })
+                                                                                                TORCH_CHECK(!b_block_wise, "low_latency_grouped_gemm only supports channel-wise non-block-wise scales");
+                                                                                                  if (max_tokens <= 48) {
+                                                                                                    kGroupGemm<Acc_Type, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs, 1, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
+                                                                                                  } else {
+                                                                                                    kGroupGemm<Acc_Type, N, K, 64, 128, 64, 16, 16, NUM_WARPS, 128, 128, CUs, 4, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
+                                                                                                  } }) }) }) }) })
       }
 
       void masked_fp8_gemm(
