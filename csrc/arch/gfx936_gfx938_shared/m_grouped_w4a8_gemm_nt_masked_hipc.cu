@@ -7,6 +7,7 @@
 #include <hip/hip_hcc.h>
 #include <cstdlib>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 
 #include "m_grouped_gemm_nt_masked.h"
@@ -41,7 +42,8 @@ struct GemmParams_w4a8 {
                uint32_t stride_bse,
                uint32_t stride_bsn, 
                uint32_t stride_bsk,
-               uint32_t blocks_per_expert
+               uint32_t blocks_per_expert,
+               int persistent_multiplier = 0
             )
         : ptr_A(ptr_A),
           ptr_B0(ptr_B0),
@@ -58,7 +60,8 @@ struct GemmParams_w4a8 {
           stride_bse(stride_bse),
           stride_bsn(stride_bsn),
           stride_bsk(stride_bsk),
-          blocks_per_expert(blocks_per_expert)
+          blocks_per_expert(blocks_per_expert),
+          persistent_multiplier(persistent_multiplier)
          {}
 
     const T* ptr_A;
@@ -77,6 +80,7 @@ struct GemmParams_w4a8 {
     uint32_t stride_bsn;
     uint32_t stride_bsk;
     uint32_t blocks_per_expert;
+    int persistent_multiplier;
 };
 
 template<bool Is_store_A, 
@@ -105,6 +109,7 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
     float* input_scale_ptr,
     float* weight_scale_ptr,
     int max_n_len_offset, 
+    int valid_m_for_load,
     union_vec_opt<Element,WARP_K/4> A_reg[][STAGE],
     union_vec_opt<Element,WARP_K/4> B_reg[][2][STAGE],
     intx4 C_reg[][(WARP_M/16)*(WARP_N/16)],
@@ -168,7 +173,7 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
            
 
             int s_offset = bidx * BLOCK_M + m_tile * MFMA_M + A_index*4;
-            int row = std::min(s_offset + col_id, max_n_len_offset - 1);
+            int row = std::min(s_offset + col_id, valid_m_for_load - 1);
             g_row_A[m_tile] = (expert_id * max_n_len_offset + row) * size_k + row_id * 4;
             
 
@@ -206,10 +211,14 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
         }
     }
 
-for(kloop  ;kloop < k_loop_count ;kloop++){
+auto compute_kloop = [&](auto prefetch_next_constant) {
+    constexpr bool PREFETCH_NEXT = decltype(prefetch_next_constant)::value;
 
     __builtin_hcu_sched_barrier(0);
-    vmcnt_wait(0);
+    // The first B wait also completes the older A loads before reading LDS.
+    if constexpr (STAGE != 2) {
+        vmcnt_wait(0);
+    }
 
     int k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (128 / 2) * size_n;
     
@@ -481,11 +490,11 @@ k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (WARP_K * 2 / 2) * siz
 }
 
     n_loop--;
-    wave_barrier();
-    if(kloop <  k_loop_count - 1 ) {
+    // Complete every wave's LDS reads before prefetch overwrites the A tile.
+    __syncthreads();
+    if constexpr (PREFETCH_NEXT) {
 
-        kloop++;
-        k_start = warp_k_id * (WARP_K ) + kloop * (128);
+        k_start = warp_k_id * (WARP_K ) + (kloop + 1) * (128);
 
         i =0;
 
@@ -515,14 +524,13 @@ k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (WARP_K * 2 / 2) * siz
 
             }
         }
-        kloop --;
     }
     
     
 
     vmcnt_only_wait(  ( WARP_N / 32 ) + (2 * (WARP_M / MFMA_M) * (WARP_K / READ_K)) );
 
-if(kloop == k_loop_count - 1 ){
+if constexpr (!PREFETCH_NEXT) {
     vmcnt_wait(  ( WARP_N / 32 ) );
 }
 
@@ -583,9 +591,10 @@ for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
 
 __builtin_hcu_sched_barrier(0);
 
-    vmcnt_wait(2 * (WARP_M / MFMA_M) * (WARP_K / READ_K));
+    // Only register B operands are consumed here; LDS reuse is fenced above.
+    vmcnt_only_wait(2 * (WARP_M / MFMA_M) * (WARP_K / READ_K));
 
-    if(kloop == k_loop_count - 1 ){
+    if constexpr (!PREFETCH_NEXT) {
         vmcnt_wait(  0 );
     }
     
@@ -656,6 +665,13 @@ else if constexpr (STAGE == 1){
 ;
 }
 
+};
+
+for (; kloop < k_loop_count - 1; kloop++) {
+    compute_kloop(std::true_type{});
+}
+if (k_loop_count > 0) {
+    compute_kloop(std::false_type{});
 }
     }
 
@@ -841,7 +857,7 @@ constexpr int store_size = WARP_M  / 4;
 
       constexpr int SIZE_K = 0;
       gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K, Element, scalar_t, N_LOOP_NUM, DIRECT_DWORDX4>
-      (g_input, g_qweight, input_lds, qweight_lds, input_scale, g_weight_scale, size_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, expert_id, block_in_expert);
+      (g_input, g_qweight, input_lds, qweight_lds, input_scale, g_weight_scale, size_m, valid_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, expert_id, block_in_expert);
     __builtin_hcu_sched_barrier(0);
     
 
@@ -982,7 +998,8 @@ void launch_w4a8_hipc_masked_prefill_kernel(
         const int env_cus = std::strtol(env, nullptr, 10);
         if (env_cus > 0) hcu_cus = env_cus;
       }
-      int persistent_multiplier = 2;
+      int persistent_multiplier =
+          params.persistent_multiplier > 0 ? params.persistent_multiplier : 2;
       if (const char* env = std::getenv("DEEPGEMM_W4A8_MASKED_PERSISTENT_MULT")) {
         const int env_multiplier = std::strtol(env, nullptr, 10);
         if (env_multiplier > 0) persistent_multiplier = env_multiplier;
@@ -1032,7 +1049,8 @@ void launch_w4a8_hipc_masked_persistent(
     int experts,
     int size_m,
     int size_n,
-    int size_k) {
+    int size_k,
+    int persistent_multiplier) {
   const int persistent_blocks_per_expert = DIVIDE(size_m, BLOCK_SIZE_M);
   GemmParams_w4a8<char, scalar_t> persistent_params(
       reinterpret_cast<const char*>(input.data_ptr<int8_t>()),
@@ -1050,7 +1068,8 @@ void launch_w4a8_hipc_masked_persistent(
       b_scale.stride(0),
       b_scale.stride(1),
       b_scale.stride(2),
-      persistent_blocks_per_expert);
+      persistent_blocks_per_expert,
+      persistent_multiplier);
   launch_w4a8_hipc_masked_prefill_kernel<
       BLOCK_SIZE_M, 128, 64, BLOCK_SIZE_M, 32, 64, 2,
       char, scalar_t, N_LOOP_NUM, true, true>(
@@ -1066,7 +1085,8 @@ void launch_w4a8_hipc_masked_prefill(
     const torch::Tensor& b_scale,
     const torch::Tensor& masked_m,
     int direct_blocks_per_expert,
-    int mode) {
+    int mode,
+    int persistent_multiplier) {
   const int experts = input.size(0);
   const int size_m = input.size(1);
   const int size_k = input.size(2);
@@ -1096,35 +1116,35 @@ void launch_w4a8_hipc_masked_prefill(
   } else if (mode == 1003 || mode == 1161) {
     launch_w4a8_hipc_masked_persistent<16, 1, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k);
+        experts, size_m, size_n, size_k, persistent_multiplier);
   } else if (mode == 1016 || mode == 1162) {
     launch_w4a8_hipc_masked_persistent<16, 2, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k);
+        experts, size_m, size_n, size_k, persistent_multiplier);
   } else if (mode == 1017 || mode == 1164) {
     launch_w4a8_hipc_masked_persistent<16, 4, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k);
+        experts, size_m, size_n, size_k, persistent_multiplier);
   } else if (mode == 1031 || mode == 1321) {
     launch_w4a8_hipc_masked_persistent<32, 1, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k);
+        experts, size_m, size_n, size_k, persistent_multiplier);
   } else if (mode == 1032 || mode == 1322) {
     launch_w4a8_hipc_masked_persistent<32, 2, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k);
+        experts, size_m, size_n, size_k, persistent_multiplier);
   } else if (mode == 1034 || mode == 1324) {
     launch_w4a8_hipc_masked_persistent<32, 4, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k);
+        experts, size_m, size_n, size_k, persistent_multiplier);
   } else if (mode == 1061 || mode == 1641) {
     launch_w4a8_hipc_masked_persistent<64, 1, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k);
+        experts, size_m, size_n, size_k, persistent_multiplier);
   } else if (mode == 1062 || mode == 1642) {
     launch_w4a8_hipc_masked_persistent<64, 2, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k);
+        experts, size_m, size_n, size_k, persistent_multiplier);
   } else {
     TORCH_CHECK(false, mode, " mode error.");
   }
@@ -1137,18 +1157,19 @@ void launch_m_grouped_w4a8_hipc_masked_fastpath(
     torch::Tensor a_scale,
     torch::Tensor b_scale,
     torch::Tensor masked_m,
-    int mode) {
+    int mode,
+    int persistent_multiplier) {
   const int size_m = input.size(1);
   const int blocks_per_expert = DIVIDE(size_m, kW4A8HipcBlockM);
 
   if (output.scalar_type() == at::ScalarType::BFloat16) {
     launch_w4a8_hipc_masked_prefill<bhalf_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        blocks_per_expert, mode);
+        blocks_per_expert, mode, persistent_multiplier);
   } else if (output.scalar_type() == at::ScalarType::Half) {
     launch_w4a8_hipc_masked_prefill<half_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        blocks_per_expert, mode);
+        blocks_per_expert, mode, persistent_multiplier);
   } else {
     TORCH_CHECK(false, "HIPC W4A8 fastpath supports fp16/bf16 output only");
   }
@@ -1163,7 +1184,8 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
   torch::Tensor b_scale,
   torch::Tensor masked_m,
   int expected_m_per_group,
-  int mode) {
+  int mode,
+  int persistent_multiplier) {
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
 
@@ -1207,7 +1229,7 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
 
   launch_m_grouped_w4a8_hipc_masked_fastpath(
       input, b_qweight, output, a_scale, b_scale, masked_m,
-      mode);
+      mode, persistent_multiplier);
   DG_HIP_CHECK(hipGetLastError());
   return output;
 }

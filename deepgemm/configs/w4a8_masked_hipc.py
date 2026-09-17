@@ -30,12 +30,19 @@ def _current_gfx_arch() -> str:
     return "unknown"
 
 
-def _config_file_candidates(arch: str, n: int, k: int) -> tuple[str, ...]:
+def _config_file_candidates(arch: str, n: int, k: int, experts: int | None = None) -> tuple[str, ...]:
     override = os.environ.get("DEEPGEMM_W4A8_MASKED_HIPC_CONFIG")
     if override:
         return (override,)
     arch_config_dir = os.path.join(_configs_dir(), arch, W4A8_HIPC_MASKED_CONFIG_DIR)
+    expert_candidates = ()
+    if experts is not None:
+        expert_candidates = (
+            os.path.join(arch_config_dir, f"DEEPGEMM_W4A8_MASKED_HIPC_E{experts}_N{n}_K{k}.json"),
+            os.path.join(arch_config_dir, f"DEEPGEMM_W4A8_MASKED_HIPC_E{experts}.json"),
+        )
     return (
+        *expert_candidates,
         os.path.join(arch_config_dir, f"DEEPGEMM_W4A8_MASKED_HIPC_N{n}_K{k}.json"),
         os.path.join(arch_config_dir, "DEEPGEMM_W4A8_MASKED_HIPC_DEFAULT.json"),
         os.path.join(_configs_dir(), f"DEEPGEMM_W4A8_MASKED_HIPC_N{n}_K{k}.json"),
@@ -44,8 +51,8 @@ def _config_file_candidates(arch: str, n: int, k: int) -> tuple[str, ...]:
 
 
 @lru_cache(maxsize=256)
-def _load_w4a8_masked_hipc_config(arch: str, n: int, k: int) -> dict[str, Any]:
-    for path in _config_file_candidates(arch, n, k):
+def _load_w4a8_masked_hipc_config(arch: str, n: int, k: int, experts: int | None = None) -> dict[str, Any]:
+    for path in _config_file_candidates(arch, n, k, experts):
         try:
             with open(path, "r") as file:
                 return json.load(file)
@@ -74,7 +81,15 @@ def _lookup_expected_m_config(
     return config if isinstance(config, dict) else {}
 
 
-def select_w4a8_hipc_masked_mode(expected_m: int, n: int, k: int) -> int:
-    config_infos = _load_w4a8_masked_hipc_config(_current_gfx_arch(), int(n), int(k))
-    config = _lookup_expected_m_config(config_infos, int(expected_m))
+def select_w4a8_hipc_masked_config(
+    expected_m: int, n: int, k: int, experts: int | None = None
+) -> dict[str, Any]:
+    config_infos = _load_w4a8_masked_hipc_config(
+        _current_gfx_arch(), int(n), int(k), None if experts is None else int(experts)
+    )
+    return _lookup_expected_m_config(config_infos, int(expected_m))
+
+
+def select_w4a8_hipc_masked_mode(expected_m: int, n: int, k: int, experts: int | None = None) -> int:
+    config = select_w4a8_hipc_masked_config(expected_m, n, k, experts)
     return int(config.get("MODE", DEFAULT_W4A8_HIPC_MASKED_MODE))

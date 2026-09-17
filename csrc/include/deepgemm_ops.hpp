@@ -67,7 +67,8 @@
         py::arg("b_scale"), \
         py::arg("masked_m"), \
         py::arg("expected_m_per_group"), \
-        py::arg("mode")); \
+        py::arg("mode"), \
+        py::arg("persistent_multiplier") = 0); \
     m.def("m_grouped_marlin_w8a8_gemm_nt_masked", &deepgemm::m_grouped_marlin_w8a8_gemm_nt_masked, "m_grouped_marlin_w8a8_gemm_nt_masked", \
         py::arg("input"), \
         py::arg("b_qweight"), \
@@ -152,7 +153,8 @@
         py::arg("b_scale"), \
         py::arg("masked_m"), \
         py::arg("expected_m_per_group"), \
-        py::arg("mode"));
+        py::arg("mode"), \
+        py::arg("persistent_multiplier") = 0);
 #define GEMM_NT  \
     m.def("fp8_gemm", &deepgemm::fp8_gemm, "fp8_gemm", \
         py::arg("mat_a"), \
