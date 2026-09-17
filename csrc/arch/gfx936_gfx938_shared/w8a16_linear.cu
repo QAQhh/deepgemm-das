@@ -173,28 +173,11 @@ static void launch_w8a16_linear(
                             dim3 grid(ceil_div(M, 32),
                                       ceil_div(N, NPerWarp * NUM_N_WARPS));
                             dim3 block(NUM_K_WARPS * 64, NUM_N_WARPS);
-                            Element* d_debug_lds_dump = nullptr;
-                            // int debug_size = 2 * 16 * KPerWarp;
-                            // hipMalloc(&d_debug_lds_dump, debug_size * sizeof(Element));
-                            // int lds_size = smem_bytes(NUM_K_WARPS, NPerWarp, NUM_N_WARPS, MIN(32, M));
                             int lds_size = bm32_smem_bytes<Element>(NUM_K_WARPS, NPerWarp, NUM_N_WARPS, MIN(32, M), KPerWarp);
                             hipLaunchKernelGGL((gemm_w8a16_int8_bm32_kernel<Element, Scale, MARLIN_LAYOUT, NUM_K_WARPS, NPerWarp, KPerWarp, NUM_N_WARPS>),
                                                dim3(grid), dim3(block), lds_size, stream,
                                                out_ptr, a_ptr, b_ptr, s_ptr,
-                                               M, N, K,
-                                               d_debug_lds_dump);
-                            // // hipDeviceSynchronize();
-                            // Element* h_debug_lds_dump = new Element[debug_size];
-                            // hipMemcpy(h_debug_lds_dump, d_debug_lds_dump, debug_size * sizeof(Element), hipMemcpyDeviceToHost);
-                            // std::cout << "=== LDS Content (first k-warp, first 5 rows) ===\n";
-                            // for (int row = 0; row < 32; row++) {
-                            //     std::cout << "Row " << row << ": ";
-                            //     for (int col = 0; col < 256; col++) {  // 前 16 列
-                            //         int idx = row * 256 + col;  // kwarp=0
-                            //         std::cout << float(h_debug_lds_dump[idx]) << "  ";
-                            //     }
-                            //     std::cout << "\n";
-                            // }
+                                               M, N, K);
                             return 0;
                         },
                         [&] {

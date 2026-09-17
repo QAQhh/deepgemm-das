@@ -215,8 +215,7 @@ gemm_w8a16_int8_bm32_kernel(
     const Element* __restrict__ a,
     const int8_t* __restrict__ b,
     const Scale* __restrict__ scale,
-    int M, int N, int K,
-    Element* __restrict__ debug_lds_dump = nullptr)
+    int M, int N, int K)
 {
     constexpr int NSizePerWarp      = 16;
     constexpr int tc_number         = KPerWarp / 16;
@@ -277,17 +276,10 @@ gemm_w8a16_int8_bm32_kernel(
             // __shared__ Element a_lds[16 * KPerWarp * kNWarps];
             Element* a_lds = reinterpret_cast<Element*>(bm32_smem);
             if (full_n_m17_32_target) {
-                // a_vec_m[0] = *(A_VEC*)(a + row_id * K + k_cur);
                 int row_num = 16 / num_load;
                 int num_thread_per_row = 64 / row_num;
                 const int rid = lane / num_thread_per_row;
                 const int cid = lane % num_thread_per_row;
-                // if (row_id < m_tail) {
-                //     a_vec_m[1] = *(A_VEC*)(a + (16 + row_id) * K + k_cur);
-                // } else {
-                //     a_vec_m[1] = {};
-                // }
-
                 if (warp_n_idx == 0) {
                     #pragma unroll
                     for(int j = 0; j < num_load; j++) {  // buffer_load A first16 row
@@ -302,16 +294,8 @@ gemm_w8a16_int8_bm32_kernel(
                         if(16 + j * row_num + rid < M)
                             inline_buffer_load_dwordx4_lds<Element, 1>(a_lds + a_lds_half_size, a_addr, lds_offset, 0, v_offset);
                     }
-                    // wait_buffer_data_arrived<true>(num_load);
                 }
                 wait_buffer_data_arrived<true>(0);
-                // if(debug_lds_dump != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && threadIdx.y == 0) {
-                //     for (int row = 0; row < 32; row++) {
-                //         for (int col = 0; col < KPerWarp; col++) {
-                //             debug_lds_dump[row * KPerWarp + col] = a_lds[row * KPerWarp + col];
-                //         }
-                //     }
-                // }
                 #pragma unroll
                 for(int j = 0; j < num_load; j++) {  // 每个wave都从lds读A_first16
                     int lds_offset = warp_idx * 16 * KPerWarp + row_id * KPerWarp + col_id * k_fp16_per_thread + j * 8;
