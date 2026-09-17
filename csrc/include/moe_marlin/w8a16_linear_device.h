@@ -13,6 +13,7 @@ using bf16_t = __hip_bfloat16;
 using bf164_t = __attribute__((__vector_size__(4 * sizeof(uint16_t)))) uint16_t;
 using float4_t = __attribute__((__vector_size__(4 * sizeof(float)))) float;
 using int4_reg_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+using vec4_uint = __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int;
 
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -41,6 +42,54 @@ __device__ __forceinline__ Element float_to_w16(float value) {
   } else {
     return static_cast<Element>(value);
   }
+}
+
+template<bool Sync>
+__forceinline__ __device__ void wait_buffer_data_arrived(const int wait_count = 0) {
+    __builtin_amdgcn_sched_barrier(0);
+    if constexpr (Sync) asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier\n" :: "n"(wait_count) : "memory");
+    else asm volatile("s_waitcnt vmcnt(%0)\n" :: "n"(wait_count) : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    return;
+}
+
+template<bool Sync>
+__forceinline__ __device__ void wait_lds_data_arrived(const int wait_count = 0) {
+    __builtin_amdgcn_sched_barrier(0);
+    if constexpr (Sync) asm volatile("s_waitcnt lgkmcnt(%0)\n\ts_barrier\n" :: "n"(wait_count) : "memory");
+    else asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(wait_count) : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    return;
+}
+
+template<typename VEC>
+__forceinline__ __device__ void inlineasm_ds_read_b128(int lds_offset, VEC& data) {
+    asm volatile("ds_read_b128 %0, %1\n"
+        : "=v"(data)
+        : "v"(lds_offset)
+        :);
+}
+
+template<class DataType, const int shfl_count=2>
+__forceinline__ __device__ void inline_buffer_load_dwordx4_lds(DataType *const shared_addr, const vec4_uint global_addr, const int &lds_offset, const int &gvOffset_s, const int &gvOffset_v) {
+
+  int ldsAddrPerWave = reinterpret_cast<size_t>(shared_addr) + (lds_offset << shfl_count);
+  int offset_s = gvOffset_s << shfl_count;
+  int offset_v = gvOffset_v << shfl_count;
+
+  asm volatile("s_mov_b32 m0, %1 \n\t"
+               "buffer_load_dwordx4 %0, %2, %3 ,offen  offset:0, lds \n"
+               :: "v"(offset_v), "s"(ldsAddrPerWave), "s"(global_addr), "s"(offset_s)
+               :);
+}
+
+template<typename T>
+__device__ __forceinline__ vec4_uint prepare_for_buffer_load(const T* ptr) {
+    vec4_uint res;
+    *(uint64_t*)&res = reinterpret_cast<uint64_t>(ptr);
+    res[2] = 0x80000000;
+    res[3] = 0x00020000;
+    return res;
 }
 
 template <typename T, typename Vec>
