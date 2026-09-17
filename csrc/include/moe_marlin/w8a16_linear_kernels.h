@@ -14,6 +14,14 @@ static inline int smem_bytes(int num_k_warps, int n_per_warp, int num_n_warps, i
     return elem * num_n_warps * sizeof(float);
 }
 
+template <typename Element>
+static inline int bm32_smem_bytes(int num_k_warps, int n_per_warp, int num_n_warps,
+                                  int M_block, int k_per_warp) {
+    const int a_lds_bytes = 32 * k_per_warp * num_k_warps * (int)sizeof(Element);
+    const int out_bytes   = smem_bytes(num_k_warps, n_per_warp, num_n_warps, M_block);
+    return a_lds_bytes > out_bytes ? a_lds_bytes : out_bytes;
+}
+
 static inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
 // ---------------------------------------------------------------------------
@@ -217,6 +225,7 @@ gemm_w8a16_int8_bm32_kernel(
     constexpr int kNWarps           = NUM_K_WARPS;
     constexpr int BLOCK_M           = 32;
     constexpr int MLoop             = BLOCK_M / 16;  // 2
+    constexpr int a_lds_half_size   = 16 * NUM_K_WARPS * KPerWarp;
 
     const int bidm = blockIdx.x;
     const int total_M = M;
@@ -258,17 +267,48 @@ gemm_w8a16_int8_bm32_kernel(
         #pragma unroll
         for (int i = 0; i < NLoop; i++) d_vec[mm][i] = {0.f, 0.f, 0.f, 0.f};
     }
-
+    extern __shared__ __align__(16) char bm32_smem[];
+    constexpr int num_load = 16 * KPerWarp / 64 / 8;  // 一个wave通过dowrdx4需要读取的次数
+    auto a_addr = prepare_for_buffer_load<Element>(a);
     if (n_active) {
         for (int i = warp_idx * KPerWarp; i < K; i += KPerWarp * kNWarps) {
             int k_cur = i + col_id * k_fp16_per_thread;
+            // __shared__ Element a_lds[16 * KPerWarp * kNWarps];
+            Element* a_lds = reinterpret_cast<Element*>(bm32_smem);
             if (full_n_m17_32_target) {
-                a_vec_m[0] = *(A_VEC*)(a + row_id * K + k_cur);
-                if (row_id < m_tail) {
-                    a_vec_m[1] = *(A_VEC*)(a + (16 + row_id) * K + k_cur);
-                } else {
-                    a_vec_m[1] = {};
+                int row_num = 16 / num_load;
+                int num_thread_per_row = 64 / row_num;
+                const int rid = lane / num_thread_per_row;
+                const int cid = lane % num_thread_per_row;
+                if (warp_n_idx == 0) {
+                    #pragma unroll
+                    for(int j = 0; j < num_load; j++) {  // buffer_load A first16 row
+                        int lds_offset = warp_idx * 16 * KPerWarp + j * row_num * KPerWarp;
+                        int v_offset = (j * row_num + rid) * K + i + cid * 8;
+                        inline_buffer_load_dwordx4_lds<Element, 1>(a_lds, a_addr, lds_offset, 0, v_offset);
+                    }
+                    #pragma unroll
+                    for(int j = 0; j < num_load; j++) {  // buffer_load A last16 row
+                        int lds_offset = warp_idx * 16 * KPerWarp + j * row_num * KPerWarp;
+                        int v_offset = (16 + j * row_num + rid) * K + i + cid * 8;
+                        if(16 + j * row_num + rid < M)
+                            inline_buffer_load_dwordx4_lds<Element, 1>(a_lds + a_lds_half_size, a_addr, lds_offset, 0, v_offset);
+                    }
                 }
+                wait_buffer_data_arrived<true>(0);
+                #pragma unroll
+                for(int j = 0; j < num_load; j++) {  // 每个wave都从lds读A_first16
+                    int lds_offset = warp_idx * 16 * KPerWarp + row_id * KPerWarp + col_id * k_fp16_per_thread + j * 8;
+                    inlineasm_ds_read_b128(reinterpret_cast<size_t>(a_lds + lds_offset), reinterpret_cast<w16_vec8_t<Element>*>(&a_vec_m[0])[j]);
+                }
+                if(row_id < m_tail) {
+                    #pragma unroll
+                    for(int j = 0; j < num_load; j++) {  // 每个wave都从lds读A_last16
+                        int lds_offset = a_lds_half_size + warp_idx * 16 * KPerWarp + row_id * KPerWarp + col_id * k_fp16_per_thread + j * 8;
+                        inlineasm_ds_read_b128(reinterpret_cast<size_t>(a_lds + lds_offset), reinterpret_cast<w16_vec8_t<Element>*>(&a_vec_m[1])[j]);
+                    }
+                }
+                wait_lds_data_arrived<false>(0);
             } else {
                 #pragma unroll
                 for (int mm = 0; mm < MLoop; mm++) {
@@ -303,10 +343,11 @@ gemm_w8a16_int8_bm32_kernel(
     }
 
     // K-warp tree reduction via LDS
-    extern __shared__ float start_smem[];
+    // extern __shared__ float start_smem[];
+    float* start_smem = reinterpret_cast<float*>(bm32_smem); 
     float4_t* out_smem_f32 = reinterpret_cast<float4_t*>(
         start_smem + num_elem_per_nwarp * warp_n_idx);
-    Element*   out_smem_w16 = reinterpret_cast<Element*>(start_smem)
+    Element* out_smem_w16 = reinterpret_cast<Element*>(start_smem)
                              + num_elem_per_nwarp * warp_n_idx;
 
     if constexpr (NUM_K_WARPS > 1) {

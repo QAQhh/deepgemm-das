@@ -4,6 +4,31 @@
 #include "hip/hip_fp16.h"
 #include "numeric_types.h"
 
+template<bool Sync>
+__forceinline__ __device__ void wait_buffer_data_arrived(const int wait_count = 0) {
+    __builtin_amdgcn_sched_barrier(0);
+    if constexpr (Sync) asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier\n" :: "n"(wait_count) : "memory");
+    else asm volatile("s_waitcnt vmcnt(%0)\n" :: "n"(wait_count) : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    return;
+}
+
+template<bool Sync>
+__forceinline__ __device__ void wait_lds_data_arrived(const int wait_count = 0) {
+    __builtin_amdgcn_sched_barrier(0);
+    if constexpr (Sync) asm volatile("s_waitcnt lgkmcnt(%0)\n\ts_barrier\n" :: "n"(wait_count) : "memory");
+    else asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(wait_count) : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    return;
+}
+
+template<typename VEC>
+__forceinline__ __device__ void inlineasm_ds_read_b128(int lds_offset, VEC& data) {
+    asm volatile("ds_read_b128 %0, %1\n"
+        : "=v"(data)
+        : "v"(lds_offset)
+        :);
+}
 
 template<class DataType, const int shfl_count=2>
 __forceinline__ __device__ void inline_buffer_load_dword_lds(DataType *const shared_addr, const vec4_uint global_addr, const int &lds_offset, const int &gvOffset_s, const int &gvOffset_v) {
