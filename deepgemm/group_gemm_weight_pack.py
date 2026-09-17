@@ -330,6 +330,34 @@ def pack_i8_masked_weight_gfx936_asm_inplace(
 
     raise ValueError(f"weight must be [N,K] or [E,N,K], got dim {weight.dim()}")
 
+def build_k_perm_index(K: int) -> torch.Tensor:
+    """
+    生成K维置换索引数组，实现：
+    K维以128为块，每块8组每组16，group顺序 [0,1,2,3,4,5,6,7] → [0,4,1,5,2,6,3,7]
+    返回 k_idx: shape [K], int64
+    """
+    block_size = 64
+    group_size = 8
+    perm_group_idx = [0, 4, 1, 5, 2, 6, 3, 7]
+    assert K % block_size == 0
+    num_blocks = K // block_size
+
+    # 单块内的置换索引
+    single_block_idx = []
+    for g_out in perm_group_idx:
+        # g_out 是输出位置对应的原始group号
+        start = g_out * group_size
+        single_block_idx.extend(range(start, start + group_size))
+    single_block_idx = torch.tensor(single_block_idx, dtype=torch.int64)
+
+    # 拼接所有块
+    k_idx_list = []
+    for b in range(num_blocks):
+        base = b * block_size
+        k_idx_list.append(single_block_idx + base)
+    k_idx = torch.cat(k_idx_list)
+    return k_idx
+
 def pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight_enk: torch.Tensor) -> torch.Tensor:
     if weight_enk.dim() != 3:
         raise ValueError(
@@ -339,16 +367,23 @@ def pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight_enk: torch.Tensor) -> t
         raise ValueError("weight_enk must be an 8-bit tensor")
     if not weight_enk.is_contiguous():
         raise ValueError("low-memory gfx92a W6 pack requires contiguous [E,N,K] weight input")
+
     experts = int(weight_enk.size(0))
     n = int(weight_enk.size(1))
     k = int(weight_enk.size(2))
+
     if n % _CUSTOMER_N_TILE != 0 or k % _CUSTOMER_K_PACK != 0:
         raise ValueError(
             f"N={n}, K={k} must satisfy N%{_CUSTOMER_N_TILE}==0 and K%{_CUSTOMER_K_PACK}==0"
         )
+
+    # # 一次性预计算全局K置换索引，所有expert共用
+    # k_perm_idx = build_k_perm_index(k)
+
     n_out_band = n // _CUSTOMER_N_TILE
     k_out_band = k // _CUSTOMER_K_PACK
     stride_n, stride_k = weight_enk.stride()[1:]
+
     packed_shape = (
         n_out_band,
         _CUSTOMER_K_PACK // _CUSTOMER_K_TILE,
@@ -365,13 +400,26 @@ def pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight_enk: torch.Tensor) -> t
         _CUSTOMER_K_TILE * stride_k,
         stride_k,
     )
+
     for expert_idx in range(experts):
+        # expert_weight = weight_enk[expert_idx] # [N,K]
+        # expert_weight_rearranged = expert_weight[:, k_perm_idx]
+        # --------------------------
+
         packed = torch.as_strided(
             weight_enk[expert_idx],
             size=packed_shape,
             stride=packed_stride,
         ).permute(3, 0, 4, 2, 1, 5).contiguous()
         weight_enk[expert_idx].view(-1).copy_(packed.view(-1))
+
+        # packed = torch.as_strided(
+        #     expert_weight_rearranged,
+        #     size=packed_shape,
+        #     stride=packed_stride,
+        # ).permute(3, 0, 4, 2, 1, 5).contiguous()
+        # weight_enk[expert_idx].view(-1).copy_(packed.view(-1))
+
     return weight_enk.view(
         experts,
         k_out_band,
@@ -530,7 +578,7 @@ def marlin_fp8_contiguous_weight(
         return pack_int8_weight_enk_to_w6_low_latency(weight)
     if arch == "gfx92a":
         return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
-    raise RuntimeError(f"marlin_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx938")
+    raise RuntimeError(f"marlin_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx92a/gfx938/gfx946")
 
 
 pack_i8_contiguous_weight = marlin_i8_contiguous_weight

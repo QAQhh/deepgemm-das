@@ -30,12 +30,18 @@ union BOperand {
 };
 
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+#if defined(__gfx938__)
+  using bf16x2_t = __attribute__((__vector_size__(2 * sizeof(__bf16)))) __bf16;
+  const bf16x2_t packed = __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
+  return *reinterpret_cast<const uint32_t*>(&packed);
+#else
   const bfloat16_t lo_bf16(lo);
   const bfloat16_t hi_bf16(hi);
   const __hip_bfloat16_raw lo_raw = lo_bf16;
   const __hip_bfloat16_raw hi_raw = hi_bf16;
   return static_cast<uint32_t>(lo_raw.x) |
          (static_cast<uint32_t>(hi_raw.x) << 16);
+#endif
 }
 
 __device__ __forceinline__ uint64_t pack_bf16x4(float v0,
@@ -170,15 +176,11 @@ __device__ __forceinline__ void wait_lgkmcnt_zero() {
     __builtin_hcu_sched_barrier(0);                                         \
   } while (0)
 
-#if defined(__gfx938__)
 #define MMAC_FP8_K32(ACC, A_REG, B_REG)                                        \
   do {                                                                         \
     (ACC) = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(                   \
         (A_REG), (B_REG), (ACC), 1, 0);                                        \
   } while (0)
-#else
-#define MMAC_FP8_K32(ACC, A_REG, B_REG) do { } while (0)
-#endif
 
 #define DS_READ_A_M16_FROM_LDS(STAGE_BASE, M_LOOP, A_REG)                     \
   do {                                                                         \
@@ -222,7 +224,7 @@ __global__ __launch_bounds__(256, 1) void kernel(
   static_assert(NLoopNum == 4,
                 "contiguous FP8 uses four N fragments per warp");
 
-#if !defined(__gfx938__)
+#if !(defined(__gfx938__))
   return;
 #else
 
@@ -310,10 +312,19 @@ __global__ __launch_bounds__(256, 1) void kernel(
   BOperand b_odd2;
   BOperand b_odd3;
   AOperand a_regs[2];
+
+#if defined(__gfx938__)
+  // const int a_lane_row_pair = (lane_id & 15) >> 1;
+  // const int a_lane_col_group = lane_id >> 4;
+  // const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3; // 0 1 具有相同sw, 2 3具有相同sw
+  // const int a_lane_odd_k = (lane_id & 1) * K64Tile;
+
   const int a_lane_row_pair = lane_row >> 1;
   const int a_lane_col_group = lane_group;
   const int a_col_swizzle = (a_lane_row_pair + a_lane_col_group) & 3;
   const int a_lane_odd_k = (lane_id & 1) * kK64Tile;
+#endif
+
   const int a_stage0_base_addr = a_lds_base_addr;
   const int a_stage1_base_addr = a_lds_base_addr + kAStageBytes;
 
@@ -712,7 +723,7 @@ void launch_nloop(torch::Tensor input,
           experts);
 }
 
-bool current_device_is_gfx938() {
+bool current_device_is_valid() {
   int device_id = 0;
   hipError_t err = hipGetDevice(&device_id);
   TORCH_CHECK(err == hipSuccess, "failed to get current HIP device");
@@ -721,7 +732,8 @@ bool current_device_is_gfx938() {
   err = hipGetDeviceProperties(&prop, device_id);
   TORCH_CHECK(err == hipSuccess, "failed to get HIP device properties");
 
-  return std::string(prop.gcnArchName).rfind("gfx938", 0) == 0;
+  std::string arch(prop.gcnArchName);
+  return arch.rfind("gfx938", 0) == 0;
 }
 
 
@@ -738,7 +750,7 @@ torch::Tensor run(torch::Tensor input,
 
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda(),
               "input, packed weight, and output must be CUDA tensors");
-  TORCH_CHECK(current_device_is_gfx938(),
+  TORCH_CHECK(current_device_is_valid(),
               "contiguous FP8 kernel requires gfx938");
   TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
   TORCH_CHECK(b_qweight.is_contiguous(), "packed weight must be contiguous");
