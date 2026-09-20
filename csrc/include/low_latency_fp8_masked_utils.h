@@ -77,6 +77,9 @@ namespace deepgemm
     } else if (k == 4096) {                                                 \
       constexpr static int K = 4096;                                        \
       return __VA_ARGS__();                                                 \
+    } else if (k == 5120) {                                                 \
+      constexpr static int K = 5120;                                        \
+      return __VA_ARGS__();                                                 \
     } else if (k == 6144) {                                                 \
       constexpr static int K = 6144;                                        \
       return __VA_ARGS__();                                                 \
@@ -98,6 +101,12 @@ namespace deepgemm
       return __VA_ARGS__();                                                 \
     } else if (n == 4096) {                                                 \
       constexpr static int N = 4096;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (n == 4608) {                                                 \
+      constexpr static int N = 4608;                                        \
+      return __VA_ARGS__();                                                 \
+    } else if (n == 5120) {                                                 \
+      constexpr static int N = 5120;                                        \
       return __VA_ARGS__();                                                 \
     } else if (n == 6144) {                                                 \
       constexpr static int N = 6144;                                        \
