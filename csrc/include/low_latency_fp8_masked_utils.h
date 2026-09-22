@@ -71,6 +71,9 @@ namespace deepgemm
     } else if (k == 2048) {                                                 \
       constexpr static int K = 2048;                                        \
       return __VA_ARGS__();                                                 \
+    } else if (k == 2304) {                                                 \
+      constexpr static int K = 2304;                                        \
+      return __VA_ARGS__();                                                 \
     } else if (k == 3072) {                                                 \
       constexpr static int K = 3072;                                        \
       return __VA_ARGS__();                                                 \
