@@ -1154,7 +1154,10 @@ namespace deepgemm
                                                                                                           { MOE_LL_K_SWITCH(k, [&]
                                                                                                                             { dim3 grid(CUs, 1, 1);
                                                                                                 TORCH_CHECK(!b_block_wise, "low_latency_grouped_gemm only supports channel-wise non-block-wise scales");
-                                                                                                  if (max_tokens <= 48) {
+                                                                                                  if ((N == 4096 && K == 6144) || (N == 6144 && K == 2048)) {
+                                                                                                    // GLM5 M32 path: reuse the packed FP8 weight fragment across two M=16 subtiles.
+                                                                                                    kGroupGemm<Acc_Type, N, K, 32, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs, 2, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
+                                                                                                  } else if (max_tokens <= 48) {
                                                                                                     kGroupGemm<Acc_Type, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, CUs, 1, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
                                                                                                   } else {
                                                                                                     kGroupGemm<Acc_Type, N, K, 64, 128, 64, 16, 16, NUM_WARPS, 128, 128, CUs, 4, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
