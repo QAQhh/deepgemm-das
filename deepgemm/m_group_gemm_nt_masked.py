@@ -227,7 +227,25 @@ def m_grouped_i8_gemm_nt_masked(
     if masked_m.dtype != torch.int32:
         raise ValueError(f"masked_m must be torch.int32, got {masked_m.dtype}")
 
-    if arch == "gfx938":
+    if arch == "gfx936":
+        shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
+        if shuffle_unique == 0:
+            return _i8_masked_layout_asm_impl(
+                a, b, d, masked_m, expected_m_per_group, config
+            )
+        return m_grouped_w8a8_gemm_nt_masked_ll(
+            a,
+            b,
+            d,
+            masked_m,
+            expected_m_per_group,
+            config,
+            block_wise=block_wise,
+            cu=128,
+        ) # 内核 k_grouped_gemm
+
+
+    if arch == "gfx938" or arch == "gfx92a":
         return m_grouped_w8a8_gemm_nt_masked_ll(
             a,
             b,
@@ -237,52 +255,11 @@ def m_grouped_i8_gemm_nt_masked(
             config,
             block_wise=block_wise,
             cu=cu,
-        )
+        ) # 内核 k_grouped_gemm
 
-    if not _is_gfx936_contiguous_arch(arch):
-        raise RuntimeError(
-            f"m_grouped_i8_gemm_nt_masked does not support GPU arch {arch}; "
-            "expected gfx936/gfx92a/gfx928 or gfx938"
-        )
-
-    shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
-    if shuffle_unique != 1:
-        if arch == "gfx92a":
-            raise AssertionError(
-                f"m_grouped_i8_gemm_nt_masked does not support shuffle_unique={shuffle_unique} on gfx92a"
-            )
-        return _i8_masked_layout_asm_impl(
-            a, b, d, masked_m, expected_m_per_group, config
-        )
-
-    mode = _resolve_i8_layout_mode_from_config(config)
-    if mode == I8_LAYOUT_MODE_W6_HIPC:
-        return _i8_w6_hipc_layout_impl(
-            a,
-            b,
-            d,
-            masked_m,
-            expected_m_per_group,
-            block_wise=block_wise,
-            cu=128 if cu is None else cu,
-        )
-
-    if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM:
-        if arch != "gfx936":
-            raise AssertionError(
-                "m_grouped_i8_gemm_nt_masked mode=2 is only implemented for gfx936"
-            )
-        return _i8_masked_layout_asm_impl(
-            a,
-            b,
-            d,
-            masked_m,
-            expected_m_per_group,
-            {"MODE": _MASKED_MARLIN2_INTERNAL_MODE},
-        )
-
-    return _i8_masked_layout_asm_impl(
-        a, b, d, masked_m, expected_m_per_group, config
+    raise RuntimeError(
+        f"m_grouped_i8_gemm_nt_masked does not support GPU arch {arch}; "
+        "expected gfx936/gfx92a/gfx928 or gfx938"
     )
 
 

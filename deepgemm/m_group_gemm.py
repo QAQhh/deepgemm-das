@@ -814,7 +814,7 @@ def _validate_int8_weight_enk_for_w6(weight_enk: torch.Tensor) -> tuple[int, int
     return num_experts, n, k
 
 
-def pack_int8_weight_enk_to_w6_low_latency(weight_enk: torch.Tensor) -> torch.Tensor:
+def pack_int8_weight_w6_ll(weight_enk: torch.Tensor) -> torch.Tensor:
     return pack_int8_weight_enk_to_w6_low_latency_inplace(weight_enk)
 
 
