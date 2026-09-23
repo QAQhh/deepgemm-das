@@ -104,6 +104,10 @@ SOURCE_GROUP_ARCHS: Dict[str, Optional[Sequence[str]]] = {
     'gfx92a': ('gfx92a',),
 }
 
+SOURCE_EXCLUDED_ARCHS: Dict[str, Sequence[str]] = {
+    'csrc/arch/gfx936_gfx938_shared/m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu': ('gfx938',),
+}
+
 _SOURCE_ARCHS_BY_PATH: Dict[str, List[str]] = {}
 _SOURCE_GROUP_BY_PATH: Dict[str, str] = {}
 
@@ -304,6 +308,14 @@ def _resolve_group_archs(group: str, target_archs: List[str]) -> List[str]:
     return [arch for arch in target_archs if arch in allowed_archs]
 
 
+def _resolve_source_archs(source: str, group_archs: List[str]) -> List[str]:
+    excluded_archs = SOURCE_EXCLUDED_ARCHS.get(_normalize_source_path(source), ())
+    if not excluded_archs:
+        return list(group_archs)
+    excluded = set(excluded_archs)
+    return [arch for arch in group_archs if arch not in excluded]
+
+
 def _remember_source_group(source: str, group: str, archs: List[str]) -> None:
     for variant in _source_path_variants(source):
         _SOURCE_ARCHS_BY_PATH[variant] = list(archs)
@@ -349,9 +361,12 @@ def _build_op_sources_and_archs(
         group_archs = _resolve_group_archs(group, target_archs)
         if not group_archs:
             continue
-        _append_unique(op_files, group_sources)
         for source in group_sources:
-            _remember_source_group(source, group, group_archs)
+            source_archs = _resolve_source_archs(source, group_archs)
+            if not source_archs:
+                continue
+            _append_unique(op_files, [source])
+            _remember_source_group(source, group, source_archs)
     return op_files
 
 
