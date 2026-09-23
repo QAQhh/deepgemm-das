@@ -57,12 +57,7 @@ def _get_default_masked_ll_cu() -> int:
         return cached
 
     physical_cu = torch.cuda.get_device_properties(device).multi_processor_count
-    if physical_cu == 64:
-        cu = 256
-    elif physical_cu == 72:
-        cu = 288
-    else:
-        cu = 128
+    cu = physical_cu * 4
 
     _MASKED_LL_DEFAULT_CU_BY_DEVICE[device] = cu
     return cu
