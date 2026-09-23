@@ -20,6 +20,8 @@ I8_LAYOUT_MODE_MASKED_LAYOUT = I8_LAYOUT_MODE_MASKED_LAYOUT_ASM
 I8_LAYOUT_MODE_DEFAULT = I8_LAYOUT_MODE_W6_HIPC
 _I8_LAYOUT_MODES = (I8_LAYOUT_MODE_W6_HIPC, I8_LAYOUT_MODE_MASKED_LAYOUT_ASM)
 
+BF16_LAYOUT_MODE_HIPC = 1
+
 BF16_MASKED_BM64_BN256_BK128_AUTO_MODE = 2000
 BF16_MASKED_BM64_BN256_BK128_SMALL_M_MODE = 2001
 BF16_MASKED_BM64_BN256_BK128_PREFETCH_MODE = 2002
@@ -92,31 +94,12 @@ def _pack_bf16_masked_bm64_bn256_bk128_weight(weight: torch.Tensor) -> torch.Ten
     return packed.view_as(weight)
 
 
-def _get_bf16_masked_bm64_bn256_bk128_config(
-    mode: int = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
-    *,
-    packed_weight: bool = False,
-) -> dict[str, Any]:
-    mode = int(mode)
-    if mode not in BF16_MASKED_BM64_BN256_BK128_MODES:
-        raise ValueError(
-            "BF16 masked BM64/BN256/BK128 mode must be 2000 (auto), "
-            f"2001 (small_m), or 2002 (prefetch), got {mode}"
-        )
-    return {
-        "MODE": mode,
-        "WEIGHT_LAYOUT": BF16_MASKED_BM64_BN256_BK128_LAYOUT,
-        "PACKED_WEIGHT": bool(packed_weight),
-    }
-
-
 def _prepare_bf16_masked_bm64_bn256_bk128_weight(
     weight: torch.Tensor,
     mode: int = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     packed_weight = _pack_bf16_masked_bm64_bn256_bk128_weight(weight)
-    config = _get_bf16_masked_bm64_bn256_bk128_config(mode, packed_weight=True)
-    return packed_weight, config
+    return packed_weight
 
 
 def _resolve_shuffle_unique(shuffle_unique: int) -> int:
@@ -462,22 +445,9 @@ def _pack_bf16_masked_asm_weight_2d(
 
 def pack_bf16_masked_weight(
     weight: torch.Tensor,
-    mode: int = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Prepare BF16 masked GEMM weight and matching config for the front-end."""
-    mode = int(mode)
-    if mode in BF16_MASKED_BM64_BN256_BK128_MODES:
-        return _prepare_bf16_masked_bm64_bn256_bk128_weight(weight, mode)
-    if mode in BF16_MASKED_ASM_MODES:
-        return weight.contiguous(), {
-            "MODE": mode,
-            "WEIGHT_LAYOUT": BF16_MASKED_ASM_LAYOUT,
-            "PACKED_WEIGHT": False,
-        }
-    raise ValueError(
-        "BF16 masked mode must be 1000/1001 for asm layout or "
-        f"2000/2001/2002 for BM64/BN256/BK128 layout, got {mode}"
-    )
+    return _prepare_bf16_masked_bm64_bn256_bk128_weight(weight)
 
     
 def marlin_i8_contiguous_weight(

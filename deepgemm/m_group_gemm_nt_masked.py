@@ -17,6 +17,7 @@ from .group_gemm_weight_pack import (
     _resolve_shuffle_unique,
 )
 from .configs.w4a8_masked_hipc import select_w4a8_hipc_masked_mode
+from .configs.bf16_masked import select_bf16_masked_mode
 
 
 _MASKED_MARLIN2_INTERNAL_MODE = 1002
@@ -382,24 +383,12 @@ def m_grouped_bf16_gemm_nt_masked(a: torch.Tensor,
                                   expected_m_per_group: int,
                                   config: Optional[Dict[str, Any]] = None) -> torch.Tensor:
 
-    config = config or {}
-    mode = int(config.get("MODE", _BF16_MASKED_BM64_BN256_BK128_MODE))
-    if mode in _BF16_MASKED_BM64_BN256_BK128_MODES:
-        if config.get("WEIGHT_LAYOUT") != BF16_MASKED_BM64_BN256_BK128_LAYOUT or not config.get("PACKED_WEIGHT", False):
-            raise ValueError(
-                "BF16 masked BM64/BN256/BK128 kernels require pre-packed weights. "
-                "Use pack_bf16_masked_weight(weight, mode) and pass the returned config."
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
+    else:
+        mode = select_bf16_masked_mode(
+                expected_m_per_group, d.shape[2], a.shape[2], a.shape[0]
             )
     op.m_grouped_bf16_gemm_nt_masked(a, b, d, masked_m, expected_m_per_group, mode)
-    return d   
+    return d    
 
-def m_grouped_bf16_gemm_nt_masked_hipc(a: torch.Tensor,
-                                  b: torch.Tensor,
-                                  d: torch.Tensor,
-                                  masked_m: torch.Tensor,
-                                  expected_m_per_group: int,
-                                  config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
-
-    mode = config['MODE']
-    op.m_grouped_bf16_gemm_nt_masked_hipc(a, b, d, masked_m, expected_m_per_group, mode)
-    return d  
