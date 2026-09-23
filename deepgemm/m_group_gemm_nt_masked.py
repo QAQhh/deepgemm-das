@@ -241,7 +241,7 @@ def m_grouped_i8_gemm_nt_masked(
             expected_m_per_group,
             config,
             block_wise=block_wise,
-            cu=128,
+            cu=cu,
         ) # 内核 k_grouped_gemm
 
 

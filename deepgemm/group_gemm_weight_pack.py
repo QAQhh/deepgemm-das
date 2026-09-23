@@ -454,6 +454,7 @@ def marlin_i8_contiguous_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
+    **kwargs,
 ) -> torch.Tensor:
     arch = _get_current_gfx_arch()
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
@@ -476,6 +477,7 @@ def marlin_i8_masked_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
+    **kwargs,
 ) -> torch.Tensor:
     arch = _get_current_gfx_arch()
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)

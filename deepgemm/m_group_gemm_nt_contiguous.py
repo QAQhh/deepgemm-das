@@ -180,47 +180,20 @@ def m_grouped_i8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     arch = _get_current_gfx_arch()
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
-    if _is_gfx936_contiguous_arch(arch):
-        b_qweight = b[0]
+    if arch == "gfx936":
         if shuffle_unique == 1:
-            mode = _resolve_i8_layout_mode_from_config(config)
-            if mode == I8_LAYOUT_MODE_W6_HIPC:
-                if b_qweight.dim() != 6:
-                    raise ValueError(
-                        "gfx936 mode=1 expects W6 packed weight "
-                        "[E,K/64,N/16,4,16,16]"
-                    )
-                hipc_config = _strip_i8_layout_mode_from_config(config)
-                return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(
-                    a, b, output, m_indices, hipc_config
-                )
-            if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM:
-                if arch != "gfx936":
-                    raise AssertionError(
-                        "m_grouped_i8_gemm_nt_contiguous mode=2 is only implemented for gfx936"
-                    )
-                return _m_grouped_i8_gemm_nt_contiguous_gfx936_masked_layout_impl(
-                    a, b, output, m_indices
-                )
-        if b_qweight.dim() == 3:
-            return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
-        if b_qweight.dim() == 6:
-            if arch == "gfx92a":
-                raise AssertionError(
-                    f"m_grouped_i8_gemm_nt_contiguous does not support shuffle_unique={shuffle_unique} on gfx92a"
-                )
-            return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
-        raise ValueError(
-            "m_grouped_i8_gemm_nt_contiguous expects packed weight "
-            "[E,N/16,K*16] or [E,K/64,N/16,4,16,16]"
-        )
+            return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
+        return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
+
+    if arch == "gfx92a":
+        return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
+        
     if arch == "gfx938":
         return _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(a, b, output, m_indices, config)
     raise RuntimeError(
         f"m_grouped_i8_gemm_nt_contiguous does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
     )
-
 
 def _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(
     a: tuple[torch.Tensor, torch.Tensor],

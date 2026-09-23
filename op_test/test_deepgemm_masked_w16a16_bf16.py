@@ -85,7 +85,6 @@ def run_case(name, experts, size_m, size_n, size_k, active_m, seed):
             output,
             masked_m,
             active_m,
-            config,
         )
     )
     bytes_moved = _bytes_per_case(experts, size_m, size_n, size_k, active_m)
