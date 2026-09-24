@@ -45,10 +45,10 @@ iters: 40
 repeats: 3
 
 # 传给算子/权重打包函数, 当前脚本仅测试 shuffle_unique=1
-shuffle_unique: 1
+shuffle_unique: 0
 
 # 原始测量结果 CSV 输出路径(相对本 yml 目录 or 绝对路径)
-out: w8a8_int8_shuffle_unique_masked_asm_layout_sweep_stable.csv
+out: w8a8_int8_non_shuffle_unique_masked_sweep_stable.csv
 
 # 是否根据已存在的 CSV 断点续跑
 resume: false
@@ -60,7 +60,7 @@ emit_config: false
 emit_only: false
 
 # JSON 配置输出的架构子目录
-arch: gfx92a        # 可选: gfx936 / gfx938 / gfx92a
+arch: gfx936        # 可选: gfx936 / gfx938 / gfx92a
 
 # JSON 配置输出根目录
 #   - 留空 / null: 默认为本 yml 同目录

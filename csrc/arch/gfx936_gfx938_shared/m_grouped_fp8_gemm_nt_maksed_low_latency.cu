@@ -9,24 +9,6 @@
 
 #include <cstdint>
 
-// template <typename T>
-// __forceinline__ __device__ void buffer_load_reg_dwordx4___(const T *ptr, vec<int, 4> &rsrc, const int vindex, int offset)
-// { // const int offset
-
-//   intx4 global_ptr;
-//   *(uint64_t *)&global_ptr = reinterpret_cast<uint64_t>(ptr); // res[0]放首地址信息
-//   global_ptr[1] += 0x40800000;
-//   global_ptr[2] = 0x80000000;
-//   global_ptr[3] = 0x00020000;
-
-//   asm volatile(
-//       "s_nop 4 \n\t"
-//       "buffer_load_dwordx4 %0,%1,%2,0, offen offset:0\n\t"
-//       : "=v"(rsrc), "+v"(offset), "+s"(global_ptr));
-
-//   return;
-// }
-
 /*
 namespace DEEP_GEMM -> FP8_GROUP_GEMM -> MASKED/CONTIGUOUS
 */
@@ -454,7 +436,8 @@ namespace deepgemm
           int64_t cu_s,
           bool b_block_wise,
           bool b_overlap,
-          const c10::optional<torch::Tensor> &signal)
+          const c10::optional<torch::Tensor> &signal,
+          int64_t mode)
       {
         // check basic info
         TORCH_CHECK(matrix_a.dim() == 3, "expect tensor matrix_a is 3 which is ", matrix_a.dim());
@@ -504,7 +487,8 @@ namespace deepgemm
         if constexpr (B_TENSOR_WISE)
         {
           TORCH_CHECK(!b_block_wise, "tensor-wise FP8 masked GEMM does not support block_wise");
-          TORCH_CHECK(matri_a_scale.dim() == 2, "tensor-wise matrix_a_scale must be [E,M]");
+          TORCH_CHECK(matri_a_scale.dim() == 2 || (matri_a_scale.dim() == 3 && matri_a_scale.size(2) == 1), 
+                      "tensor-wise matrix_a_scale must be [E,M] or [E,M,1]");
           TORCH_CHECK(matrixb_scale.dim() == 1 || (matrixb_scale.dim() == 2 && matrixb_scale.size(1) == 1),
                       "tensor-wise matrix_b_scale must be [E] or [E,1]");
           TORCH_CHECK(matri_a_scale.size(0) == experts, "matrix_a_scale expert dim mismatch");
@@ -524,8 +508,20 @@ namespace deepgemm
         }
         else
         {
-          TORCH_CHECK(matri_a_scale.dim() == 2, "channel-wise matrix_a_scale must be [E,M]");
-          TORCH_CHECK(matrixb_scale.dim() == 2, "channel-wise matrix_b_scale must be [E,N]");
+          TORCH_CHECK(matri_a_scale.dim() == 2 ||
+                          (matri_a_scale.dim() == 3 && matri_a_scale.size(2) == 1),
+                      "channel-wise matrix_a_scale must be [E,M] or [E,M,1]");
+          TORCH_CHECK(matrixb_scale.dim() == 2 ||
+                          (matrixb_scale.dim() == 3 && matrixb_scale.size(2) == 1),
+                      "channel-wise matrix_b_scale must be [E,N] or [E,N,1]");
+          if (matri_a_scale.dim() == 3) {
+            TORCH_CHECK(matri_a_scale.is_contiguous(),
+                        "channel-wise matrix_a_scale with shape [E,M,1] must be contiguous");
+          }
+          if (matrixb_scale.dim() == 3) {
+            TORCH_CHECK(matrixb_scale.is_contiguous(),
+                        "channel-wise matrix_b_scale with shape [E,N,1] must be contiguous");
+          }
           TORCH_CHECK(matri_a_scale.size(0) == experts, "matrix_a_scale expert dim mismatch");
           TORCH_CHECK(matri_a_scale.size(1) == matrix_a.size(1), "matrix_a_scale M dim mismatch");
           TORCH_CHECK(matrixb_scale.size(0) == experts, "matrix_b_scale expert dim mismatch");
@@ -548,19 +544,24 @@ namespace deepgemm
         dim3 block(NUM_WARPS * WARP_SIZE, 1, 1);
         TORCH_CHECK(!b_overlap, "low_latency_grouped_gemm does not support overlap");
         const hipStream_t stream = at::cuda::getCurrentHIPStream();
-        MOE_LL_TYPE_SWITCH(type_a, [&]
-                           { MOE_LL_N_SWITCH(n, [&]
-                                                                                                          { MOE_LL_K_SWITCH(k, [&]
-                                                                                                                            { dim3 grid(cu, 1, 1);
-                                                                                                TORCH_CHECK(!b_block_wise, "low_latency_grouped_gemm only supports channel-wise non-block-wise scales");
-                                                                                                  if ((N == 4096 && K == 6144) || (N == 6144 && K == 2048)) {
-                                                                                                    // GLM5 M32 path: reuse the packed FP8 weight fragment across two M=16 subtiles.
-                                                                                                    kGroupGemm<Acc_Type, N, K, 32, 256, 64, 16, 16, NUM_WARPS, 128, 128, 2, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
-                                                                                                  } else if (max_tokens <= 48) {
-                                                                                                    kGroupGemm<Acc_Type, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, 1, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
-                                                                                                  } else {
-                                                                                                    kGroupGemm<Acc_Type, N, K, 64, 128, 64, 16, 16, NUM_WARPS, 128, 128, 4, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
-                                                                                                  } }) }) })
+        MOE_LL_TYPE_SWITCH(type_a, [&] {
+          MOE_LL_N_SWITCH(n, [&] {
+            MOE_LL_K_SWITCH(k, [&] {
+              dim3 grid(cu, 1, 1);
+              TORCH_CHECK(!b_block_wise, "low_latency_grouped_gemm only supports channel-wise non-block-wise scales");
+              if(mode == 1100){
+                // GLM5 M32 path: reuse the packed FP8 weight fragment across two M=16 subtiles.
+                kGroupGemm<Acc_Type, N, K, 32, 256, 64, 16, 16, NUM_WARPS, 128, 128, 2, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
+              } else if(mode == 1101){
+                kGroupGemm<Acc_Type, N, K, 16, 256, 64, 16, 16, NUM_WARPS, 128, 128, 1, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
+              } else if(mode == 1102){
+                kGroupGemm<Acc_Type, N, K, 64, 128, 64, 16, 16, NUM_WARPS, 128, 128, 4, B_TENSOR_WISE><<<grid, block, 0, stream>>>(matrixA, matrixB, matrixA_scale, matrixB_scale, actual_M, M, num_expert, d_MatrixC);
+              } else{
+                TORCH_CHECK(false, mode, " mode error.");
+              }
+            });
+          });
+        });
       }
 
       void masked_fp8_gemm(
@@ -575,11 +576,12 @@ namespace deepgemm
           int64_t cu_s,
           bool b_block_wise,
           bool b_overlap,
-          const c10::optional<torch::Tensor> &signal)
+          const c10::optional<torch::Tensor> &signal,
+          int64_t mode)
       {
         masked_fp8_gemm_impl<false>(matrix_a, matrix_b, matri_a_scale, matrixb_scale,
                                     actual_tokens, matrix_c, max_tokens, experts, cu_s,
-                                    b_block_wise, b_overlap, signal);
+                                    b_block_wise, b_overlap, signal, mode);
       }
 
       void masked_fp8_gemm_tensor_wise(
@@ -593,10 +595,11 @@ namespace deepgemm
           int64_t experts,
           int64_t cu_s,
           bool b_overlap,
-          const c10::optional<torch::Tensor> &signal)
+          const c10::optional<torch::Tensor> &signal,
+          int64_t mode)
       {
         masked_fp8_gemm_impl<true>(matrix_a, matrix_b, matri_a_scale, matrixb_scale,
                                    actual_tokens, matrix_c, max_tokens, experts, cu_s,
-                                   false, b_overlap, signal);
+                                   false, b_overlap, signal, mode);
       }
 } // end namespace deepgemm

@@ -13,6 +13,7 @@
 modes:
   - 1100
   - 1101
+  - 1102
 
 # 需要走 persistent 分支的 MODE 集合(暂无,留空即可)
 persistent_modes: []

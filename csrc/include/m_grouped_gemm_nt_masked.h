@@ -60,8 +60,9 @@ void masked_fp8_gemm(
     int64_t cu_s,
     bool b_block_wise,
     bool b_overlap,
-    const c10::optional<torch::Tensor> &signal);
-    
+    const c10::optional<torch::Tensor> &signal,
+    int64_t mode);
+
 torch::Tensor group_gemm_fp8_masked(
     const torch::Tensor &matrix_a,
     const torch::Tensor &matrix_b,
@@ -74,7 +75,8 @@ torch::Tensor group_gemm_fp8_masked(
     int64_t cu_s,
     bool block_wise,
     bool b_overlap,
-    const c10::optional<torch::Tensor> &signal);
+    const c10::optional<torch::Tensor> &signal,
+    int64_t mode);
 void masked_fp8_gemm_tensor_wise(
     const torch::Tensor &matrix_a,
     const torch::Tensor &matrix_b,
@@ -86,7 +88,8 @@ void masked_fp8_gemm_tensor_wise(
     int64_t experts,
     int64_t cu_s,
     bool b_overlap,
-    const c10::optional<torch::Tensor> &signal);
+    const c10::optional<torch::Tensor> &signal,
+    int64_t mode);
 torch::Tensor group_gemm_fp8_masked_tensor_wise(
     const torch::Tensor &matrix_a,
     const torch::Tensor &matrix_b,
@@ -98,5 +101,6 @@ torch::Tensor group_gemm_fp8_masked_tensor_wise(
     int64_t experts,
     int64_t cu_s,
     bool b_overlap,
-    const c10::optional<torch::Tensor> &signal);
+    const c10::optional<torch::Tensor> &signal,
+    int64_t mode);
 }

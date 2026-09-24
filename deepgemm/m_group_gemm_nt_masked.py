@@ -289,49 +289,6 @@ def _i8_masked_layout_asm_impl(
         config,
     )
 
-
-def _i8_w6_hipc_layout_impl(
-    a: tuple[torch.Tensor, torch.Tensor],
-    b: tuple[torch.Tensor, torch.Tensor],
-    d: torch.Tensor,
-    masked_m: torch.Tensor,
-    expected_m_per_group: int,
-    *,
-    block_wise: bool = False,
-    cu: int = 128,
-) -> torch.Tensor:
-    input, a_scale = a
-    b_qweight, b_scale = b
-    if masked_m.dtype != torch.int32:
-        raise ValueError(f"masked_m must be torch.int32, got {masked_m.dtype}")
-    if b_qweight.dim() != 6:
-        raise ValueError("unified masked int8 weight expects packed weight [E,K/64,N/16,4,16,16]")
-
-    if not block_wise:
-        if a_scale.dim() == 3:
-            if a_scale.size(-1) != 1:
-                raise ValueError(f"a_scale must be [E,M] or [E,M,1], got {tuple(a_scale.shape)}")
-            a_scale = a_scale.squeeze(-1)
-        if b_scale.dim() == 3:
-            if b_scale.size(-1) != 1:
-                raise ValueError(f"b_scale must be [E,N] or [E,N,1], got {tuple(b_scale.shape)}")
-            b_scale = b_scale.squeeze(-1)
-    torch.ops.deep_gemm.m_grouped_w8a8_gemm_nt_masked_gfx936(
-        input,
-        b_qweight,
-        a_scale.contiguous(),
-        b_scale.contiguous(),
-        masked_m.contiguous(),
-        d,
-        int(expected_m_per_group),
-        int(input.size(0)),
-        int(cu),
-        bool(block_wise),
-        False,
-        None,
-    )
-    return d
-
 def m_grouped_w8a8_gemm_nt_masked_gfx936(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],

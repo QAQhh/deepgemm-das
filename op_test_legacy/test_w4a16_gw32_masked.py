@@ -219,11 +219,6 @@ def test_fp8_block_wise():
         num_experts, num_tokens, N, dtype=torch.bfloat16, device="cuda"
     )
 
-    # m_grouped_gemm_fp8_fp8_bf16_nt_masked(lhs,rhs,masked_m,)
-    # print("print test_w4a16 date type")
-    # print(f"tokens dtype: {tokens.dtype}, device: {tokens.device}")
-    # print(f"weight_scale dtype: {weight_scale.dtype}, device: {weight_scale.device}")
-    # print(f"out dtype: {hip_out.dtype}, device: {hip_out.device}")
     hip_out = grouped_gemm_w4a16_nt_masked_entry(tokens, weight_shuffle, weight_scale, masked_m, hip_out, num_tokens, num_experts)
 
 

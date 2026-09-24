@@ -176,9 +176,9 @@ def wait_gpu_idle(device: int, timeout_s: int = 600) -> None:
 def alloc_case(e: int, m: int, n: int, k: int, shuffle_unique: int):
     torch.manual_seed(1)
     q_a = torch.randint(-4, 5, (e, m, k), device="cuda", dtype=torch.int8).contiguous()
-    a_scale = torch.rand((e, m, 1), device="cuda", dtype=torch.float32).mul_(0.02).add_(0.001)
+    a_scale = torch.rand((e, m), device="cuda", dtype=torch.float32).mul_(0.02).add_(0.001)
     weight = torch.randint(-4, 5, (e, n, k), device="cuda", dtype=torch.int8)
-    w_scale = torch.rand((e, n, 1), device="cuda", dtype=torch.float32).mul_(0.02).add_(0.001)
+    w_scale = torch.rand((e, n), device="cuda", dtype=torch.float32).mul_(0.02).add_(0.001)
     packed_w = marlin_i8_masked_weight(weight, shuffle_unique=shuffle_unique)
     out = torch.zeros((e, m, n), device="cuda", dtype=torch.bfloat16)
     return q_a, a_scale, packed_w, w_scale, out
@@ -379,7 +379,12 @@ def main() -> None:
                                     cfg.iters,
                                     cfg.shuffle_unique,
                                 )
-                            except Exception:
+                            except Exception as exc:
+                                print(
+                                    f"ERR E={e} N={n} K={k} exp={expected} mode={mode} "
+                                    f"repeat={repeat}: {type(exc).__name__}: {exc}",
+                                    flush=True,
+                                )
                                 cost_us, bandwidth = float("inf"), 0.0
                             runs.append((repeat, cost_us, bandwidth))
                         finite_costs = [cost for _, cost, _ in runs if cost != float("inf")]

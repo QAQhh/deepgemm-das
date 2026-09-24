@@ -24,7 +24,7 @@ MODES = []
 PERSISTENT_MODES = set()
 MODE_DEFAULT_MULT = {}
 
-DEFAULT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "tune_w8a8_int8_shuffle_unique_asm_layout_cfg.yml")
+DEFAULT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "tune_w8a8_int8_non_shuffle_unique_cfg.yml")
 DEFAULT_CASES_PATH = "masked_cases.yml"
 CASES_KEYS = ("e_list", "shapes", "expected")
 CONFIG_DEFAULTS = {
@@ -179,7 +179,7 @@ def alloc_case(e: int, m: int, n: int, k: int, shuffle_unique: int):
     a_scale = torch.rand((e, m, 1), device="cuda", dtype=torch.float32).mul_(0.02).add_(0.001)
     weight = torch.randint(-4, 5, (e, n, k), device="cuda", dtype=torch.int8)
     w_scale = torch.rand((e, n, 1), device="cuda", dtype=torch.float32).mul_(0.02).add_(0.001)
-    packed_w = marlin_i8_masked_weight(weight, shuffle_unique=shuffle_unique, mode=2)
+    packed_w = marlin_i8_masked_weight(weight, shuffle_unique=0)
     out = torch.zeros((e, m, n), device="cuda", dtype=torch.bfloat16)
     return q_a, a_scale, packed_w, w_scale, out
 
