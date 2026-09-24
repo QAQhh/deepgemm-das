@@ -183,8 +183,8 @@ def m_grouped_i8_gemm_nt_contiguous(
     if arch == "gfx936":
         if shuffle_unique == 1:
             return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
-        return _m_grouped_i8_gemm_nt_contiguous_gfx936_asm_impl(a, b, output, m_indices, config)
-
+        return _m_grouped_i8_gemm_nt_contiguous_gfx936_masked_layout_impl(a, b, output, m_indices)
+                        
     if arch == "gfx92a":
         return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
         
