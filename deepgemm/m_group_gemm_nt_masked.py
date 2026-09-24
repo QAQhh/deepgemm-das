@@ -19,6 +19,8 @@ from .group_gemm_weight_pack import (
 from .configs.w4a8_masked_hipc import select_w4a8_hipc_masked_mode
 from .configs.bf16_masked import select_bf16_masked_mode
 
+from .configs.w8a8_masked import select_w8a8_masked_mode
+
 
 _MASKED_MARLIN2_INTERNAL_MODE = 1002
 
@@ -160,11 +162,14 @@ def m_grouped_w8a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
         raise RuntimeError("m_grouped_w8a8_gemm_nt_masked overlap mode has been removed")
     if signal is not None:
         raise RuntimeError("signal is only valid for the removed m_grouped_w8a8_gemm_nt_masked overlap mode")
-    if config is not None and "MODE" in config:
-        mode = config["MODE"]
+
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
     else:
-        size_k = a[0].shape[2]
-        mode = deepgemm_masked_config_i8fp8(expected_m_per_group, size_k)  # topk*(bs*ep16) / 256  -> bs / 2
+        mode = select_w8a8_masked_mode(
+            expected_m_per_group, d.shape[2], a[0].shape[2], a[0].shape[0], "asm"
+        )
+
     input, a_scale = a
     b_qweight, b_scale = b
     output = d
@@ -281,7 +286,7 @@ def _i8_masked_layout_asm_impl(
         d,
         masked_m,
         expected_m_per_group,
-        {"MODE": _MASKED_MARLIN2_INTERNAL_MODE} if config is None else config,
+        config,
     )
 
 

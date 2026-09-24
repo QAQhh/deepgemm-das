@@ -813,7 +813,9 @@ setup(
             "hsa/*/*/*/*",
             "hsa/*/*/*/*/*",
             "configs/*.json",
+            "configs/*/*.json",
             "configs/*/*/*.json",
+            "configs/*/*/*/*.json",
         ]
     },
     ext_modules=get_extensions(),
