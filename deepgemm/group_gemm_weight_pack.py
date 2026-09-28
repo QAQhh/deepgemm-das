@@ -2,7 +2,7 @@ import torch
 from functools import lru_cache
 from typing import Any, Optional
 
-from .m_group_gemm import pack_int8_weight_enk_to_w6_low_latency
+from .m_group_gemm import pack_int8_weight_w6_ll
 
 
 _CUSTOMER_N_TILE = 16
@@ -19,6 +19,8 @@ I8_LAYOUT_MODE_MASKED_LAYOUT = I8_LAYOUT_MODE_MASKED_LAYOUT_ASM
 # To default gfx936 shuffle_unique=1 to mode 2, change only this line.
 I8_LAYOUT_MODE_DEFAULT = I8_LAYOUT_MODE_W6_HIPC
 _I8_LAYOUT_MODES = (I8_LAYOUT_MODE_W6_HIPC, I8_LAYOUT_MODE_MASKED_LAYOUT_ASM)
+
+BF16_LAYOUT_MODE_HIPC = 1
 
 BF16_MASKED_BM64_BN256_BK128_AUTO_MODE = 2000
 BF16_MASKED_BM64_BN256_BK128_SMALL_M_MODE = 2001
@@ -92,31 +94,12 @@ def _pack_bf16_masked_bm64_bn256_bk128_weight(weight: torch.Tensor) -> torch.Ten
     return packed.view_as(weight)
 
 
-def _get_bf16_masked_bm64_bn256_bk128_config(
-    mode: int = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
-    *,
-    packed_weight: bool = False,
-) -> dict[str, Any]:
-    mode = int(mode)
-    if mode not in BF16_MASKED_BM64_BN256_BK128_MODES:
-        raise ValueError(
-            "BF16 masked BM64/BN256/BK128 mode must be 2000 (auto), "
-            f"2001 (small_m), or 2002 (prefetch), got {mode}"
-        )
-    return {
-        "MODE": mode,
-        "WEIGHT_LAYOUT": BF16_MASKED_BM64_BN256_BK128_LAYOUT,
-        "PACKED_WEIGHT": bool(packed_weight),
-    }
-
-
 def _prepare_bf16_masked_bm64_bn256_bk128_weight(
     weight: torch.Tensor,
     mode: int = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     packed_weight = _pack_bf16_masked_bm64_bn256_bk128_weight(weight)
-    config = _get_bf16_masked_bm64_bn256_bk128_config(mode, packed_weight=True)
-    return packed_weight, config
+    return packed_weight
 
 
 def _resolve_shuffle_unique(shuffle_unique: int) -> int:
@@ -164,7 +147,7 @@ def _is_fp8_low_latency_arch(arch: str) -> bool:
     return arch == "gfx938"
 
 
-def pack_i8_contiguous_weight_gfx936_w6(weight_enk: torch.Tensor) -> torch.Tensor:
+def pack_i8_weight_gfx936_w6(weight_enk: torch.Tensor) -> torch.Tensor:
     if weight_enk.dim() != 3:
         raise ValueError(
             f"weight_enk must be [E,N,K], got dim {weight_enk.dim()} shape {tuple(weight_enk.shape)}"
@@ -272,12 +255,12 @@ def pack_i8_masked_weight_gfx936_asm(
     k_tile1: int = 4,
     n_tile: int = 16,
 ) -> torch.Tensor:
-    return pack_i8_masked_weight_gfx936_asm_inplace(
+    return pack_i8_weight_gfx936_asm(
         weight, k_tile=k_tile, k_tile1=k_tile1, n_tile=n_tile
     )
 
 
-def pack_i8_masked_weight_gfx936_asm_inplace(
+def pack_i8_weight_gfx936_asm(
     weight: torch.Tensor,
     k_tile: int = 16,
     k_tile1: int = 4,
@@ -462,52 +445,31 @@ def _pack_bf16_masked_asm_weight_2d(
 
 def pack_bf16_masked_weight(
     weight: torch.Tensor,
-    mode: int = BF16_MASKED_BM64_BN256_BK128_AUTO_MODE,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Prepare BF16 masked GEMM weight and matching config for the front-end."""
-    mode = int(mode)
-    if mode in BF16_MASKED_BM64_BN256_BK128_MODES:
-        return _prepare_bf16_masked_bm64_bn256_bk128_weight(weight, mode)
-    if mode in BF16_MASKED_ASM_MODES:
-        return weight.contiguous(), {
-            "MODE": mode,
-            "WEIGHT_LAYOUT": BF16_MASKED_ASM_LAYOUT,
-            "PACKED_WEIGHT": False,
-        }
-    raise ValueError(
-        "BF16 masked mode must be 1000/1001 for asm layout or "
-        f"2000/2001/2002 for BM64/BN256/BK128 layout, got {mode}"
-    )
+    return _prepare_bf16_masked_bm64_bn256_bk128_weight(weight)
 
     
 def marlin_i8_contiguous_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
-    mode: int = I8_LAYOUT_MODE_DEFAULT,
-    arch: Optional[str] = None,
-    low_memory: bool = True,
+    **kwargs,
 ) -> torch.Tensor:
-    arch = _resolve_arch(arch)
+    arch = _get_current_gfx_arch()
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
-    mode = _resolve_i8_layout_mode(mode)
-    if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM and shuffle_unique != 1:
-        raise ValueError("INT8 layout mode=2 is only valid with shuffle_unique=1")
-    if arch == "gfx938":
-        if mode != I8_LAYOUT_MODE_W6_HIPC:
-            raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
-        return pack_int8_weight_enk_to_w6_low_latency(weight)
-    if _is_gfx936_contiguous_arch(arch):
-        if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM:
-            if arch != "gfx936":
-                raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
-            return pack_i8_masked_weight_gfx936_asm_inplace(weight)
+
+    if arch == "gfx936":
         if shuffle_unique == 1:
-            return pack_i8_contiguous_weight_gfx936_w6(weight)
-        return pack_i8_contiguous_weight_gfx936_asm_inplace(weight)
+            return pack_i8_weight_gfx936_w6(weight)
+        return pack_i8_weight_gfx936_asm(weight)
+    if arch == "gfx92a":
+        return pack_i8_weight_gfx936_w6(weight)
+    if arch == "gfx938":
+        return pack_int8_weight_w6_ll(weight)
     raise RuntimeError(
-        f"marlin_i8_contiguous_weight does not support GPU arch {arch}; "
-        "expected gfx936/gfx92a/gfx928 or gfx938"
+        f"marlin_i8_masked_weight does not support GPU arch {arch}; "
+        "expected gfx936/gfx92a or gfx938"
     )
 
 
@@ -515,30 +477,22 @@ def marlin_i8_masked_weight(
     weight: torch.Tensor,
     *,
     shuffle_unique: int = 1,
-    mode: int = I8_LAYOUT_MODE_DEFAULT,
-    arch: Optional[str] = None,
-    low_memory: bool = True,
+    **kwargs,
 ) -> torch.Tensor:
-    arch = _resolve_arch(arch)
+    arch = _get_current_gfx_arch()
     shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
-    mode = _resolve_i8_layout_mode(mode)
-    if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM and shuffle_unique != 1:
-        raise ValueError("INT8 layout mode=2 is only valid with shuffle_unique=1")
-    if arch == "gfx938":
-        if mode != I8_LAYOUT_MODE_W6_HIPC:
-            raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
-        return pack_int8_weight_enk_to_w6_low_latency(weight)
-    if _is_gfx936_contiguous_arch(arch):
-        if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM:
-            if arch != "gfx936":
-                raise RuntimeError("INT8 layout mode=2 is only implemented for gfx936")
-            return pack_i8_masked_weight_gfx936_asm_inplace(weight)
+
+    if arch == "gfx936":
         if shuffle_unique == 1:
-            return pack_i8_contiguous_weight_gfx936_w6(weight)
-        return pack_i8_masked_weight_gfx936_asm_inplace(weight)
+            return pack_i8_weight_gfx936_w6(weight)
+        return pack_i8_weight_gfx936_asm(weight)
+    if arch == "gfx92a":
+        return pack_i8_weight_gfx936_w6(weight)
+    if arch == "gfx938":
+        return pack_int8_weight_w6_ll(weight)
     raise RuntimeError(
         f"marlin_i8_masked_weight does not support GPU arch {arch}; "
-        "expected gfx936/gfx92a/gfx928 or gfx938"
+        "expected gfx936/gfx92a or gfx938"
     )
 
 
@@ -562,7 +516,7 @@ def marlin_fp8_masked_weight(
 ) -> torch.Tensor:
     arch = _resolve_arch(arch)
     if _is_fp8_low_latency_arch(arch):
-        return pack_int8_weight_enk_to_w6_low_latency(weight)
+        return pack_int8_weight_w6_ll(weight)
     if arch == "gfx92a":
         return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
     raise RuntimeError(f"marlin_fp8_masked_weight does not support GPU arch {arch}; expected gfx938")
@@ -575,7 +529,7 @@ def marlin_fp8_contiguous_weight(
 ) -> torch.Tensor:
     arch = _resolve_arch(arch)
     if _is_fp8_low_latency_arch(arch):
-        return pack_int8_weight_enk_to_w6_low_latency(weight)
+        return pack_int8_weight_w6_ll(weight)
     if arch == "gfx92a":
         return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
     raise RuntimeError(f"marlin_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx92a/gfx938/gfx946")
@@ -587,8 +541,8 @@ pack_fp8_contiguous_weight = marlin_fp8_contiguous_weight
 pack_fp8_masked_weight = marlin_fp8_masked_weight
 
 
-pack_w8a8_gfx936_weight_to_w6 = pack_i8_contiguous_weight_gfx936_w6
-pack_int8_weight_enk_to_w6_gfx936_pack_permute = pack_i8_contiguous_weight_gfx936_w6
+pack_w8a8_gfx936_weight_to_w6 = pack_i8_weight_gfx936_w6
+pack_int8_weight_enk_to_w6_gfx936_pack_permute = pack_i8_weight_gfx936_w6
 
 
 def pack_w4a8_weight_k_contiguous(weight_u4: torch.Tensor) -> torch.Tensor:

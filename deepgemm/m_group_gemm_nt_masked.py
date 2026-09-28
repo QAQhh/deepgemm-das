@@ -17,6 +17,9 @@ from .group_gemm_weight_pack import (
     _resolve_shuffle_unique,
 )
 from .configs.w4a8_masked_hipc import select_w4a8_hipc_masked_mode
+from .configs.bf16_masked import select_bf16_masked_mode
+
+from .configs.w8a8_masked import select_w8a8_masked_mode
 
 
 _MASKED_MARLIN2_INTERNAL_MODE = 1002
@@ -159,11 +162,14 @@ def m_grouped_w8a8_gemm_nt_masked(a: tuple[torch.Tensor, torch.Tensor],
         raise RuntimeError("m_grouped_w8a8_gemm_nt_masked overlap mode has been removed")
     if signal is not None:
         raise RuntimeError("signal is only valid for the removed m_grouped_w8a8_gemm_nt_masked overlap mode")
-    if config is not None and "MODE" in config:
-        mode = config["MODE"]
+
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
     else:
-        size_k = a[0].shape[2]
-        mode = deepgemm_masked_config_i8fp8(expected_m_per_group, size_k)  # topk*(bs*ep16) / 256  -> bs / 2
+        mode = select_w8a8_masked_mode(
+            expected_m_per_group, d.shape[2], a[0].shape[2], a[0].shape[0], "asm"
+        )
+
     input, a_scale = a
     b_qweight, b_scale = b
     output = d
@@ -226,7 +232,12 @@ def m_grouped_i8_gemm_nt_masked(
     if masked_m.dtype != torch.int32:
         raise ValueError(f"masked_m must be torch.int32, got {masked_m.dtype}")
 
-    if arch == "gfx938":
+    if arch == "gfx936":
+        shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
+        if shuffle_unique == 0:
+            return _i8_masked_layout_asm_impl(
+                a, b, d, masked_m, expected_m_per_group, config
+            )
         return m_grouped_w8a8_gemm_nt_masked_ll(
             a,
             b,
@@ -236,52 +247,24 @@ def m_grouped_i8_gemm_nt_masked(
             config,
             block_wise=block_wise,
             cu=cu,
-        )
+        ) # 内核 k_grouped_gemm
 
-    if not _is_gfx936_contiguous_arch(arch):
-        raise RuntimeError(
-            f"m_grouped_i8_gemm_nt_masked does not support GPU arch {arch}; "
-            "expected gfx936/gfx92a/gfx928 or gfx938"
-        )
 
-    shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
-    if shuffle_unique != 1:
-        if arch == "gfx92a":
-            raise AssertionError(
-                f"m_grouped_i8_gemm_nt_masked does not support shuffle_unique={shuffle_unique} on gfx92a"
-            )
-        return _i8_masked_layout_asm_impl(
-            a, b, d, masked_m, expected_m_per_group, config
-        )
-
-    mode = _resolve_i8_layout_mode_from_config(config)
-    if mode == I8_LAYOUT_MODE_W6_HIPC:
-        return _i8_w6_hipc_layout_impl(
+    if arch == "gfx938" or arch == "gfx92a":
+        return m_grouped_w8a8_gemm_nt_masked_ll(
             a,
             b,
             d,
             masked_m,
             expected_m_per_group,
+            config,
             block_wise=block_wise,
-            cu=128 if cu is None else cu,
-        )
+            cu=cu,
+        ) # 内核 k_grouped_gemm
 
-    if mode == I8_LAYOUT_MODE_MASKED_LAYOUT_ASM:
-        if arch != "gfx936":
-            raise AssertionError(
-                "m_grouped_i8_gemm_nt_masked mode=2 is only implemented for gfx936"
-            )
-        return _i8_masked_layout_asm_impl(
-            a,
-            b,
-            d,
-            masked_m,
-            expected_m_per_group,
-            {"MODE": _MASKED_MARLIN2_INTERNAL_MODE},
-        )
-
-    return _i8_masked_layout_asm_impl(
-        a, b, d, masked_m, expected_m_per_group, config
+    raise RuntimeError(
+        f"m_grouped_i8_gemm_nt_masked does not support GPU arch {arch}; "
+        "expected gfx936/gfx92a/gfx928 or gfx938"
     )
 
 
@@ -303,51 +286,8 @@ def _i8_masked_layout_asm_impl(
         d,
         masked_m,
         expected_m_per_group,
-        {"MODE": _MASKED_MARLIN2_INTERNAL_MODE} if config is None else config,
+        config,
     )
-
-
-def _i8_w6_hipc_layout_impl(
-    a: tuple[torch.Tensor, torch.Tensor],
-    b: tuple[torch.Tensor, torch.Tensor],
-    d: torch.Tensor,
-    masked_m: torch.Tensor,
-    expected_m_per_group: int,
-    *,
-    block_wise: bool = False,
-    cu: int = 128,
-) -> torch.Tensor:
-    input, a_scale = a
-    b_qweight, b_scale = b
-    if masked_m.dtype != torch.int32:
-        raise ValueError(f"masked_m must be torch.int32, got {masked_m.dtype}")
-    if b_qweight.dim() != 6:
-        raise ValueError("unified masked int8 weight expects packed weight [E,K/64,N/16,4,16,16]")
-
-    if not block_wise:
-        if a_scale.dim() == 3:
-            if a_scale.size(-1) != 1:
-                raise ValueError(f"a_scale must be [E,M] or [E,M,1], got {tuple(a_scale.shape)}")
-            a_scale = a_scale.squeeze(-1)
-        if b_scale.dim() == 3:
-            if b_scale.size(-1) != 1:
-                raise ValueError(f"b_scale must be [E,N] or [E,N,1], got {tuple(b_scale.shape)}")
-            b_scale = b_scale.squeeze(-1)
-    torch.ops.deep_gemm.m_grouped_w8a8_gemm_nt_masked_gfx936(
-        input,
-        b_qweight,
-        a_scale.contiguous(),
-        b_scale.contiguous(),
-        masked_m.contiguous(),
-        d,
-        int(expected_m_per_group),
-        int(input.size(0)),
-        int(cu),
-        bool(block_wise),
-        False,
-        None,
-    )
-    return d
 
 def m_grouped_w8a8_gemm_nt_masked_gfx936(
     a: tuple[torch.Tensor, torch.Tensor],
@@ -382,24 +322,12 @@ def m_grouped_bf16_gemm_nt_masked(a: torch.Tensor,
                                   expected_m_per_group: int,
                                   config: Optional[Dict[str, Any]] = None) -> torch.Tensor:
 
-    config = config or {}
-    mode = int(config.get("MODE", _BF16_MASKED_BM64_BN256_BK128_MODE))
-    if mode in _BF16_MASKED_BM64_BN256_BK128_MODES:
-        if config.get("WEIGHT_LAYOUT") != BF16_MASKED_BM64_BN256_BK128_LAYOUT or not config.get("PACKED_WEIGHT", False):
-            raise ValueError(
-                "BF16 masked BM64/BN256/BK128 kernels require pre-packed weights. "
-                "Use pack_bf16_masked_weight(weight, mode) and pass the returned config."
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
+    else:
+        mode = select_bf16_masked_mode(
+                expected_m_per_group, d.shape[2], a.shape[2], a.shape[0]
             )
     op.m_grouped_bf16_gemm_nt_masked(a, b, d, masked_m, expected_m_per_group, mode)
-    return d   
+    return d    
 
-def m_grouped_bf16_gemm_nt_masked_hipc(a: torch.Tensor,
-                                  b: torch.Tensor,
-                                  d: torch.Tensor,
-                                  masked_m: torch.Tensor,
-                                  expected_m_per_group: int,
-                                  config: Optional[Dict[str, Any]] = {"MODE": 1000,}) -> torch.Tensor:
-
-    mode = config['MODE']
-    op.m_grouped_bf16_gemm_nt_masked_hipc(a, b, d, masked_m, expected_m_per_group, mode)
-    return d  

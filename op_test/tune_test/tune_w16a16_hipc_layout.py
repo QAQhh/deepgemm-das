@@ -1,0 +1,413 @@
+import argparse
+import csv
+import json
+import os
+import statistics
+import subprocess
+import sys
+import time
+
+import yaml
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+OP_TEST = os.path.dirname(SCRIPT_DIR)
+ROOT = os.path.dirname(OP_TEST)
+# if ROOT not in sys.path:
+#     sys.path.insert(0, ROOT)
+if OP_TEST not in sys.path:
+    sys.path.insert(0, OP_TEST)
+
+E_LIST = []
+SHAPES = []
+EXPECTED = []
+MODES = []
+PERSISTENT_MODES = set()
+MODE_DEFAULT_MULT = {}
+
+DEFAULT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "tune_w16a16_hipc_layout_cfg.yml")
+DEFAULT_CASES_PATH = "masked_cases.yml"
+CASES_KEYS = ("e_list", "shapes", "expected")
+CONFIG_DEFAULTS = {
+    "modes": [2000, 2001, 2002],
+    "persistent_modes": [],
+    "mode_default_mult": {},
+    "cases": DEFAULT_CASES_PATH,
+    "gpu": 3,
+    "m": 2048,
+    "warmup": 8,
+    "iters": 40,
+    "repeats": 3,
+    "out": "w16a16_bf16_masked_hipc_layout_sweep_stable.csv",
+    "resume": False,
+    "emit_config": False,
+    "emit_only": False,
+    "arch": "gfx92a",
+    "config_root": None,
+}
+ARCH_CHOICES = ("gfx936", "gfx938", "gfx92a")
+
+torch = None
+triton = None
+m_grouped_bf16_gemm_nt_masked = None
+pack_bf16_masked_weight = None
+
+
+def import_runtime_deps() -> None:
+    global torch
+    global triton
+    global m_grouped_bf16_gemm_nt_masked
+    global pack_bf16_masked_weight
+
+    import torch as torch_module
+    import triton as triton_module
+
+    from deepgemm import (
+        m_grouped_bf16_gemm_nt_masked as masked_bf16_op,
+        pack_bf16_masked_weight as bf16_pack,
+    )
+
+    torch = torch_module
+    triton = triton_module
+    m_grouped_bf16_gemm_nt_masked = masked_bf16_op
+    pack_bf16_masked_weight = bf16_pack
+
+
+def resolve_path(value, base_dir):
+    if value is None:
+        return None
+    if os.path.isabs(value):
+        return value
+    return os.path.normpath(os.path.join(base_dir, value))
+
+
+def _load_yaml_mapping(path: str, label: str):
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{label} file not found: {path}")
+    with open(path) as file:
+        raw = yaml.safe_load(file) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} file must be a YAML mapping, got {type(raw).__name__}")
+    return raw
+
+
+def _require_keys(raw: dict, keys, label: str):
+    missing = [key for key in keys if key not in raw]
+    if missing:
+        raise ValueError(f"{label} file missing required keys: {missing}")
+    unknown = set(raw) - set(keys)
+    if unknown:
+        raise ValueError(f"unknown keys in {label} file: {sorted(unknown)}")
+
+
+def load_cases(cases_path: str):
+    raw = _load_yaml_mapping(cases_path, "cases")
+    _require_keys(raw, CASES_KEYS, "cases")
+    return raw
+
+
+def load_config(config_path: str):
+    raw = _load_yaml_mapping(config_path, "config")
+    unknown = set(raw) - set(CONFIG_DEFAULTS)
+    if unknown:
+        raise ValueError(f"unknown keys in config: {sorted(unknown)}")
+
+    merged = {**CONFIG_DEFAULTS, **raw}
+
+    if merged["arch"] not in ARCH_CHOICES:
+        raise ValueError(f"arch must be one of {ARCH_CHOICES}, got {merged['arch']!r}")
+
+    base_dir = os.path.dirname(os.path.abspath(config_path))
+    merged["out"] = resolve_path(merged["out"], base_dir)
+    merged["config_root"] = resolve_path(merged["config_root"], base_dir) or base_dir
+    merged["cases"] = resolve_path(merged["cases"], base_dir)
+
+    cases_data = load_cases(merged["cases"])
+
+    global E_LIST, SHAPES, EXPECTED, MODES, PERSISTENT_MODES, MODE_DEFAULT_MULT
+    MODES = [int(x) for x in merged["modes"]]
+    PERSISTENT_MODES = {int(x) for x in merged["persistent_modes"]}
+    MODE_DEFAULT_MULT = {int(k): int(v) for k, v in merged["mode_default_mult"].items()}
+    E_LIST = [int(x) for x in cases_data["e_list"]]
+    SHAPES = [(int(pair[0]), int(pair[1])) for pair in cases_data["shapes"]]
+    EXPECTED = [int(x) for x in cases_data["expected"]]
+
+    class Config:
+        pass
+
+    cfg = Config()
+    for key, value in merged.items():
+        setattr(cfg, key, value)
+    cfg.config_path = os.path.abspath(config_path)
+    return cfg
+
+
+def gpu_use(device: int):
+    try:
+        output = subprocess.check_output(
+            ["/opt/dtk/bin/rocm-smi", "--showuse"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+    prefix = f"HCU[{device}]"
+    for line in output.splitlines():
+        if prefix in line and "HCU use" in line:
+            try:
+                return float(line.rsplit(":", 1)[1].strip())
+            except ValueError:
+                return None
+    return None
+
+
+def wait_gpu_idle(device: int, timeout_s: int = 600) -> None:
+    start = time.time()
+    while True:
+        use = gpu_use(device)
+        if use == 0.0:
+            return
+        if time.time() - start > timeout_s:
+            raise TimeoutError(f"GPU {device} did not become idle, last use={use}")
+        print(f"[wait] GPU{device} use={use}, sleep 5s", flush=True)
+        time.sleep(5)
+
+
+def alloc_case(e: int, m: int, n: int, k: int):
+    torch.manual_seed(1)
+    a = torch.randn((e, m, k), device="cuda", dtype=torch.bfloat16).contiguous()
+    weight = torch.randn((e, n, k), device="cuda", dtype=torch.bfloat16)
+    packed_w = pack_bf16_masked_weight(weight)
+    out = torch.zeros((e, m, n), device="cuda", dtype=torch.bfloat16)
+    return a, packed_w, out
+
+
+def run_once(
+    tensors,
+    e: int,
+    n: int,
+    k: int,
+    expected: int,
+    mode: int,
+    warmup: int,
+    iters: int,
+):
+    a, packed_w, out = tensors
+    masked_m = torch.full((e,), expected, device="cuda", dtype=torch.int32)
+    m_grouped_bf16_gemm_nt_masked(
+        a,
+        packed_w,
+        out,
+        masked_m,
+        expected,
+    )
+    torch.cuda.synchronize()
+    for _ in range(warmup):
+        m_grouped_bf16_gemm_nt_masked(
+            a,
+            packed_w,
+            out,
+            masked_m,
+            expected,
+        )
+    torch.cuda.synchronize()
+    cost_us = triton.testing.do_bench(
+        lambda: m_grouped_bf16_gemm_nt_masked(
+            a,
+            packed_w,
+            out,
+            masked_m,
+            expected,
+        ),
+        warmup=warmup,
+        rep=iters,
+        quantiles=None,
+        return_mode="mean",
+    ) * 1000
+    valid_m = e * expected
+    # bf16 activation: 2 bytes, bf16 weight: 2 bytes, bf16 output: 2 bytes
+    data_bytes = valid_m * k * a.element_size() + e * n * k * packed_w.element_size() + valid_m * n * out.element_size()
+    bandwidth = data_bytes / (cost_us / 1e6) / 1e9
+    return cost_us, bandwidth
+
+
+def config_for_mode(mode: int):
+    config = {"MODE": int(mode)}
+    if mode in PERSISTENT_MODES:
+        config["PERSISTENT_MULTIPLIER"] = MODE_DEFAULT_MULT[mode]
+    return config
+
+
+def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
+    best_by_case = {}
+    with open(csv_path, newline="") as file:
+        for row in csv.DictReader(file):
+            try:
+                key = (
+                    int(row["E"]),
+                    int(row["N"]),
+                    int(row["K"]),
+                    int(row["expected_m"]),
+                )
+                mode = int(row["mode"])
+                median_cost = float(row["median_cost_us"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if median_cost == float("inf"):
+                continue
+            previous = best_by_case.get(key)
+            if previous is None or median_cost < previous[0]:
+                best_by_case[key] = (median_cost, mode)
+
+    configs_by_file = {}
+    for (e, n, k, expected), (_, mode) in best_by_case.items():
+        path = os.path.join(
+            config_root,
+            arch,
+            "bf16_masked",
+            f"DEEPGEMM_W16A16_BF16_MASKED_E{e}_N{n}_K{k}.json",
+        )
+        configs_by_file.setdefault(path, {})[str(expected)] = config_for_mode(mode)
+
+    for path, configs in sorted(configs_by_file.items()):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        ordered = {key: configs[key] for key in sorted(configs, key=lambda item: int(item))}
+        with open(path, "w") as file:
+            json.dump({"configs": ordered}, file, indent=4)
+            file.write("\n")
+        print(f"WRITE {path}", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--config",
+        default=DEFAULT_CONFIG_PATH,
+        help=f"YAML config path (default: {DEFAULT_CONFIG_PATH})",
+    )
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    print(f"CONFIG {cfg.config_path}", flush=True)
+    print(f"  cases={cfg.cases}", flush=True)
+    print(
+        f"  gpu={cfg.gpu} m={cfg.m} warmup={cfg.warmup} iters={cfg.iters} repeats={cfg.repeats}",
+        flush=True,
+    )
+    print(f"  out={cfg.out}", flush=True)
+    print(f"  arch={cfg.arch} config_root={cfg.config_root}", flush=True)
+    print(
+        f"  resume={cfg.resume} emit_config={cfg.emit_config} emit_only={cfg.emit_only}",
+        flush=True,
+    )
+
+    if cfg.emit_only:
+        emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root)
+        return
+
+    import_runtime_deps()
+
+    fields = [
+        "E",
+        "N",
+        "K",
+        "expected_m",
+        "mode",
+        "repeat",
+        "cost_us",
+        "bandwidth",
+        "median_cost_us",
+        "median_bandwidth",
+        "best",
+    ]
+    completed = set()
+    if cfg.resume and os.path.exists(cfg.out):
+        with open(cfg.out, newline="") as file:
+            for row in csv.DictReader(file):
+                try:
+                    key = (
+                        int(row["E"]),
+                        int(row["N"]),
+                        int(row["K"]),
+                        int(row["expected_m"]),
+                    )
+                    completed.add(key)
+                except (KeyError, TypeError, ValueError):
+                    continue
+
+    file_mode = "a" if cfg.resume and os.path.exists(cfg.out) else "w"
+    os.makedirs(os.path.dirname(cfg.out) or ".", exist_ok=True)
+    with open(cfg.out, file_mode, newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        if file_mode == "w":
+            writer.writeheader()
+        for e in E_LIST:
+            for n, k in SHAPES:
+                wait_gpu_idle(cfg.gpu)
+                print(f"ALLOC E={e} N={n} K={k}", flush=True)
+                # HIPC layout modes (2000/2001/2002) share the same packed weight layout,
+                # so pack once with the first mode in the list.
+                tensors = alloc_case(e, cfg.m, n, k)
+                for expected in EXPECTED:
+                    if (e, n, k, expected) in completed:
+                        print(f"SKIP E={e} N={n} K={k} exp={expected}", flush=True)
+                        continue
+                    wait_gpu_idle(cfg.gpu)
+                    mode_runs = {}
+                    for mode in MODES:
+                        runs = []
+                        for repeat in range(cfg.repeats):
+                            wait_gpu_idle(cfg.gpu)
+                            try:
+                                cost_us, bandwidth = run_once(
+                                    tensors,
+                                    e,
+                                    n,
+                                    k,
+                                    expected,
+                                    mode,
+                                    cfg.warmup,
+                                    cfg.iters,
+                                )
+                            except Exception:
+                                cost_us, bandwidth = float("inf"), 0.0
+                            runs.append((repeat, cost_us, bandwidth))
+                        finite_costs = [cost for _, cost, _ in runs if cost != float("inf")]
+                        median_cost = statistics.median(finite_costs) if finite_costs else float("inf")
+                        finite_bws = [bw for _, _, bw in runs if bw > 0.0]
+                        median_bw = statistics.median(finite_bws) if finite_bws else 0.0
+                        mode_runs[mode] = (runs, median_cost, median_bw)
+                    best_mode = min(MODES, key=lambda current: mode_runs[current][1])
+                    best_cost = mode_runs[best_mode][1]
+                    best_bw = mode_runs[best_mode][2]
+                    print(
+                        f"E={e:2d} N={n} K={k} exp={expected:4d} "
+                        f"best={best_mode:4d} median={best_cost:8.2f}us {best_bw:8.1f}GB/s",
+                        flush=True,
+                    )
+                    for mode, (runs, median_cost, median_bw) in mode_runs.items():
+                        for repeat, cost_us, bandwidth in runs:
+                            writer.writerow(
+                                {
+                                    "E": e,
+                                    "N": n,
+                                    "K": k,
+                                    "expected_m": expected,
+                                    "mode": mode,
+                                    "repeat": repeat,
+                                    "cost_us": cost_us,
+                                    "bandwidth": bandwidth,
+                                    "median_cost_us": median_cost,
+                                    "median_bandwidth": median_bw,
+                                    "best": int(mode == best_mode),
+                                }
+                            )
+                    file.flush()
+                del tensors
+                torch.cuda.empty_cache()
+    print(f"DONE {cfg.out}", flush=True)
+    if cfg.emit_config:
+        emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root)
+
+
+if __name__ == "__main__":
+    main()

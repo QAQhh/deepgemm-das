@@ -14,14 +14,15 @@ namespace deepgemm{
         int64_t cu_s,
         bool block_wise,
         bool b_overlap,
-        const c10::optional<torch::Tensor> &signal)
+        const c10::optional<torch::Tensor> &signal,
+        int64_t mode)
     {
         // DEEP_GEMM::FP8_GROUP_GEMM::MASKED::masked_fp8_gemm(
         //     matrix_a, matrix_b, matri_a_scale, matrixb_scale, actual_tokens, matrix_c,
-        //     max_tokens, experts, cu_s, block_wise, b_overlap, signal);
+        //     max_tokens, experts, cu_s, block_wise, b_overlap, signal, mode);
     deepgemm::masked_fp8_gemm(
         matrix_a, matrix_b, matri_a_scale, matrixb_scale, actual_tokens, matrix_c,
-        max_tokens, experts, cu_s, block_wise, b_overlap, signal);
+        max_tokens, experts, cu_s, block_wise, b_overlap, signal, mode);
     return matrix_c;
     }
 
@@ -37,14 +38,15 @@ namespace deepgemm{
         int64_t experts,
         int64_t cu_s,
         bool b_overlap,
-        const c10::optional<torch::Tensor> &signal)
+        const c10::optional<torch::Tensor> &signal,
+        int64_t mode)
     {
         // DEEP_GEMM::FP8_GROUP_GEMM::MASKED::masked_fp8_gemm_tensor_wise(
         //     matrix_a, matrix_b, matri_a_scale, matrixb_scale, actual_tokens, matrix_c,
-        //     max_tokens, experts, cu_s, b_overlap, signal);
+        //     max_tokens, experts, cu_s, b_overlap, signal, mode);
         deepgemm::masked_fp8_gemm_tensor_wise(
             matrix_a, matrix_b, matri_a_scale, matrixb_scale, actual_tokens, matrix_c,
-            max_tokens, experts, cu_s, b_overlap, signal);
+            max_tokens, experts, cu_s, b_overlap, signal, mode);
     return matrix_c;
     }
 }
@@ -66,7 +68,8 @@ TORCH_LIBRARY_FRAGMENT(deep_gemm, m)
       "int cu_s, "
       "bool block_wise, "
       "bool b_overlap, "
-      "Tensor? signal"
+      "Tensor? signal, "
+      "int mode"
       ") -> (Tensor)");
   m.impl("low_latency_grouped_gemm", torch::kCUDA, &deepgemm::group_gemm_fp8_masked);
 
@@ -83,7 +86,8 @@ TORCH_LIBRARY_FRAGMENT(deep_gemm, m)
       "int cu_s, "
       "bool block_wise, "
       "bool b_overlap, "
-      "Tensor? signal"
+      "Tensor? signal, "
+      "int mode"
       ") -> (Tensor)");
   m.impl("m_grouped_w8a8_gemm_nt_masked_gfx936", torch::kCUDA, &deepgemm::group_gemm_fp8_masked);
 
@@ -99,7 +103,8 @@ TORCH_LIBRARY_FRAGMENT(deep_gemm, m)
       "int experts, "
       "int cu_s, "
       "bool b_overlap, "
-      "Tensor? signal"
+      "Tensor? signal, "
+      "int mode"
       ") -> (Tensor)");
   m.impl("low_latency_grouped_gemm_tensor_wise", torch::kCUDA, &deepgemm::group_gemm_fp8_masked_tensor_wise);
 }

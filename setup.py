@@ -27,7 +27,6 @@ GFX936_GFX938_SHARED_SOURCES = [
     './csrc/arch/gfx936_gfx938_shared/low_latency_grouped_gemm.cu',
     './csrc/arch/gfx936_gfx938_shared/m_grouped_fp8_gemm_nt_maksed_low_latency.cu',
     './csrc/arch/gfx936_gfx938_shared/m_grouped_bf16_gemm_nt_masked.cu',
-    './csrc/arch/gfx936_gfx938_shared/m_grouped_bf16_gemm_nt_masked_hipc.cu',
     './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a16_nt_masked.cu',
     './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_contiguous_hipc.cu',
     './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked.cu',
@@ -829,7 +828,9 @@ setup(
             "hsa/*/*/*/*",
             "hsa/*/*/*/*/*",
             "configs/*.json",
+            "configs/*/*.json",
             "configs/*/*/*.json",
+            "configs/*/*/*/*.json",
         ]
     },
     ext_modules=get_extensions(),
