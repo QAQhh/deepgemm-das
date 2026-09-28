@@ -161,7 +161,7 @@ static void launch_w8a16_linear(
                                 dim3 grid(ceil_div(M, 16),
                                           ceil_div(N, NPerWarp * NUM_N_WARPS));
                                 dim3 block(NUM_K_WARPS * 64, NUM_N_WARPS);
-                                int lds_size = smem_bytes(NUM_K_WARPS, NPerWarp, NUM_N_WARPS, MIN(16, M));
+                                int lds_size = bm16_smem_bytes<Element>(NUM_K_WARPS, NPerWarp, NUM_N_WARPS, MIN(16, M), KPerWarp);
                                 hipLaunchKernelGGL((gemm_w8a16_int8_kernel<Element, Scale, MARLIN_LAYOUT, NUM_K_WARPS, NPerWarp, KPerWarp, NUM_N_WARPS>),
                                                    dim3(grid), dim3(block), lds_size, stream,
                                                    out_ptr, a_ptr, b_ptr, s_ptr,

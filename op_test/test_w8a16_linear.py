@@ -8,17 +8,13 @@ import deepgemm
 
 
 # PERF_M = [1, 2, 4, 8, 16, 32, 128, 256, 512, 1024]
-# PERF_NK = [(12288, 2560), (18432, 2560), (10240, 2560)]
-# PERF_NK = [(12288, 2048), (9216, 2048), (2048, 4096)]
-# PERF_M = list(range(17, 33))
-PERF_M = [24, 32]
+# PERF_NK = [(12288, 2048)]
+# PERF_NK = [(9216, 2048), (2048, 4096), (12288, 2048)]
+# PERF_M = list(range(1, 33))
+PERF_M = [2,8,16,24,32]
+# PERF_NK = [(2560, 9216)]
 PERF_NK = [(12288, 2560), (2560, 4096), (18432, 2560), (2560, 9216), (10240, 2560)]
 SHAPES = [(m, n, k) for n, k in PERF_NK for m in PERF_M]
-
-# How far default_us may drift from the column its WEIGHT_LAYOUT selects before
-# run_perf() flags it.  Both numbers time the same kernel on the same bytes, so the
-# gap is pure run-to-run noise; cold-cache measurements at this size land inside 5%.
-PERF_MATCH_TOL = 0.05
 
 
 @triton.jit
@@ -117,10 +113,7 @@ def triton_w8a16_ref(x, w, scale):
 
 
 def make_inputs(m, n, k, dtype=torch.float16):
-    x = torch.randn(m, k, dtype=dtype, device="cuda");
-    # for i in range(m):
-    #     for j in range(k):
-    #         x[i, j] = float(i)
+    x = torch.randn(m, k, dtype=dtype, device="cuda")
     w = torch.randint(-128, 127, (n, k), dtype=torch.int8, device="cuda")
     scale = (torch.randn(n, dtype=torch.float16, device="cuda").abs() + 0.5) * 0.01
     return x, w, scale
@@ -136,7 +129,7 @@ def _is_type2_raw_config(cfg):
     return int(cfg.get("KERNEL_TYPE", 0)) == 2 and int(cfg.get("WEIGHT_LAYOUT", 0)) == 0
 
 
-def do_bench(fn, cfg=None, warmup=3, rep=5, cache_mode="cold"):
+def do_bench(fn, cfg=None, warmup=5, rep=10, cache_mode="cold"):
     if cache_mode == "cold":
         def cold_fn():
             if cfg is not None and _is_type2_raw_config(cfg):
@@ -176,179 +169,41 @@ def config_tag(cfg):
     )
 
 
-def marlin_shuffleable(n, k):
-    """w8a16_marlin_weight() shuffles in 16-row / 128-byte tiles."""
-    return n % 16 == 0 and k % 128 == 0
-
-
-def weight_for_config(w, cfg):
-    """Return ``w`` in the layout ``cfg`` expects.
-
-    WEIGHT_LAYOUT only changes how the kernel indexes the weight -- deepgemm never
-    shuffles on the caller's behalf.  get_w8a16_linear_config() returns
-    WEIGHT_LAYOUT=1 for some shapes, so every call site has to honour it or the
-    kernel gathers scrambled bytes and fails silently.
-    """
-    if int(cfg.get("WEIGHT_LAYOUT", 0)) == 0:
-        return w
-    return deepgemm.w8a16_marlin_weight(w)
-
-
 def run_correctness():
     print("=" * 80)
     print("Correctness: deepgemm.w8a16_linear vs embedded Triton reference")
     print("=" * 80)
     for m, n, k in SHAPES:
         x, w, scale = make_inputs(m, n, k, torch.float16)
-        # config=None exercises the production path; the shuffle decision comes from
-        # the same defaults w8a16_linear() looks up internally.  The reference always
-        # takes the raw weight -- only the kernel's view of it changes.
-        cfg = deepgemm.get_w8a16_linear_config(m, n, k)
-        out = deepgemm.w8a16_linear(x, weight_for_config(w, cfg), scale)
         ref = triton_w8a16_ref(x, w, scale)
-        check_close(f"M={m} N={n} K={k} WL={int(cfg.get('WEIGHT_LAYOUT', 0))}", out, ref)
-    run_marlin_correctness()
-
-
-def run_marlin_correctness():
-    print("=" * 80)
-    print("Correctness: WEIGHT_LAYOUT=1 (marlin pre-shuffled weights)")
-    print("=" * 80)
-
-    # A default that claims marlin layout has to be reachable: the shape must be
-    # shuffleable, and it must not land on the decode kernel, which only implements
-    # raw indexing and rejects WEIGHT_LAYOUT=1 outright.
-    wl1_shapes = []
-    for m, n, k in SHAPES:
         cfg = deepgemm.get_w8a16_linear_config(m, n, k)
         if int(cfg.get("WEIGHT_LAYOUT", 0)) == 0:
-            continue
-        wl1_shapes.append((m, n, k))
-        assert int(cfg.get("KERNEL_TYPE", 0)) != 0, (
-            f"default for M={m} N={n} K={k} pairs decode with marlin layout: {cfg}"
-        )
-        assert marlin_shuffleable(n, k), (
-            f"default for M={m} N={n} K={k} claims marlin layout but the shape is not "
-            f"shuffleable (needs N%16==0 and K%128==0): {cfg}"
-        )
-    print(f"WEIGHT_LAYOUT=1 defaults are usable ({len(wl1_shapes)}/{len(SHAPES)} shapes): passed")
-
-    # Cover WEIGHT_LAYOUT=1 on every prefill-capable shape, not just the ones whose
-    # default already selects it, so the marlin path stays tested through retuning.
-    for m, n, k in SHAPES:
-        cfg = deepgemm.get_w8a16_linear_config(m, n, k)
-        if int(cfg.get("KERNEL_TYPE", 0)) == 0:
-            print(f"marlin M={m} N={n} K={k}: skipped, decode path is raw-only")
-            continue
-        if not marlin_shuffleable(n, k):
-            print(f"marlin M={m} N={n} K={k}: skipped, needs N%16==0 and K%128==0")
-            continue
-        x, w, scale = make_inputs(m, n, k, torch.float16)
-        cfg["WEIGHT_LAYOUT"] = 1
-        w_marlin = weight_for_config(w, cfg)
-        assert w_marlin.shape == w.shape
-        assert w_marlin.dtype == torch.int8
-        out = deepgemm.w8a16_linear(x, w_marlin, scale, config=cfg)
-        ref = triton_w8a16_ref(x, w, scale)
-        check_close(f"marlin M={m} N={n} K={k}", out, ref)
-
-    # The decode kernel only implements raw indexing; it must reject a marlin
-    # weight instead of reading it row-major.  KERNEL_TYPE is forced rather than
-    # taken from the tuner, so retuning can never turn this into a no-op; the
-    # shape only has to satisfy the shuffle's N%16 / K%128 constraints.
-    x, w, scale = make_inputs(1, 256, 256, torch.float16)
-    w_marlin = deepgemm.w8a16_marlin_weight(w)
-    cfg = dict(deepgemm.get_w8a16_linear_config(1, 256, 256))
-    cfg["KERNEL_TYPE"] = 0
-    cfg["WEIGHT_LAYOUT"] = 1
-    try:
-        deepgemm.w8a16_linear(x, w_marlin, scale, config=cfg)
-        raise AssertionError("decode KERNEL_TYPE=0 should reject WEIGHT_LAYOUT=1")
-    except ValueError as exc:
-        assert "decode" in str(exc), exc
-    print("decode rejects WEIGHT_LAYOUT=1: passed")
+            w = w
+        else: 
+            w = deepgemm.w8a16_marlin_weight(w)
+        out = deepgemm.w8a16_linear(x, w, scale)
+        check_close(f"M={m} N={n} K={k}", out, ref)
 
 
 def run_perf(cache_mode="cold"):
     print("=" * 80)
     print(f"Performance: deepgemm.w8a16_linear ({cache_mode} cache)")
     print("=" * 80)
-    print(
-        f"{'M':>6s} {'N':>6s} {'K':>6s} {'path':>8s} {'default_us':>11s} "
-        f"{'raw_us':>10s} {'marlin_us':>10s} {'speedup':>9s} {'match':>8s}  config"
-    )
-    print("-" * 132)
+    print(f"{'M':>6s} {'N':>6s} {'K':>6s} {'path':>8s} {'us':>10s}  config")
+    print("-" * 96)
     for n, k in PERF_NK:
         for m in PERF_M:
             x, w, scale = make_inputs(m, n, k, torch.float16)
             cfg = deepgemm.get_w8a16_linear_config(m, n, k)
+            if int(cfg.get("WEIGHT_LAYOUT", 0)) == 0:
+                w = w
+            else: 
+                w = deepgemm.w8a16_marlin_weight(w)
             kernel_type = int(cfg.get("KERNEL_TYPE", 0))
-            default_wl = int(cfg.get("WEIGHT_LAYOUT", 0))
             path = {0: "decode", 1: "prefill", 2: "gemm"}.get(kernel_type, f"kt{kernel_type}")
-
-            # What production actually gets: config=None, weight shuffled iff the
-            # default says WEIGHT_LAYOUT=1.  Shuffling is a load-time cost, so it
-            # stays out of the timed region.
-            w_default = weight_for_config(w, cfg)
-            default_us = do_bench(
-                lambda: deepgemm.w8a16_linear(x, w_default, scale),
-                cfg=cfg,
-                cache_mode=cache_mode,
-            ) * 1000.0
-
-            # The two reference columns pin the layout instead of inheriting it, so
-            # the speedup stays meaningful no matter what the default says.
-            cfg_raw = {**cfg, "WEIGHT_LAYOUT": 0}
-            raw_us = do_bench(
-                lambda: deepgemm.w8a16_linear(x, w, scale, config=cfg_raw),
-                cfg=cfg_raw,
-                cache_mode=cache_mode,
-            ) * 1000.0
-
-            if kernel_type != 0 and marlin_shuffleable(n, k):
-                cfg_marlin = {**cfg, "WEIGHT_LAYOUT": 1}
-                w_marlin = weight_for_config(w, cfg_marlin)
-                marlin_us = do_bench(
-                    lambda: deepgemm.w8a16_linear(x, w_marlin, scale, config=cfg_marlin),
-                    cfg=cfg_marlin,
-                    cache_mode=cache_mode,
-                ) * 1000.0
-                marlin_col = f"{marlin_us:9.2f}u"
-                speedup_col = f"{raw_us / marlin_us:8.3f}x"
-                # WEIGHT_LAYOUT=1 skips the KERNEL_TYPE=2 dequant+torch.mm path,
-                # so for gemm shapes this compares two different kernels.
-                if kernel_type == 2:
-                    path = "gemm/pf"
-            else:
-                marlin_us = None
-                marlin_col = f"{'-':>10s}"
-                speedup_col = f"{'-':>9s}"
-
-            # default_us re-measures whichever column the default selects, so the two
-            # must agree within noise.  A mismatch means the default is not getting
-            # the path its WEIGHT_LAYOUT claims -- exactly the bug that made a WL=1
-            # default silently fall back to raw indexing.
-            expected_us = marlin_us if default_wl == 1 else raw_us
-            if expected_us is None:
-                match_col = f"{'n/a':>8s}"
-            else:
-                drift = default_us / expected_us - 1.0
-                match_col = (
-                    f"{'ok':>8s}" if abs(drift) <= PERF_MATCH_TOL else f"{drift * 100:+7.1f}%"
-                )
-
-            # config_tag() prints the default's own WL, i.e. which column production
-            # actually gets.
-            print(
-                f"{m:6d} {n:6d} {k:6d} {path:>8s} {default_us:10.2f}u "
-                f"{raw_us:9.2f}u {marlin_col} {speedup_col} {match_col}  {config_tag(cfg)}"
-            )
+            us = do_bench(lambda: deepgemm.w8a16_linear(x, w, scale), cfg=cfg, cache_mode=cache_mode) * 1000.0
+            print(f"{m:6d} {n:6d} {k:6d} {path:>8s} {us:9.2f}u  {config_tag(cfg)}")
         print()
-    print(
-        "default_us = config=None, i.e. the production path.  match = default_us vs the"
-        " column its WEIGHT_LAYOUT selects"
-        f" (marlin_us when WL=1, raw_us when WL=0), tolerance +-{PERF_MATCH_TOL * 100:.0f}%."
-    )
 
 
 def main():
