@@ -475,3 +475,65 @@ def tf32_hc_pernorm_gemm(
 
 当前版本保留部分旧接口名称，用于兼容已有框架侧调用；兼容入口集中在 `legacy_compat.py`，不作为新代码推荐用法。新代码建议使用本文档中的统一 GEMM 接口和 `marlin_*_weight` 权重重排接口。旧接口名称仅作兼容保留，后续版本会逐步移除，新增调用不要继续依赖旧名称。
 
+## 分页 Attention 接口（gfx936/gfx938）
+
+### `paged_mqa_logits`
+
+来源：`op_test/test_paged_mqa_logits.py`
+
+Dense decode 分页 MQA logits，计算各 head 的 QK 点积，经 ReLU 后按 weights 加权求和；不包含 softmax 或 value 聚合。
+
+```python
+def paged_mqa_logits(
+    q: torch.Tensor,                   # [B, R, H, 128]
+    fused_kv_cache: torch.Tensor,      # [P, S, 1, 128] 或量化布局 [P, S, 1, 132]
+    weights: torch.Tensor,             # [B*R, H] float32
+    context_lens: torch.Tensor,        # [B] int32
+    block_table: torch.Tensor,         # [B, T] int32
+    max_model_len: int,
+    *,
+    out: Optional[torch.Tensor] = None,
+    clean_logits: bool = True,
+) -> torch.Tensor:
+```
+
+参数：
+
+- `B` 为 batch，`R` 为 NextN，`H` 为 head 数；`P` 为物理页数，`S` 为每页 token 数（`BLOCK_KV`），`T` 为每个请求的页表长度。
+- `fused_kv_cache`：BF16/FP16 直接存储 KV；FP8 用 uint8 存储 E4M3FN bytes，INT8 用 int8 存储。
+  量化 cache 每页先存 `S*128` 个 KV bytes，再存 `S` 个 FP32 scale，而非逐 token 交错存储。
+- `context_lens` 包含本次 `R` 个 decode token。须满足 `R <= context_lens[b] <= min(max_model_len, T*S)`。
+- `block_table` 将逻辑页映射到物理页，所用页号须位于 `[0, P)`。
+- `max_model_len` 为正 int32 输出列数；不要求为未使用的输出 tail 分配 KV 页。
+- `out` 可选，须为连续 FP32 `[B*R, max_model_len]`，且不与输入共享 storage。
+- `clean_logits=True` 将 causal mask 和 tail 填为 `-inf`；`False` 时非有效区不保证清理。
+
+支持组合（`D=128`，`B>0`，`B*R<=65535`）：
+
+| Q / KV dtype | R | H | S |
+| --- | --- | --- | --- |
+| E4M3FN / packed E4M3FN、BF16 / packed E4M3FN | 1/2 | 8/16/32/64 | 4/8/16/32/64 |
+| BF16 / BF16、FP16 / FP16、INT8 / packed INT8 | 1–5 | 8/16/32/64 | 4/8/16/32/64 |
+| E4M3FN / packed E4M3FN | 1/2/4 | 32/64 | 1/64 |
+
+输入须在同一 GPU 且不参与 autograd；Q、weights、context_lens 连续，cache 页内和页表行内连续，
+`cache.stride(0)`（按元素计）须为 4 的倍数。E4M3FN Q 与 packed FP8 cache 的存储地址须 4-byte 对齐。
+`S=1` 或 FP8 `R=4` 时，cache 和页表须完全连续，且 `P*S*132<=INT_MAX`。
+返回 FP32 `[B*R, max_model_len]`，未传 `out` 时输出可能带行间 padding。
+
+计算语义（`k[b,t]` 为经页表寻址并按实际存储 scale 反量化后的 KV）：
+
+```text
+logits[b*R+r, t] = sum_h(weights[b*R+r, h] * max(dot(q[b,r,h], k[b,t]), 0))
+有效位置：0 <= t < context_lens[b] - R + r + 1
+其余位置：-inf（clean_logits=True）
+```
+
+调用示例：
+
+```python
+logits = deepgemm.paged_mqa_logits(
+    q, fused_kv_cache, weights, context_lens, block_table,
+    max_model_len=111000, clean_logits=True,
+)
+```
