@@ -202,10 +202,149 @@ namespace deepgemm
             valid_rows_in_tile = valid_rows_in_tile <= 0 ? 0 : (valid_rows_in_tile >= BLOCK_M ? BLOCK_M : valid_rows_in_tile);
             constexpr int32_t active_m_subtiles = ACTIVE_M_SUBTILES;
 
-            v_type rA[PIPE_STAGE][M_SUBTILES];
-            v_type rB[PIPE_STAGE][N_REPEAT];
+            static_assert(PIPE_STAGE == 2, "scalarized double buffer assumes PIPE_STAGE == 2");
+            static_assert((K_ITERS % 2) == 0, "supported low-latency K values use an even number of K tiles");
+
+            v_type rA0_m0;
+            v_type rA0_m1;
+            v_type rA0_m2;
+            v_type rA0_m3;
+            v_type rA1_m0;
+            v_type rA1_m1;
+            v_type rA1_m2;
+            v_type rA1_m3;
+            v_type rB0_n0;
+            v_type rB0_n1;
+            v_type rB0_n2;
+            v_type rB0_n3;
+            v_type rB1_n0;
+            v_type rB1_n1;
+            v_type rB1_n2;
+            v_type rB1_n3;
             vec<Acc_Type, 4> rC[M_SUBTILES][N_REPEAT] = {0};
             float input_scale[M_SUBTILES];
+
+#define DG_A_REG(STAGE, MIDX) rA##STAGE##_m##MIDX
+#define DG_B_REG(STAGE, NIDX) rB##STAGE##_n##NIDX
+#if defined(__gfx938__)
+#define DG_LOAD_A_REG(STAGE, MIDX, KITER)                                                                                 \
+            do                                                                                                            \
+            {                                                                                                             \
+              if constexpr (active_m_subtiles > (MIDX))                                                                   \
+              {                                                                                                           \
+                constexpr int32_t m_const = (MIDX);                                                                       \
+                const int a_byte_offset = m_const * 16 * K + (KITER)*LD_M_ITERK_STRIDE + lane_offset_M_;                  \
+                DG_A_REG(STAGE, MIDX).int_arr[0] =                                                                        \
+                    buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);                                     \
+              }                                                                                                           \
+            } while (0)
+#define DG_LOAD_B_REG(STAGE, NIDX, KITER)                                                                                 \
+            do                                                                                                            \
+            {                                                                                                             \
+              if constexpr (N_REPEAT > (NIDX))                                                                            \
+              {                                                                                                           \
+                constexpr int32_t n_const = (NIDX);                                                                       \
+                const int b_byte_offset =                                                                                 \
+                    tile_n * LD_ELEMENTS_PER_BLOCK + warp_offset_N +                                                      \
+                    (KITER)*LD_N_ITERK_STRIDE + lane_offset_N +                                                           \
+                    n_const * NUM_WARPS * LD_ELEMENTS_PER_WARP;                                                           \
+                DG_B_REG(STAGE, NIDX).int_arr[0] =                                                                        \
+                    buffer_load_dwordx4_to_vgpr_i32(matrixB_resource, b_byte_offset);                                     \
+              }                                                                                                           \
+            } while (0)
+#else
+#define DG_LOAD_A_REG(STAGE, MIDX, KITER)                                                                                 \
+            do                                                                                                            \
+            {                                                                                                             \
+              if constexpr (active_m_subtiles > (MIDX))                                                                   \
+              {                                                                                                           \
+                constexpr int32_t m_const = (MIDX);                                                                       \
+                const vec<int32_t, 4> *addr_a_next =                                                                       \
+                    reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + m_const * 16 * K +                       \
+                                                              (KITER)*LD_M_ITERK_STRIDE + lane_offset_M_);                \
+                DG_A_REG(STAGE, MIDX).int_arr[0] = addr_a_next[0];                                                        \
+              }                                                                                                           \
+            } while (0)
+#define DG_LOAD_B_REG(STAGE, NIDX, KITER)                                                                                 \
+            do                                                                                                            \
+            {                                                                                                             \
+              if constexpr (N_REPEAT > (NIDX))                                                                            \
+              {                                                                                                           \
+                constexpr int32_t n_const = (NIDX);                                                                       \
+                const vec<int32_t, 4> *addr_b_next =                                                                       \
+                    reinterpret_cast<const vec<int32_t, 4> *>(cur_N_warp_base +                                           \
+                                                              (KITER)*LD_N_ITERK_STRIDE + lane_offset_N +                 \
+                                                              n_const * NUM_WARPS * LD_ELEMENTS_PER_WARP);                \
+                DG_B_REG(STAGE, NIDX).int_arr[0] = addr_b_next[0];                                                        \
+              }                                                                                                           \
+            } while (0)
+#endif
+#define DG_LOAD_STAGE_REG(STAGE, KITER)                                                                                   \
+            do                                                                                                            \
+            {                                                                                                             \
+              DG_LOAD_A_REG(STAGE, 0, KITER);                                                                             \
+              DG_LOAD_A_REG(STAGE, 1, KITER);                                                                             \
+              DG_LOAD_A_REG(STAGE, 2, KITER);                                                                             \
+              DG_LOAD_A_REG(STAGE, 3, KITER);                                                                             \
+              DG_LOAD_B_REG(STAGE, 0, KITER);                                                                             \
+              DG_LOAD_B_REG(STAGE, 1, KITER);                                                                             \
+              DG_LOAD_B_REG(STAGE, 2, KITER);                                                                             \
+              DG_LOAD_B_REG(STAGE, 3, KITER);                                                                             \
+            } while (0)
+#define DG_WAIT_PREV_STAGE_REG()                                                                                          \
+            do                                                                                                            \
+            {                                                                                                             \
+              constexpr int32_t VMEM_LOADS_PER_STAGE = active_m_subtiles + N_REPEAT;                                      \
+              if constexpr (VMEM_LOADS_PER_STAGE <= 3)                                                                    \
+                wait_vmcnt_3();                                                                                           \
+              else if constexpr (VMEM_LOADS_PER_STAGE == 4)                                                               \
+                wait_vmcnt_4();                                                                                           \
+              else if constexpr (VMEM_LOADS_PER_STAGE == 5)                                                               \
+                wait_vmcnt_5();                                                                                           \
+              else if constexpr (VMEM_LOADS_PER_STAGE == 6)                                                               \
+                wait_vmcnt_6();                                                                                           \
+              else if constexpr (VMEM_LOADS_PER_STAGE == 7)                                                               \
+                wait_vmcnt_7();                                                                                           \
+              else                                                                                                        \
+                wait_vmcnt_8();                                                                                           \
+            } while (0)
+#define DG_SHFL_A_REG(STAGE, MIDX)                                                                                        \
+            do                                                                                                            \
+            {                                                                                                             \
+              DG_A_REG(STAGE, MIDX).int_arr[0][0] = __shfl(DG_A_REG(STAGE, MIDX).int_arr[0][0], shfl_src_lane);          \
+              DG_A_REG(STAGE, MIDX).int_arr[0][1] = __shfl(DG_A_REG(STAGE, MIDX).int_arr[0][1], shfl_src_lane);          \
+              DG_A_REG(STAGE, MIDX).int_arr[0][2] = __shfl(DG_A_REG(STAGE, MIDX).int_arr[0][2], shfl_src_lane);          \
+              DG_A_REG(STAGE, MIDX).int_arr[0][3] = __shfl(DG_A_REG(STAGE, MIDX).int_arr[0][3], shfl_src_lane);          \
+            } while (0)
+#define DG_COMPUTE_MN_REG(STAGE, MIDX, NIDX)                                                                              \
+            do                                                                                                            \
+            {                                                                                                             \
+              if constexpr (active_m_subtiles > (MIDX) && N_REPEAT > (NIDX))                                              \
+              {                                                                                                           \
+                rC[MIDX][NIDX] = mmac_(DG_A_REG(STAGE, MIDX).int8_arr[0], DG_B_REG(STAGE, NIDX).int8_arr[0], rC[MIDX][NIDX]); \
+                rC[MIDX][NIDX] = mmac_(DG_A_REG(STAGE, MIDX).int8_arr[1], DG_B_REG(STAGE, NIDX).int8_arr[1], rC[MIDX][NIDX]); \
+              }                                                                                                           \
+            } while (0)
+#define DG_COMPUTE_M_REG(STAGE, MIDX)                                                                                     \
+            do                                                                                                            \
+            {                                                                                                             \
+              if constexpr (active_m_subtiles > (MIDX))                                                                   \
+              {                                                                                                           \
+                DG_SHFL_A_REG(STAGE, MIDX);                                                                               \
+                DG_COMPUTE_MN_REG(STAGE, MIDX, 0);                                                                        \
+                DG_COMPUTE_MN_REG(STAGE, MIDX, 1);                                                                        \
+                DG_COMPUTE_MN_REG(STAGE, MIDX, 2);                                                                        \
+                DG_COMPUTE_MN_REG(STAGE, MIDX, 3);                                                                        \
+              }                                                                                                           \
+            } while (0)
+#define DG_COMPUTE_STAGE_REG(STAGE)                                                                                       \
+            do                                                                                                            \
+            {                                                                                                             \
+              DG_COMPUTE_M_REG(STAGE, 0);                                                                                 \
+              DG_COMPUTE_M_REG(STAGE, 1);                                                                                 \
+              DG_COMPUTE_M_REG(STAGE, 2);                                                                                 \
+              DG_COMPUTE_M_REG(STAGE, 3);                                                                                 \
+            } while (0)
 
             // offset
             const int32_t warp_offset_M = 0;
@@ -247,140 +386,45 @@ namespace deepgemm
               }
             }
 
-// loop
+            DG_LOAD_STAGE_REG(0, 0);
 #pragma unroll
-            for (int k = 0; k < (PIPE_STAGE - 1); k++)
+            for (int k = 1; k < K_ITERS; ++k)
             {
-#pragma unroll
-              for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
+              if ((k & 1) != 0)
               {
-                if (m_loop < active_m_subtiles)
-                {
+                DG_LOAD_STAGE_REG(1, k);
 #if defined(__gfx938__)
-                  const int a_byte_offset = m_loop * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_;
-                  rA[k % PIPE_STAGE][m_loop].int_arr[0] =
-                      buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);
-#else
-                  const vec<int32_t, 4> *addr_a_next =
-                      reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + m_loop * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-                  rA[k % PIPE_STAGE][m_loop].int_arr[0] = addr_a_next[0];
+                DG_WAIT_PREV_STAGE_REG();
 #endif
-                }
+                __builtin_hcu_sched_barrier(0);
+                DG_COMPUTE_STAGE_REG(0);
               }
-#pragma unroll
-              for (int n = 0; n < N_REPEAT; ++n)
-              {
-#if defined(__gfx938__)
-                const int b_byte_offset =
-                    tile_n * LD_ELEMENTS_PER_BLOCK + warp_offset_N +
-                    k * LD_N_ITERK_STRIDE + lane_offset_N +
-                    n * NUM_WARPS * LD_ELEMENTS_PER_WARP;
-                rB[k % PIPE_STAGE][n].int_arr[0] =
-                    buffer_load_dwordx4_to_vgpr_i32(matrixB_resource, b_byte_offset);
-#else
-                const vec<int32_t, 4> *addr_b_next =
-                    reinterpret_cast<const vec<int32_t, 4> *>(cur_N_warp_base + k * LD_N_ITERK_STRIDE + lane_offset_N + n * NUM_WARPS * LD_ELEMENTS_PER_WARP);
-                rB[k % PIPE_STAGE][n].int_arr[0] = addr_b_next[0];
-#endif
-              }
-            }
-#pragma unroll
-            for (int k = (PIPE_STAGE - 1); k < K_ITERS; k++)
-            {
-#pragma unroll
-              for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
-              {
-                if (m_loop < active_m_subtiles)
-                {
-#if defined(__gfx938__)
-                  const int a_byte_offset = m_loop * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_;
-                  rA[k % PIPE_STAGE][m_loop].int_arr[0] =
-                      buffer_load_dwordx4_to_vgpr_i32(matrixA_resource, a_byte_offset);
-#else
-                  const vec<int32_t, 4> *addr_a_next =
-                      reinterpret_cast<const vec<int32_t, 4> *>(cur_M_warp_base + m_loop * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-                  rA[k % PIPE_STAGE][m_loop].int_arr[0] = addr_a_next[0];
-#endif
-                }
-              }
-#pragma unroll
-              for (int n = 0; n < N_REPEAT; ++n)
-              {
-#if defined(__gfx938__)
-                const int b_byte_offset =
-                    tile_n * LD_ELEMENTS_PER_BLOCK + warp_offset_N +
-                    k * LD_N_ITERK_STRIDE + lane_offset_N +
-                    n * NUM_WARPS * LD_ELEMENTS_PER_WARP;
-                rB[k % PIPE_STAGE][n].int_arr[0] =
-                    buffer_load_dwordx4_to_vgpr_i32(matrixB_resource, b_byte_offset);
-#else
-                const vec<int32_t, 4> *addr_b_next =
-                    reinterpret_cast<const vec<int32_t, 4> *>(cur_N_warp_base + k * LD_N_ITERK_STRIDE + lane_offset_N + n * NUM_WARPS * LD_ELEMENTS_PER_WARP);
-                rB[k % PIPE_STAGE][n].int_arr[0] = addr_b_next[0];
-#endif
-              }
-#if defined(__gfx938__)
-              constexpr int32_t VMEM_LOADS_PER_STAGE = active_m_subtiles + N_REPEAT;
-              if constexpr (VMEM_LOADS_PER_STAGE <= 3)
-                wait_vmcnt_3();
-              else if constexpr (VMEM_LOADS_PER_STAGE == 4)
-                wait_vmcnt_4();
-              else if constexpr (VMEM_LOADS_PER_STAGE == 5)
-                wait_vmcnt_5();
-              else if constexpr (VMEM_LOADS_PER_STAGE == 6)
-                wait_vmcnt_6();
-              else if constexpr (VMEM_LOADS_PER_STAGE == 7)
-                wait_vmcnt_7();
               else
-                wait_vmcnt_8();
-#endif
-              __builtin_hcu_sched_barrier(0);
-#pragma unroll
-              for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
               {
-                if (m_loop < active_m_subtiles)
-                {
-#pragma unroll
-                  for (int32_t r = 0; r < 4; ++r)
-                  {
-                    rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int_arr[0][r] = __shfl(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int_arr[0][r], shfl_src_lane);
-                  }
-#pragma unroll
-                  for (int n = 0; n < N_REPEAT; ++n)
-                  {
-                    rC[m_loop][n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int8_arr[0], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[0], rC[m_loop][n]);
-                    rC[m_loop][n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int8_arr[1], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[1], rC[m_loop][n]);
-                  }
-                }
-              }
-            }
-// epilogue
-#pragma unroll
-            for (int k = K_ITERS; k < K_ITERS + (PIPE_STAGE - 1); k++)
-            {
-
+                DG_LOAD_STAGE_REG(0, k);
 #if defined(__gfx938__)
-              wait_vmcnt_0();
+                DG_WAIT_PREV_STAGE_REG();
 #endif
-#pragma unroll
-              for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
-              {
-                if (m_loop < active_m_subtiles)
-                {
-#pragma unroll
-                  for (int32_t r = 0; r < 4; ++r)
-                  {
-                    rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int_arr[0][r] = __shfl(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int_arr[0][r], shfl_src_lane);
-                  }
-#pragma unroll
-                  for (int n = 0; n < N_REPEAT; ++n)
-                  {
-                    rC[m_loop][n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int8_arr[0], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[0], rC[m_loop][n]);
-                    rC[m_loop][n] = mmac_(rA[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][m_loop].int8_arr[1], rB[(k - (PIPE_STAGE - 1)) % PIPE_STAGE][n].int8_arr[1], rC[m_loop][n]);
-                  }
-                }
+                __builtin_hcu_sched_barrier(0);
+                DG_COMPUTE_STAGE_REG(1);
               }
             }
+#if defined(__gfx938__)
+            wait_vmcnt_0();
+#endif
+            __builtin_hcu_sched_barrier(0);
+            DG_COMPUTE_STAGE_REG(1);
+
+#undef DG_COMPUTE_STAGE_REG
+#undef DG_COMPUTE_M_REG
+#undef DG_COMPUTE_MN_REG
+#undef DG_SHFL_A_REG
+#undef DG_WAIT_PREV_STAGE_REG
+#undef DG_LOAD_STAGE_REG
+#undef DG_LOAD_B_REG
+#undef DG_LOAD_A_REG
+#undef DG_B_REG
+#undef DG_A_REG
             // dequant
 #pragma unroll
             for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
