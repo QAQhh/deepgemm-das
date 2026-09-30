@@ -363,6 +363,11 @@ gemm_w8a16_int8_bm32_kernel(
                         a_vec_m[mm] = {};
                     }
                 }
+                #pragma unroll
+                for (int nn = 0; nn < NLoop; nn++) {
+                    const int n_idx = NSizePerWarp * nn + row_id;
+                    tb[nn] = load_w8a16_weight_vec<B_VEC, MARLIN_LAYOUT>(b, N, K, block_n + n_idx, k_cur);
+                }
             }
             #pragma unroll
             for (int nn = 0; nn < NLoop; nn++) {
