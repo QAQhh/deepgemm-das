@@ -20,6 +20,7 @@
 #include <torch/extension.h>
 
 #include "deepgemm_ops.hpp"
+#include "paged_mqa_logits/dispatch.h"
 
 #include <optional>
 #include <string>
@@ -98,6 +99,24 @@ void tf32_hc_pernorm_gemm(
     unsupported_unbuilt_op("tf32_hc_pernorm_gemm");
 }
 
+#ifndef DEEPGEMM_ENABLE_GFX936
+torch::Tensor paged_mqa_logits(
+    const torch::Tensor& q,
+    const torch::Tensor& fused_kv_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    int64_t max_model_len,
+    std::optional<torch::Tensor> out,
+    bool clean_logits,
+    const std::string& implementation,
+    int64_t kernel_id) {
+    (void)q; (void)fused_kv_cache; (void)weights; (void)context_lens; (void)block_table;
+    (void)max_model_len; (void)out; (void)clean_logits; (void)implementation; (void)kernel_id;
+    unsupported_unbuilt_op("paged_mqa_logits");
+}
+#endif
+
 namespace einsum {
 void einsum(
     const std::string& expr,
@@ -140,5 +159,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 #if !defined(DEEPGEMM_BUILD_ONLY_W8A16) && !defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
     TF32_HC_PERNORM_GEMM_PYBIND;
     EINSUM_PYBIND;
+    PAGED_MQA_LOGITS_PYBIND;
 #endif
 }

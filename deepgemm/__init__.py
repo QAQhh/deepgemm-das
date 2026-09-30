@@ -101,6 +101,7 @@ else:
     from .tf32_hc_pernorm_gemm import tf32_hc_pernorm_gemm
 
 from .legacy_compat import *
+from .paged_mqa_logits import paged_mqa_logits
 from .m_group_gemm import (
     grouped_gemm_w4a16_nt_masked_entry,
     grouped_gemm_wfp4a16_nt_masked_entry,

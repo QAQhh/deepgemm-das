@@ -231,3 +231,10 @@
         py::arg("expr"), py::arg("a"), py::arg("b"), \
         py::arg("d"), py::arg("c") = py::none(), \
         py::arg("recipe") = std::make_tuple(1, 128, 128));
+
+#define PAGED_MQA_LOGITS_PYBIND \
+    m.def("paged_mqa_logits", &deepgemm::paged_mqa_logits, "Dense paged MQA logits", \
+        py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"), \
+        py::arg("context_lens"), py::arg("block_table"), py::arg("max_model_len"), \
+        py::arg("out") = std::nullopt, py::arg("clean_logits") = true, \
+        py::arg("implementation") = "auto", py::arg("kernel_id") = -1);
