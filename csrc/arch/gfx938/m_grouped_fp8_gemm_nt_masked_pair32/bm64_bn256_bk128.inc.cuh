@@ -986,7 +986,7 @@ void launch(torch::Tensor a,
       size_n,
       size_k,
       n_tiles);
-  C10_HIP_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace w8a8_fp8_masked_bm64_bk128

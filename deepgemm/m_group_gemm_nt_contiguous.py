@@ -307,56 +307,14 @@ def m_grouped_fp8_gemm_nt_contiguous(
     input, a_scale = a
     b_qweight, b_scale = b
 
-    arch = _get_current_gfx_arch()
-    if arch == "gfx938":
-        torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
-            input,
-            b_qweight,
-            output,
-            a_scale.contiguous(),
-            b_scale.contiguous(),
-            m_indices.contiguous(),
-            1000
-        )
-        return output
-
-    if config is None:
-        block_m, block_n, n_loop_num = select_fp8_contig_hipc_config(
-            int(input.size(0)),
-            size_n=int(output.size(-1)),
-            size_k=int(input.size(-1)),
-            num_groups=int(b_qweight.size(0)),
-        )
-    else:
-        block_m = int(config.get("BLOCK_M", config.get("MODE", 128)))
-        block_n = int(config.get("BLOCK_N", 256))
-        n_loop_num = int(config.get("N_LOOP_NUM", 4))
-    if m_indices.dtype != torch.int32:
-        m_indices = m_indices.to(torch.int32)
-    if PRINT_SIZE_ENABLED:
-        print_contiguous_size(
-            "m_grouped_fp8_gemm_nt_contiguous",
-            input,
-            b_qweight,
-            output,
-            a_scale,
-            b_scale,
-            m_indices,
-            block_m,
-            block_m=block_m,
-            block_n=block_n,
-            n_loop_num=n_loop_num,
-        )
-    torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+    torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
         input,
         b_qweight,
         output,
         a_scale.contiguous(),
         b_scale.contiguous(),
         m_indices.contiguous(),
-        block_m,
-        block_n,
-        n_loop_num,
+        1000
     )
     return output
 

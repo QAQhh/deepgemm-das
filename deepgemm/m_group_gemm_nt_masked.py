@@ -279,29 +279,15 @@ def m_grouped_fp8_gemm_nt_masked(
     block_wise: bool = False,
     cu: Optional[int] = None,
 ) -> torch.Tensor:
-    from .m_group_gemm import m_grouped_fp8_gemm_nt_masked_pair32, m_grouped_fp8_gemm_nt_masked_ll
-    arch = _get_current_gfx_arch()
-    if arch == "gfx938":
-        return m_grouped_fp8_gemm_nt_masked_pair32(
-            a,
-            b,
-            d,
-            masked_m,
-            expected_m_per_group,
-            config=config
-        )
-    
-    return m_grouped_fp8_gemm_nt_masked_ll(
+    from .m_group_gemm import m_grouped_fp8_gemm_nt_masked_pair32
+        
+    return m_grouped_fp8_gemm_nt_masked_pair32(
         a,
         b,
         d,
         masked_m,
         expected_m_per_group,
-        enable_overlap=enable_overlap,
-        signal=signal,
-        config=config,
-        block_wise=block_wise,
-        cu=cu,
+        config=config
     )
 
 

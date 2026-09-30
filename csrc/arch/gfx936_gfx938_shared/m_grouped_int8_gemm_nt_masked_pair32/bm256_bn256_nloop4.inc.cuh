@@ -4,14 +4,10 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
+#include <c10/core/DeviceGuard.h>
 
 #include <cstdint>
 #include <cstdlib>
-
-// NOTE: This .cu source targets the ROCm/HCU backend via hipcc. The kernel
-// body relies on AMD/HCU-specific intrinsics (__builtin_hcu_*, __builtin_amdgcn_*)
-// and GCN inline assembly, so it must be compiled with hipcc (which accepts .cu
-// inputs) rather than nvcc.
 
 namespace m_grouped_int8_gemm_nt_masked_pair32_bm64_bn256_bk128 {
 
@@ -985,7 +981,7 @@ void run(torch::Tensor a,
       size_n,
       size_k,
       n_tiles);
-  C10_HIP_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace w8a8_int8_masked_bm64_bk128
