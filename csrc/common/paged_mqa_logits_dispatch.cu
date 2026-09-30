@@ -4,14 +4,18 @@
 #include "paged_mqa_logits/opus/paged_mqa_logits.h"
 #include "paged_mqa_logits/paged_mqa_logits.h"
 
+#include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <optional>
+#include <sstream>
 #include <string>
 
 namespace deepgemm {
@@ -60,6 +64,61 @@ Backend select_backend(const torch::Tensor& q,
 
     // Prefer OPUS for supported single-request shapes on either architecture.
     return !gfx936 || q.size(0) == 1 ? Backend::opus : Backend::native;
+}
+
+void print_debug_info(const torch::Tensor& q,
+                      const torch::Tensor& fused_kv_cache,
+                      const torch::Tensor& weights,
+                      const torch::Tensor& context_lens,
+                      const torch::Tensor& block_table,
+                      int64_t max_model_len,
+                      const std::optional<torch::Tensor>& out,
+                      bool clean_logits,
+                      const std::string& implementation,
+                      int64_t kernel_id,
+                      bool gfx936,
+                      Backend backend) {
+    hipStreamCaptureStatus capture_status{};
+    TORCH_CHECK(hipStreamIsCapturing(at::hip::getCurrentHIPStream(), &capture_status) == hipSuccess,
+                "paged_mqa_logits: cannot query HIP stream capture status");
+    const char* phase = capture_status == hipStreamCaptureStatusNone ? "eager" :
+                        capture_status == hipStreamCaptureStatusActive ? "capture" : "capture_invalidated";
+    std::ostringstream log;
+    log << "[paged_mqa_logits] arch=" << (gfx936 ? "gfx936" : "gfx938")
+        << " logical_device=" << static_cast<int>(q.get_device()) << " phase=" << phase << '\n'
+        << "  backend=" << (backend == Backend::opus ? "opus" : "native")
+        << " requested_implementation=" << implementation << " requested_kernel_id=" << kernel_id << '\n';
+    const auto print_tensor = [&log](const char* name, const torch::Tensor& tensor) {
+        log << "  " << name << ": shape=" << tensor.sizes() << " dtype=" << tensor.scalar_type()
+            << " stride=" << tensor.strides() << '\n';
+    };
+    print_tensor("q", q);
+    print_tensor("fused_kv_cache", fused_kv_cache);
+    print_tensor("weights", weights);
+    print_tensor("context_lens", context_lens);
+    print_tensor("block_table", block_table);
+    if (out) {
+        print_tensor("out", *out);
+    } else {
+        log << "  out: None\n";
+    }
+    // Debug-only blocking copy on the current stream. Never read device values
+    // during capture; graph replay does not re-enter this host logging path.
+    if (capture_status == hipStreamCaptureStatusNone) {
+        const torch::Tensor lengths = context_lens.cpu();
+        const int32_t* values = lengths.data_ptr<int32_t>();
+        const auto bounds = std::minmax_element(values, values + lengths.numel());
+        log << "  context_lens: values=[";
+        for (int64_t i = 0; i < lengths.numel(); ++i) {
+            if (i != 0) log << ", ";
+            log << values[i];
+        }
+        log << "] min=" << *bounds.first << " max=" << *bounds.second << '\n';
+    } else {
+        log << "  context_lens: values/min/max=<not read during capture>\n";
+    }
+    log << "  max_model_len=" << max_model_len << " clean_logits=" << (clean_logits ? "true" : "false") << '\n';
+    std::fputs(log.str().c_str(), stderr);
 }
 
 }  // namespace
@@ -147,6 +206,11 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                     (half_cache && q_dtype == cache_dtype && next_n >= 1 && next_n <= 5));
     const Backend backend = select_backend(q, implementation, kernel_id, gfx936,
                                            opus_supported, native_supported);
+    const char* debug = std::getenv("DEEPGEMM_PAGED_MQA_LOGITS_DEBUG");
+    if (debug && std::strcmp(debug, "1") == 0) {
+        print_debug_info(q, fused_kv_cache, weights, context_lens, block_table, max_model_len,
+                         out, clean_logits, implementation, kernel_id, gfx936, backend);
+    }
     if (backend == Backend::opus) {
         return opus::paged_mqa_logits(q, fused_kv_cache, weights, context_lens, block_table,
                                        out, max_model_len, kernel_id, clean_logits);
