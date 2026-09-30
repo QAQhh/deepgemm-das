@@ -166,32 +166,36 @@ def m_grouped_fp8_gemm_nt_masked_ll(
     return d
 
 
-
-def m_grouped_fp8_gemm_nt_masked(
+def m_grouped_fp8_gemm_nt_masked_pair32(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
     d: torch.Tensor,
     masked_m: torch.Tensor,
     expected_m_per_group: int,
-    enable_overlap: bool = False,
-    signal: Optional[torch.Tensor] = None,
     config: Optional[Dict[str, Any]] = None,
-    *,
-    block_wise: bool = False,
-    cu: Optional[int] = None,
 ) -> torch.Tensor:
-    return m_grouped_fp8_gemm_nt_masked_ll(
-        a,
-        b,
-        d,
+
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+
+    expected_m_per_group = int(expected_m_per_group)
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
+    else:
+        mode = select_w8a8_masked_mode(
+            expected_m_per_group, d.shape[2], matrix_a.shape[2], matrix_a.shape[0], "hipc"
+        )
+
+    torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_masked_pair32(
+        matrix_a,
+        matrix_b,
+        a_scale,
+        b_scale,
         masked_m,
-        expected_m_per_group,
-        enable_overlap=enable_overlap,
-        signal=signal,
-        config=config,
-        block_wise=block_wise,
-        cu=cu,
+        d,
+        mode
     )
+    return d
 
 
 def m_grouped_fp8_gemm_nt_masked_ll_tensor_wise(

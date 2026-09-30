@@ -12,8 +12,6 @@ from .group_gemm_weight_pack import (
     I8_LAYOUT_MODE_MASKED_LAYOUT_ASM,
     I8_LAYOUT_MODE_W6_HIPC,
     _get_current_gfx_arch,
-    _is_gfx936_contiguous_arch,
-    _resolve_i8_layout_mode_from_config,
     _resolve_shuffle_unique,
 )
 from .configs.w4a8_masked_hipc import select_w4a8_hipc_masked_mode
@@ -265,6 +263,45 @@ def m_grouped_i8_gemm_nt_masked(
     raise RuntimeError(
         f"m_grouped_i8_gemm_nt_masked does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
+    )
+
+
+def m_grouped_fp8_gemm_nt_masked(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    block_wise: bool = False,
+    cu: Optional[int] = None,
+) -> torch.Tensor:
+    from .m_group_gemm import m_grouped_fp8_gemm_nt_masked_pair32, m_grouped_fp8_gemm_nt_masked_ll
+    arch = _get_current_gfx_arch()
+    if arch == "gfx938":
+        return m_grouped_fp8_gemm_nt_masked_pair32(
+            a,
+            b,
+            d,
+            masked_m,
+            expected_m_per_group,
+            config=config
+        )
+    
+    return m_grouped_fp8_gemm_nt_masked_ll(
+        a,
+        b,
+        d,
+        masked_m,
+        expected_m_per_group,
+        enable_overlap=enable_overlap,
+        signal=signal,
+        config=config,
+        block_wise=block_wise,
+        cu=cu,
     )
 
 

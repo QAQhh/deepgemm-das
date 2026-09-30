@@ -6,10 +6,7 @@ from .group_gemm_weight_pack import (
     I8_LAYOUT_MODE_MASKED_LAYOUT_ASM,
     I8_LAYOUT_MODE_W6_HIPC,
     _get_current_gfx_arch,
-    _is_gfx936_contiguous_arch,
-    _resolve_i8_layout_mode_from_config,
     _resolve_shuffle_unique,
-    _strip_i8_layout_mode_from_config,
 )
 from .configs.contiguous import (
     DEFAULT_FP8_CONTIG_CONFIG,
@@ -309,6 +306,20 @@ def m_grouped_fp8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     input, a_scale = a
     b_qweight, b_scale = b
+
+    arch = _get_current_gfx_arch()
+    if arch == "gfx938":
+        torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
+            input,
+            b_qweight,
+            output,
+            a_scale.contiguous(),
+            b_scale.contiguous(),
+            m_indices.contiguous(),
+            1000
+        )
+        return output
+
     if config is None:
         block_m, block_n, n_loop_num = select_fp8_contig_hipc_config(
             int(input.size(0)),
