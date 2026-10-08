@@ -3,6 +3,8 @@
 
 #include "paged_mqa_logits/opus/paged_mqa_logits.h"
 #include "paged_mqa_logits/paged_mqa_logits.h"
+#include "paged_mqa_logits/paged_mqa_logits_prefill.h"
+#include "paged_mqa_logits/paged_mqa_logits_sparse.h"
 
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
@@ -22,6 +24,26 @@ namespace deepgemm {
 namespace {
 
 enum class Backend { opus, native };
+
+struct DeviceInfo {
+    bool gfx936;
+    bool gfx938;
+    int compute_units;
+};
+
+const DeviceInfo& get_device_info(int device) {
+    static thread_local int cached_device = -1;
+    static thread_local DeviceInfo info{};
+    if (cached_device != device) {
+        hipDeviceProp_t prop{};
+        TORCH_CHECK(hipGetDeviceProperties(&prop, device) == hipSuccess,
+                    "paged_mqa_logits: cannot query HIP device");
+        info = {std::strncmp(prop.gcnArchName, "gfx936", 6) == 0,
+                std::strncmp(prop.gcnArchName, "gfx938", 6) == 0, prop.multiProcessorCount};
+        cached_device = device;
+    }
+    return info;
+}
 
 bool is_one_of(int64_t value, std::initializer_list<int64_t> values) {
     for (const int64_t candidate : values) {
@@ -77,7 +99,8 @@ void print_debug_info(const torch::Tensor& q,
                       const std::string& implementation,
                       int64_t kernel_id,
                       bool gfx936,
-                      Backend backend) {
+                      Backend backend,
+                      const char* mode = "decode") {
     hipStreamCaptureStatus capture_status{};
     TORCH_CHECK(hipStreamIsCapturing(at::hip::getCurrentHIPStream(), &capture_status) == hipSuccess,
                 "paged_mqa_logits: cannot query HIP stream capture status");
@@ -85,7 +108,7 @@ void print_debug_info(const torch::Tensor& q,
                         capture_status == hipStreamCaptureStatusActive ? "capture" : "capture_invalidated";
     std::ostringstream log;
     log << "[paged_mqa_logits] arch=" << (gfx936 ? "gfx936" : "gfx938")
-        << " logical_device=" << static_cast<int>(q.get_device()) << " phase=" << phase << '\n'
+        << " logical_device=" << static_cast<int>(q.get_device()) << " phase=" << phase << " mode=" << mode << '\n'
         << "  backend=" << (backend == Backend::opus ? "opus" : "native")
         << " requested_implementation=" << implementation << " requested_kernel_id=" << kernel_id << '\n';
     const auto print_tensor = [&log](const char* name, const torch::Tensor& tensor) {
@@ -107,13 +130,17 @@ void print_debug_info(const torch::Tensor& q,
     if (capture_status == hipStreamCaptureStatusNone) {
         const torch::Tensor lengths = context_lens.cpu();
         const int32_t* values = lengths.data_ptr<int32_t>();
-        const auto bounds = std::minmax_element(values, values + lengths.numel());
         log << "  context_lens: values=[";
         for (int64_t i = 0; i < lengths.numel(); ++i) {
             if (i != 0) log << ", ";
             log << values[i];
         }
-        log << "] min=" << *bounds.first << " max=" << *bounds.second << '\n';
+        if (lengths.numel() != 0) {
+            const auto bounds = std::minmax_element(values, values + lengths.numel());
+            log << "] min=" << *bounds.first << " max=" << *bounds.second << '\n';
+        } else {
+            log << "] min/max=<empty>\n";
+        }
     } else {
         log << "  context_lens: values/min/max=<not read during capture>\n";
     }
@@ -132,7 +159,27 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                std::optional<torch::Tensor> out,
                                bool clean_logits,
                                const std::string& implementation,
-                               int64_t kernel_id) {
+                               int64_t kernel_id,
+                               bool is_prefill) {
+    if (is_prefill) {
+        TORCH_CHECK(q.is_cuda(), "paged_mqa_logits: prefix prefill requires GPU tensors");
+        const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(device_of(q));
+        const auto& device = get_device_info(q.get_device());
+        select_backend(q, implementation, kernel_id, device.gfx936, false, device.gfx936);
+        TORCH_CHECK(!out, "paged_mqa_logits: prefix prefill does not support supplied out");
+#if defined(DEEPGEMM_ENABLE_GFX936)
+        auto result = paged_mqa_logits_prefill_native(
+            q, fused_kv_cache, weights, context_lens, block_table, max_model_len, clean_logits);
+        const char* debug = std::getenv("DEEPGEMM_PAGED_MQA_LOGITS_DEBUG");
+        if (debug && std::strcmp(debug, "1") == 0) {
+            print_debug_info(q, fused_kv_cache, weights, context_lens, block_table, max_model_len,
+                             out, clean_logits, implementation, kernel_id, device.gfx936, Backend::native, "prefill");
+        }
+        return result;
+#else
+        TORCH_CHECK(false, "paged_mqa_logits: prefix prefill was not built for gfx936");
+#endif
+    }
     TORCH_CHECK(q.is_cuda() && q.dim() == 4 && q.size(0) > 0 && q.size(3) == 128,
                 "paged_mqa_logits: Q must be GPU [B,R,H,128] with B>0");
     const int64_t batch = q.size(0), next_n = q.size(1), heads = q.size(2);
@@ -173,19 +220,9 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
     }
 
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(device_of(q));
-    static thread_local int cached_device = -1;
-    static thread_local bool cached_gfx936 = false;
-    static thread_local bool cached_gfx938 = false;
-    if (cached_device != q.get_device()) {
-        hipDeviceProp_t prop{};
-        TORCH_CHECK(hipGetDeviceProperties(&prop, q.get_device()) == hipSuccess,
-                    "paged_mqa_logits: cannot query HIP device");
-        cached_gfx936 = std::strncmp(prop.gcnArchName, "gfx936", 6) == 0;
-        cached_gfx938 = std::strncmp(prop.gcnArchName, "gfx938", 6) == 0;
-        cached_device = q.get_device();
-    }
-    const bool gfx936 = cached_gfx936;
-    const bool gfx938 = cached_gfx938;
+    const auto& device = get_device_info(q.get_device());
+    const bool gfx936 = device.gfx936;
+    const bool gfx938 = device.gfx938;
     TORCH_CHECK(gfx936 || gfx938, "paged_mqa_logits: this build supports gfx936/gfx938 only");
 
     const int64_t page_size = fused_kv_cache.size(1);
@@ -230,6 +267,84 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
         return *out;
     }
     return result;
+}
+
+namespace {
+
+std::vector<torch::Tensor> sparse_mqa_logits(
+    const torch::Tensor& q, const torch::Tensor& cache, const torch::Tensor& weights,
+    const torch::Tensor& context_lens, const torch::Tensor& block_table, int64_t max_model_len,
+    bool clean_logits, int64_t num_warps, int64_t persistent_ctas, int64_t group_size,
+    bool int8_kv, bool independent_rows) {
+    TORCH_CHECK(q.is_cuda() && q.dim() == 4 && q.size(0) > 0 && q.size(0) <= INT_MAX,
+                "sparse MQA: Q must be GPU [B,1,H,128] with positive int32 B");
+    TORCH_CHECK(max_model_len > 0 && max_model_len <= INT_MAX && num_warps == 4 &&
+                persistent_ctas >= 0 && persistent_ctas <= 4096 && is_one_of(group_size, {1, 3, 4, 5, 6}),
+                "sparse MQA: invalid max_model_len, num_warps, persistent_ctas, or group_size");
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(device_of(q));
+    const auto& device = get_device_info(q.get_device());
+    select_backend(q, "auto", -1, device.gfx936, false, true);
+    if (independent_rows) {
+        TORCH_CHECK(cache.is_contiguous(), "sparse MQA: independent-row cache must be contiguous");
+    }
+    const bool legacy = independent_rows && device.gfx936 && device.compute_units == 80 &&
+                        q.scalar_type() == at::kBFloat16 && cache.scalar_type() == at::kBFloat16 &&
+                        is_one_of(q.size(0), {8, 40}) && q.size(2) == 64;
+    const bool native_fp8 = !int8_kv && device.gfx938 && is_one_of(device.compute_units, {64, 72}) &&
+                            q.scalar_type() == at::ScalarType::Float8_e4m3fn && q.size(2) == 32 &&
+                            cache.scalar_type() == at::kByte;
+    const bool fp8_q = q.scalar_type() == at::ScalarType::Float8_e4m3fn ||
+                       q.scalar_type() == at::ScalarType::Float8_e4m3fnuz;
+    const torch::Tensor compute_q = cache.scalar_type() == at::kByte && fp8_q && !native_fp8
+                                       ? q.to(at::kBFloat16) : q;
+    if (native_fp8 && group_size == 6 && q.size(0) == 30 && persistent_ctas == 0) {
+        persistent_ctas = 128;
+    }
+    std::vector<torch::Tensor> result;
+    if (legacy) {
+        result = page_mqa_logits_sparse_mask_native(compute_q, cache, weights, context_lens, block_table,
+                                                    max_model_len, clean_logits, num_warps, persistent_ctas);
+    } else if (int8_kv) {
+        result = page_mqa_logits_sparse_mask_grouped_int8_native(
+            compute_q, cache, weights, context_lens, block_table, max_model_len,
+            clean_logits, num_warps, persistent_ctas, group_size);
+    } else {
+        result = page_mqa_logits_sparse_mask_grouped_native(
+            compute_q, cache, weights, context_lens, block_table, max_model_len,
+            clean_logits, num_warps, persistent_ctas, group_size);
+    }
+    const char* debug = std::getenv("DEEPGEMM_PAGED_MQA_LOGITS_DEBUG");
+    if (debug && std::strcmp(debug, "1") == 0) {
+        print_debug_info(q, cache, weights, context_lens, block_table, max_model_len,
+                         std::nullopt, clean_logits, "auto", -1, device.gfx936, Backend::native, "sparse");
+    }
+    return result;
+}
+
+}  // namespace
+
+std::vector<torch::Tensor> page_mqa_logits_sparse_mask(
+    const torch::Tensor& q, const torch::Tensor& fused_kv_cache, const torch::Tensor& weights,
+    const torch::Tensor& context_lens, const torch::Tensor& block_table, int64_t max_model_len,
+    bool clean_logits, int64_t num_warps, int64_t persistent_ctas) {
+    return sparse_mqa_logits(q, fused_kv_cache, weights, context_lens, block_table, max_model_len,
+                             clean_logits, num_warps, persistent_ctas, 1, false, true);
+}
+
+std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped(
+    const torch::Tensor& q, const torch::Tensor& fused_kv_cache, const torch::Tensor& weights,
+    const torch::Tensor& context_lens, const torch::Tensor& block_table, int64_t max_model_len,
+    bool clean_logits, int64_t num_warps, int64_t persistent_ctas, int64_t group_size) {
+    return sparse_mqa_logits(q, fused_kv_cache, weights, context_lens, block_table, max_model_len,
+                             clean_logits, num_warps, persistent_ctas, group_size, false, false);
+}
+
+std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_int8(
+    const torch::Tensor& q, const torch::Tensor& packed_kv_cache, const torch::Tensor& weights,
+    const torch::Tensor& context_lens, const torch::Tensor& block_table, int64_t max_model_len,
+    bool clean_logits, int64_t num_warps, int64_t persistent_ctas, int64_t group_size) {
+    return sparse_mqa_logits(q, packed_kv_cache, weights, context_lens, block_table, max_model_len,
+                             clean_logits, num_warps, persistent_ctas, group_size, true, false);
 }
 
 }  // namespace deepgemm
