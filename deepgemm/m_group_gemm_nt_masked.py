@@ -2,6 +2,7 @@ import torch
 from typing import Optional, Dict, Any, List, NamedTuple, Tuple
 import functools
 import os
+
 from . import op
 from .config_deepgemm import gemm_deepgemm_masked_config
 from .config import get_deepgemm_groupgemm_w8a8_config
@@ -280,16 +281,30 @@ def m_grouped_fp8_gemm_nt_masked(
     cu: Optional[int] = None,
 ) -> torch.Tensor:
     from .m_group_gemm import m_grouped_fp8_gemm_nt_masked_pair32
-        
-    return m_grouped_fp8_gemm_nt_masked_pair32(
-        a,
-        b,
-        d,
-        masked_m,
-        expected_m_per_group,
-        config=config
-    )
+    from .m_group_gemm import m_grouped_w8a8_gemm_nt_masked_ll
 
+    arch = _get_current_gfx_arch()
+    if arch == "gfx938":
+        return m_grouped_fp8_gemm_nt_masked_pair32(
+            a,
+            b,
+            d,
+            masked_m,
+            expected_m_per_group,
+            config=config
+        )
+
+    if arch == "gfx92a":
+        return m_grouped_w8a8_gemm_nt_masked_ll(
+            a,
+            b,
+            d,
+            masked_m,
+            expected_m_per_group,
+            config,
+            block_wise=block_wise,
+            cu=cu,
+        ) # 内核 k_grouped_gemm
 
 
 def _i8_masked_layout_asm_impl(
