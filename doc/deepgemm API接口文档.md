@@ -481,7 +481,7 @@ def tf32_hc_pernorm_gemm(
 
 来源：`op_test/test_paged_mqa_logits.py`
 
-Dense decode 分页 MQA logits，计算各 head 的 QK 点积，经 ReLU 后按 weights 加权求和；不包含 softmax 或 value 聚合。
+分页 MQA logits，支持 dense decode 和 INT8 prefix prefill。计算各 head 的 QK 点积，经 ReLU 后按 weights 加权求和；不包含 softmax 或 value 聚合。
 
 ```python
 def paged_mqa_logits(
@@ -494,6 +494,7 @@ def paged_mqa_logits(
     *,
     out: Optional[torch.Tensor] = None,
     clean_logits: bool = True,
+    is_prefill: bool = False,
 ) -> torch.Tensor:
 ```
 
@@ -508,7 +509,7 @@ def paged_mqa_logits(
 - `out` 可选，须为连续 FP32 `[B*R, max_model_len]`，且不与输入共享 storage。
 - `clean_logits=True` 将 causal mask 和 tail 填为 `-inf`；`False` 时非有效区不保证清理。
 
-支持组合（`D=128`，`B>0`，`B*R<=65535`）：
+Decode 支持组合（`is_prefill=False`，`D=128`，`B>0`，`B*R<=65535`）：
 
 | Q / KV dtype | R | H | S |
 | --- | --- | --- | --- |
@@ -537,3 +538,123 @@ logits = deepgemm.paged_mqa_logits(
     max_model_len=111000, clean_logits=True,
 )
 ```
+
+Prefix prefill（`is_prefill=True`，gfx936）：
+
+- Q 为 INT8 `[tokens, 1, H, 128]`，KV 为 packed INT8 `[P, S, 1, 132]`；`H=8/16/32/64`，`S=4/8/16/32/64`。
+- `weights` 为 FP32 `[tokens, H]`，须已乘入 Q 的量化 scale。KV scale 使用上述每页尾部 FP32 布局。
+- `context_lens` 为 INT32 `[tokens]`，表示各 query 可见的 KV 终点，满足 `0 <= context_lens[i] <= max_model_len`，可为零或非单调。
+- `block_table` 为 INT32 `[tokens, T]`，所有行必须对应同一 KV 序列且页表内容相同；`T*S >= max_model_len`。
+- Q/cache/weights/context_lens 连续，页表行内连续；Q/cache/weights 的地址须 16-byte 对齐。
+- 返回 FP32 `[tokens, max_model_len]`，每行 `[0, context_lens[i])` 为有效 logits，其余为 `-inf`。
+  该模式始终写入完整输出，不接受 `out`；允许 `tokens=0` 或 `max_model_len=0`。
+
+```python
+logits = deepgemm.paged_mqa_logits(
+    q, fused_kv_cache, weights, context_lens, block_table,
+    max_model_len=32768, clean_logits=True, is_prefill=True,
+)
+```
+
+单测：`python3 op_test/test_paged_mqa_logits_prefill.py`。
+
+### `page_mqa_logits_sparse_mask`
+
+来源：`op_test/test_paged_mqa_logits_sparse.py`
+
+独立 query 行的分页 MQA，返回稀疏 logits 及每 token 一位的 mask。
+
+```python
+def page_mqa_logits_sparse_mask(
+    q: torch.Tensor,                   # [B, 1, H, 128]
+    fused_kv_cache: torch.Tensor,      # BF16 [P, 64, 1, 128] 或 uint8 [P, 64, 1, 132]
+    weights: torch.Tensor,             # [B, H] float32
+    context_lens: torch.Tensor,        # [B] int32
+    block_table: torch.Tensor,         # [B, T] int32
+    max_model_len: int,
+    *,
+    clean_logits: bool = True,
+    num_warps: int = 4,
+    persistent_ctas: int = 0,
+) -> list[torch.Tensor]:
+```
+
+- 支持 gfx936/80CU、gfx938/64CU/72CU，`B>0`，`H=8/16/32/64`，page size 固定为 64。
+- Q/KV 支持 BF16/BF16，或 BF16、E4M3FN、E4M3FNUZ Q 配合 packed E4M3FN KV。
+  KV 的 uint8 cache 每页先存 64×128 个 E4M3FN bytes，再存 64 个 FP32 scale；Q scale 须提前乘入 weights。
+- 所有 tensor 位于同一 GPU。Q/cache/weights/context_lens 连续，页表行内连续。
+- `max_model_len` 必须等于 `T*64`，`clean_logits=True`、`num_warps=4`。
+  `persistent_ctas=0` 自动选择调度规模；显式值支持 1–4096。
+- 返回 `[values, mask]`：values 为 FP32 `[B, max_model_len]`，mask 为 INT16 `[B, ceil(max_model_len/16)]`。
+  每个 mask 元素的低至高位对应连续 16 个 token；置位表示该位置存有结果，包括非有限值和负零。
+- 消费者必须先用 context 限定有效位置，再读取置位的 values；有效范围内未置位表示 `+0`。
+  未置位 values 及 context 外的 mask 不保证初始化，不能作为 dense logits 直接消费。
+
+```python
+values, mask = deepgemm.page_mqa_logits_sparse_mask(
+    q, fused_kv_cache, weights, context_lens, block_table,
+    max_model_len=block_table.size(1) * 64,
+)
+```
+
+### `page_mqa_logits_sparse_mask_grouped`
+
+来源：`op_test/test_paged_mqa_logits_sparse.py`
+
+在 sparse MQA 中复用同一请求的 KV，支持独立行或连续多 query 行分组。
+
+```python
+def page_mqa_logits_sparse_mask_grouped(
+    q: torch.Tensor,
+    fused_kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    max_model_len: int,
+    *,
+    clean_logits: bool = True,
+    num_warps: int = 4,
+    persistent_ctas: int = 0,
+    group_size: int = 5,
+) -> list[torch.Tensor]:
+```
+
+shape、dtype、架构和输出契约与 `page_mqa_logits_sparse_mask` 相同，区别如下：
+
+- `group_size=1` 为独立行；3/4/5/6 对应每请求连续的 3/4/5/6 行，`B` 须被 group_size 整除。
+- 组内所有行的 block table 内容必须相同，Q、weights 和 context_lens 则各行独立；不同组可使用不同页表。
+- cache 允许页间 padding，但页内须连续；页表允许行间 padding。
+
+```python
+values, mask = deepgemm.page_mqa_logits_sparse_mask_grouped(
+    q, fused_kv_cache, weights, context_lens, block_table,
+    max_model_len=block_table.size(1) * 64, group_size=6,
+)
+```
+
+### `page_mqa_logits_sparse_mask_grouped_int8`
+
+来源：`op_test/test_paged_mqa_logits_sparse.py`
+
+支持 packed INT8 KV 的 grouped sparse MQA，KV 在 kernel 内反量化为 BF16 后计算。
+
+```python
+def page_mqa_logits_sparse_mask_grouped_int8(
+    q: torch.Tensor,                   # BF16/E4M3FN/E4M3FNUZ [B, 1, H, 128]
+    packed_kv_cache: torch.Tensor,     # uint8 [P, 64, 1, 132]，包含 INT8 bytes 和 FP32 scale
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    max_model_len: int,
+    *,
+    clean_logits: bool = True,
+    num_warps: int = 4,
+    persistent_ctas: int = 0,
+    group_size: int = 5,
+) -> list[torch.Tensor]:
+```
+
+分组、shape、架构和 values/mask 契约与前述 grouped 接口一致。与 dense INT8 模式不同，
+此接口的 KV 容器 dtype 为 uint8，其中前 64×128 bytes 按有符号 INT8 解释；Q 不接受 INT8。
+
+单测：`python3 op_test/test_paged_mqa_logits_sparse.py`，直接输出正确性、Graph 和计时结果。

@@ -110,10 +110,30 @@ torch::Tensor paged_mqa_logits(
     std::optional<torch::Tensor> out,
     bool clean_logits,
     const std::string& implementation,
-    int64_t kernel_id) {
+    int64_t kernel_id,
+    bool is_prefill) {
     (void)q; (void)fused_kv_cache; (void)weights; (void)context_lens; (void)block_table;
     (void)max_model_len; (void)out; (void)clean_logits; (void)implementation; (void)kernel_id;
+    (void)is_prefill;
     unsupported_unbuilt_op("paged_mqa_logits");
+}
+
+std::vector<torch::Tensor> page_mqa_logits_sparse_mask(
+    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&, int64_t, bool, int64_t, int64_t) {
+    unsupported_unbuilt_op("page_mqa_logits_sparse_mask");
+}
+
+std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped(
+    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&, int64_t, bool, int64_t, int64_t, int64_t) {
+    unsupported_unbuilt_op("page_mqa_logits_sparse_mask_grouped");
+}
+
+std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_int8(
+    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&, int64_t, bool, int64_t, int64_t, int64_t) {
+    unsupported_unbuilt_op("page_mqa_logits_sparse_mask_grouped_int8");
 }
 #endif
 

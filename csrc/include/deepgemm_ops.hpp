@@ -237,4 +237,20 @@
         py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"), \
         py::arg("context_lens"), py::arg("block_table"), py::arg("max_model_len"), \
         py::arg("out") = std::nullopt, py::arg("clean_logits") = true, \
-        py::arg("implementation") = "auto", py::arg("kernel_id") = -1);
+        py::arg("implementation") = "auto", py::arg("kernel_id") = -1, py::arg("is_prefill") = false); \
+    m.def("page_mqa_logits_sparse_mask", &deepgemm::page_mqa_logits_sparse_mask, "Sparse paged MQA logits", \
+        py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"), \
+        py::arg("context_lens"), py::arg("block_table"), py::arg("max_model_len"), \
+        py::arg("clean_logits") = true, py::arg("num_warps") = 4, py::arg("persistent_ctas") = 0); \
+    m.def("page_mqa_logits_sparse_mask_grouped", &deepgemm::page_mqa_logits_sparse_mask_grouped, \
+        "Grouped sparse paged MQA logits", \
+        py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"), \
+        py::arg("context_lens"), py::arg("block_table"), py::arg("max_model_len"), \
+        py::arg("clean_logits") = true, py::arg("num_warps") = 4, py::arg("persistent_ctas") = 0, \
+        py::arg("group_size") = 5); \
+    m.def("page_mqa_logits_sparse_mask_grouped_int8", &deepgemm::page_mqa_logits_sparse_mask_grouped_int8, \
+        "Grouped sparse paged MQA logits with INT8 KV", \
+        py::arg("q"), py::arg("packed_kv_cache"), py::arg("weights"), \
+        py::arg("context_lens"), py::arg("block_table"), py::arg("max_model_len"), \
+        py::arg("clean_logits") = true, py::arg("num_warps") = 4, py::arg("persistent_ctas") = 0, \
+        py::arg("group_size") = 5);
