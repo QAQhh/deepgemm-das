@@ -1507,6 +1507,9 @@ void fp8_pair32_wasp_kernel(DeepGemm_params params) {
         blockIdx.y * GemmTraitsPC::kBlockM >= params.m) {
         return;
     }
+    if (params.m_indices[blockIdx.y * GemmTraitsPC::kBlockM] < 0) {
+        return;
+    }
     compute_fp8_pair32_wasp<Element_O>(params);
 }
 
