@@ -30,9 +30,9 @@ RESULTS_ROOT = Path("/op_test_output/deepgemm")
 LOG_ROOT = Path("/op_test_log/deepgemm")
 _RUNNER_TAG = sys.argv[2] if len(sys.argv) >= 3 else "unknown"
 JUNIT_OUTPUT = (
-    Path(sys.argv[1]) / f"op_test/{_RUNNER_TAG}_deepgemm_performance_output.xml"
+    Path(sys.argv[1]) / f"op_tests/ci_tests/{_RUNNER_TAG}_deepgemm_performance_output.xml"
     if len(sys.argv) > 1
-    else Path(f"op_test/{_RUNNER_TAG}_deepgemm_performance_output.xml")
+    else Path(f"op_tests/ci_tests/{_RUNNER_TAG}_deepgemm_performance_output.xml")
 )
 
 

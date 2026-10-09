@@ -15,7 +15,6 @@
 namespace m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_bm256_bn256_nloop4{
 
 using bhalf_t   = __hip_bfloat16;
-using half_t    = __half;
 using fp8_e4m3  = __hip_fp8_e4m3;
 
 struct DeepGemm_params {
@@ -38,7 +37,6 @@ struct DeepGemm_params {
 
 using vec4_fp32 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
 using vec2_fp32 = __attribute__((__vector_size__(2 * sizeof(float)))) float;
-using vec4_uint = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
 using vec4_int8 = __attribute__((__vector_size__(4 * sizeof(int8_t)))) int8_t;
 using vec8_int8 = __attribute__((__vector_size__(8 * sizeof(int8_t)))) int8_t;
 using vec4_int  = __attribute__((__vector_size__(4 * sizeof(int32_t)))) int32_t;
@@ -56,25 +54,16 @@ union union_vec16_fp8 {
     vec4_int  i32x4;
     int32_t   i32[4];
 };
-template<typename Element>
-union union_vec2_f16x2 {
-    vec2_fp32  f32;
-    vec2_bf16  f16x2[2];
-    Element    f16[4];
-};
 
 
 struct GemmTraitsPC {
     using Element      = fp8_e4m3;
-    using Element_O    = bhalf_t;
-    using ElementAccum = float;
 
     static constexpr int kBlockM = 256;
     static constexpr int kBlockN = 256;
     static constexpr int kStageK = 128;
 
     static constexpr int kWaveN  = 32;
-    static constexpr int kPassK  = 64;
 
     static constexpr int kNConsumerWaves = 8;
     static constexpr int kNProducerWaves = 4;
@@ -92,6 +81,10 @@ struct GemmTraitsPC {
 
 
 __device__ constexpr int ceil_div(int a, int b) { return (a + b - 1) / b; }
+
+__device__ __forceinline__ int pair32_lane_id_after_vgpr_resize() {
+    return threadIdx.x & 63;
+}
 
 namespace flash {
 
@@ -137,51 +130,13 @@ __forceinline__ __device__ void set_prio() {
 __device__ __forceinline__ vec4_fp32 mmac_4interleave_b8(
     const vec8_int8& v1, const vec8_int8& v2, const vec4_fp32& v3
 ) {
-#if defined(__gfx938__)
-    return __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(v1, v2, v3, 0, 0);
-#elif defined(__gfx92a__)
-    return __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(v1, v2, v3, 0, 0);
-#else
-    return v3;
-#endif
-}
 
-__host__ __device__ __forceinline__ bhalf_t float2bfloat16_nonan(float f) {
-    bhalf_t ret;
-#if 0
-#if defined(__gfx938__)
-#endif
-#endif
-#if 1
-    *(unsigned short*)&ret = __builtin_hcu_cvt_bf16_f32(f, false, false);
-#else
-    union { float fp32; unsigned int u32; } u = {f};
-    u.u32 += 0x7fff + ((u.u32 >> 16) & 1);
-    *(unsigned short*)&ret = (u.u32 >> 16);
-#endif
-    return ret;
+
+    return __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(v1, v2, v3, 0, 0);
 }
 
 __host__ __device__ __forceinline__ vec2_bf16 DownCastPair_f32_bf16(const vec2_fp32& source) {
-#if 0
-#if defined(__gfx938__) || defined(__gfx92a__)
-#endif
-#endif
-#if 1
     auto result = __builtin_hcu_cvt_pk_bf16_f32(source[0], source[1], false);
-    return *(vec2_bf16*)(&result);
-#else
-    vec2_bf16 result;
-    result[0] = *(unsigned short*)&float2bfloat16_nonan(source[0]);
-    result[1] = *(unsigned short*)&float2bfloat16_nonan(source[1]);
-    return result;
-#endif
-}
-
-
-__host__ __device__ __forceinline__ vec2_bf16 DownCastPair_f32_fp16(const vec2_fp32& source) {
-    auto result = __builtin_hcu_cvt_pk_f16_f32(source[0], source[1],
-                                               false, 0);
     return *(vec2_bf16*)(&result);
 }
 
@@ -371,649 +326,12 @@ __device__ __forceinline__ void ds_read_scale_pc(
 }
 
 
-constexpr int kEpiHalvesPerWarpPC = 2;
-constexpr int kEpiElemsPerLanePC   = 8;
-
-
-template<int WARP_N>
-struct EpiCoalescePC {
-    static constexpr int kColsPerRow = WARP_N / kEpiElemsPerLanePC;
-    static constexpr int kRowsPerPass = 64 / kColsPerRow;
-    static constexpr int kLog2ColsPerRow =
-        (kColsPerRow == 16) ? 4 :
-        (kColsPerRow ==  8) ? 3 :
-        (kColsPerRow ==  4) ? 2 :
-        (kColsPerRow ==  2) ? 1 : -1;
-    static_assert(WARP_N % kEpiElemsPerLanePC == 0, "WARP_N must be multiple of 8");
-    static_assert(kLog2ColsPerRow >= 0, "WARP_N/8 must be power of 2");
-    static_assert(64 % kColsPerRow == 0, "wave must tile rows evenly");
-};
-
-template<typename Element_O>
-struct union_vec8_bf16_pc {
-    union {
-        vec2_fp32 f32x2[2];
-        Element_O bf16[8];
-    };
-};
-
-
-template<int kSlabN>
-__device__ __forceinline__ int epi_lds_offset_bytes_pc(int row_in_slab, int col_bf16) {
-    constexpr int kRowStrideBytes = kSlabN * 2;
-    constexpr int kUnitsPerRow = kSlabN / 4;
-    static_assert((kUnitsPerRow & (kUnitsPerRow - 1)) == 0,
-                  "WARP_N/4 must be a power of 2");
-    int col_q = col_bf16 >> 2;
-    int swizzled_q = col_q ^ (row_in_slab & (kUnitsPerRow - 1));
-    return row_in_slab * kRowStrideBytes + swizzled_q * 8 + (col_bf16 & 3) * 2;
-}
-
-template<int WARP_M, int WARP_N>
-__device__ __forceinline__ int epi_lds_slab_bytes_per_wave_pc() {
-    constexpr int kRowsPerHalf = WARP_M / kEpiHalvesPerWarpPC;
-    return kRowsPerHalf * WARP_N * int(sizeof(uint16_t));
-}
-
-
-template<typename Element_O, int WARP_M, int WARP_N>
-__device__ __forceinline__ void epi_store_half_to_lds_pc(
-    Element_O* lds_slab, int lane_id, int half,
-    const union_vec2_f16x2<Element_O>* acc_bf16_flat)
-{
-    static_assert(sizeof(Element_O) == 2, "helper assumes 2-byte output element");
-    constexpr int kSubM = WARP_M / 16;
-    constexpr int kSubN = WARP_N / 16;
-    constexpr int kRowsPerHalf = WARP_M / kEpiHalvesPerWarpPC;
-    constexpr int kSubMPerHalf = kRowsPerHalf / 16;
-
-    const int lane_and_15 = lane_id & 15;
-    const int lane_lsr_4  = lane_id >> 4;
-
-    #pragma unroll
-    for (int mm_local = 0; mm_local < kSubMPerHalf; ++mm_local) {
-        int mm_global   = half * kSubMPerHalf + mm_local;
-        int row_in_slab = mm_local * 16 + lane_and_15;
-        #pragma unroll
-        for (int nn = 0; nn < kSubN; ++nn) {
-            int col_base = nn * 16 + lane_lsr_4 * 4;
-            int flat_idx = mm_global * kSubN + nn;
-            #pragma unroll
-            for (int dw_pair = 0; dw_pair < 2; ++dw_pair) {
-                int col = col_base + dw_pair * 2;
-                int off = epi_lds_offset_bytes_pc<WARP_N>(row_in_slab, col);
-                *(vec2_bf16*)((char*)lds_slab + off)
-                    = acc_bf16_flat[flat_idx].f16x2[dw_pair];
-            }
-        }
-    }
-}
-
-
-template<typename Element_O, int WARP_M, int WARP_N>
-__device__ __forceinline__ void epi_load_lds_and_store_global_pc(
-    const Element_O* lds_slab, Element_O* d_ptr, int ldd,
-    int row_base_global, int col_base_global, int row_offset_in_wave,
-    int M, int N, int lane_id)
-{
-    using C = EpiCoalescePC<WARP_N>;
-    constexpr int kRowsPerHalf = WARP_M / kEpiHalvesPerWarpPC;
-    constexpr int kPasses      = kRowsPerHalf / C::kRowsPerPass;
-
-    const int row_in_pass = lane_id >> C::kLog2ColsPerRow;
-    const int col_in_wave = (lane_id & (C::kColsPerRow - 1)) * kEpiElemsPerLanePC;
-    const int col_global  = col_base_global + col_in_wave;
-
-
-    union_vec8_bf16_pc<Element_O> buf[kPasses];
-    #pragma unroll
-    for (int pass = 0; pass < kPasses; ++pass) {
-        int row_in_slab = pass * C::kRowsPerPass + row_in_pass;
-
-
-        #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            int col = col_in_wave + q * 4;
-            int off = epi_lds_offset_bytes_pc<WARP_N>(row_in_slab, col);
-            *(int64_t*)&buf[pass].bf16[q * 4]
-                = *(const int64_t*)((const char*)lds_slab + off);
-        }
-    }
-    __builtin_hcu_sched_barrier(0);
-    asm volatile("s_waitcnt lgkmcnt(0)\n");
-    __builtin_hcu_sched_barrier(0);
-
-
-    bool all_rows_in_bounds = true;
-    #pragma unroll
-    for (int pass = 0; pass < kPasses; ++pass) {
-        int row_global = row_base_global + row_offset_in_wave
-                       + pass * C::kRowsPerPass + row_in_pass;
-        if (row_global >= M) { all_rows_in_bounds = false; break; }
-    }
-    bool cols_in_bounds = (col_global + kEpiElemsPerLanePC <= N);
-
-    if (all_rows_in_bounds && cols_in_bounds) {
-        #pragma unroll
-        for (int pass = 0; pass < kPasses; ++pass) {
-            int row_global = row_base_global + row_offset_in_wave
-                           + pass * C::kRowsPerPass + row_in_pass;
-            *(union_vec8_bf16_pc<Element_O>*)(d_ptr + row_global * ldd + col_global)
-                = buf[pass];
-        }
-    } else {
-        #pragma unroll
-        for (int pass = 0; pass < kPasses; ++pass) {
-            int row_global = row_base_global + row_offset_in_wave
-                           + pass * C::kRowsPerPass + row_in_pass;
-            if (row_global >= M) continue;
-            if (cols_in_bounds) {
-                *(union_vec8_bf16_pc<Element_O>*)(d_ptr + row_global * ldd + col_global)
-                    = buf[pass];
-            } else {
-                #pragma unroll
-                for (int i = 0; i < kEpiElemsPerLanePC; ++i) {
-                    if (col_global + i < N) {
-                        d_ptr[row_global * ldd + col_global + i] = buf[pass].bf16[i];
-                    }
-                }
-            }
-        }
-    }
-}
-
-
-template<typename Element_O, int WARP_M, int WARP_N>
-__device__ __forceinline__ void gemm_epilogue_writeback_via_lds_pc(
-    Element_O* d_ptr, int ldd, int M, int N,
-    int row_base_global, int col_base_global,
-    int consumer_id, int lane_id,
-    union_vec4_fp32* acc_o_flat,
-    Element_O* lds_scratch_base,
-    const union_vec16_dword* scale_regs,
-    bool has_scale,
-    float alpha, float beta)
-{
-    using C = EpiCoalescePC<WARP_N>;
-    constexpr int kSubM     = WARP_M / 16;
-    constexpr int kSubN     = WARP_N / 16;
-    constexpr int kTotalSub = kSubM * kSubN;
-    constexpr int kRowsPerHalf = WARP_M / kEpiHalvesPerWarpPC;
-
-    static_assert(WARP_M % kEpiHalvesPerWarpPC == 0,
-                  "WARP_M must be divisible by kEpiHalvesPerWarpPC");
-    static_assert(kRowsPerHalf % C::kRowsPerPass == 0,
-                  "kRowsPerHalf must be divisible by kRowsPerPass");
-
-
-    union_vec2_f16x2<Element_O> acc_bf16[kTotalSub];
-
-
-    if (alpha != 1.0f) {
-        const vec4_fp32 alpha4 = {alpha, alpha, alpha, alpha};
-        #pragma unroll
-        for (int i = 0; i < kTotalSub; ++i) {
-            acc_o_flat[i].f32 = acc_o_flat[i].f32 * alpha4;
-        }
-    }
-
-    auto downcast_store = [&](int i, int v, const vec2_fp32& scaled) {
-        if constexpr (std::is_same_v<Element_O, bhalf_t>) {
-            acc_bf16[i].f16x2[v] = DownCastPair_f32_bf16(scaled);
-        } else {
-            acc_bf16[i].f16x2[v] = DownCastPair_f32_fp16(scaled);
-        }
-    };
-
-
-    if (has_scale) {
-        if (beta != 0.0f) {
-            #pragma unroll
-            for (int i = 0; i < kTotalSub; ++i) {
-                const int m_local = i / kSubN;
-                const int n_local = i % kSubN;
-                const int row_g = row_base_global + m_local * 16 + (lane_id & 15);
-                const int col_g = col_base_global + n_local * 16 + (lane_id >> 4) * 4;
-                const float sa = scale_regs[0].f[m_local];
-                const float* sb = scale_regs[1].f;
-                float c[4];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    c[j] = (row_g < M && col_g + j < N)
-                               ? (float)d_ptr[(int64_t)row_g * ldd + col_g + j]
-                               : 0.0f;
-                #pragma unroll
-                for (int v = 0; v < 2; ++v) {
-                    vec2_fp32 scaled = acc_o_flat[i].f32x2[v];
-                    scaled[0] *= sa * sb[n_local * 4 + (v * 2)];
-                    scaled[1] *= sa * sb[n_local * 4 + (v * 2) + 1];
-                    scaled[0] += beta * c[v * 2];
-                    scaled[1] += beta * c[v * 2 + 1];
-                    downcast_store(i, v, scaled);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int i = 0; i < kTotalSub; ++i) {
-                #pragma unroll
-                for (int v = 0; v < 2; ++v) {
-                    vec2_fp32 scaled = acc_o_flat[i].f32x2[v];
-                    const int m_local = i / kSubN;
-                    const int n_local = i % kSubN;
-                    const float sa = scale_regs[0].f[m_local];
-                    const float* sb = scale_regs[1].f;
-                    scaled[0] *= sa * sb[n_local * 4 + (v * 2)];
-                    scaled[1] *= sa * sb[n_local * 4 + (v * 2) + 1];
-                    if constexpr (std::is_same_v<Element_O, bhalf_t>) {
-                        acc_bf16[i].f16x2[v] = DownCastPair_f32_bf16(scaled);
-                    } else {
-                        acc_bf16[i].f16x2[v] = DownCastPair_f32_fp16(scaled);
-                    }
-                }
-            }
-        }
-    } else {
-        if (beta != 0.0f) {
-            #pragma unroll
-            for (int i = 0; i < kTotalSub; ++i) {
-                const int m_local = i / kSubN;
-                const int n_local = i % kSubN;
-                const int row_g = row_base_global + m_local * 16 + (lane_id & 15);
-                const int col_g = col_base_global + n_local * 16 + (lane_id >> 4) * 4;
-                float c[4];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    c[j] = (row_g < M && col_g + j < N)
-                               ? (float)d_ptr[(int64_t)row_g * ldd + col_g + j]
-                               : 0.0f;
-                #pragma unroll
-                for (int v = 0; v < 2; ++v) {
-                    vec2_fp32 scaled = acc_o_flat[i].f32x2[v];
-                    scaled[0] += beta * c[v * 2];
-                    scaled[1] += beta * c[v * 2 + 1];
-                    downcast_store(i, v, scaled);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int i = 0; i < kTotalSub; ++i) {
-                #pragma unroll
-                for (int v = 0; v < 2; ++v) {
-                    vec2_fp32 scaled = acc_o_flat[i].f32x2[v];
-                    if constexpr (std::is_same_v<Element_O, bhalf_t>) {
-                        acc_bf16[i].f16x2[v] = DownCastPair_f32_bf16(scaled);
-                    } else {
-                        acc_bf16[i].f16x2[v] = DownCastPair_f32_fp16(scaled);
-                    }
-                }
-            }
-        }
-    }
-
-
-    Element_O* lds_slab = reinterpret_cast<Element_O*>(
-        reinterpret_cast<char*>(lds_scratch_base)
-        + consumer_id * epi_lds_slab_bytes_per_wave_pc<WARP_M, WARP_N>());
-
-
-    #pragma unroll
-    for (int half = 0; half < kEpiHalvesPerWarpPC; ++half) {
-        epi_store_half_to_lds_pc<Element_O, WARP_M, WARP_N>(
-            lds_slab, lane_id, half, acc_bf16);
-
-        __builtin_hcu_sched_barrier(0);
-        asm volatile("s_waitcnt lgkmcnt(0)\n");
-        __builtin_hcu_sched_barrier(0);
-
-        epi_load_lds_and_store_global_pc<Element_O, WARP_M, WARP_N>(
-            lds_slab, d_ptr, ldd,
-            row_base_global, col_base_global,
-            half * kRowsPerHalf,
-            M, N, lane_id);
-
-        if (half + 1 < kEpiHalvesPerWarpPC) {
-            __builtin_hcu_sched_barrier(0);
-            asm volatile("s_waitcnt lgkmcnt(0)\n");
-            __builtin_hcu_sched_barrier(0);
-        }
-    }
-}
-
-
-template<int WARP_N, typename Element_O>
-struct EpiGeomF32 {
-    static constexpr int kE              = sizeof(Element_O);
-    static constexpr int kElemsPerLane   = 16 / kE;
-    static constexpr int kColsPerRow     = WARP_N / kElemsPerLane;
-    static constexpr int kRowsPerPass    = 64 / kColsPerRow;
-    static constexpr int kLog2ColsPerRow =
-        (kColsPerRow == 16) ? 4 :
-        (kColsPerRow ==  8) ? 3 :
-        (kColsPerRow ==  4) ? 2 :
-        (kColsPerRow ==  2) ? 1 : -1;
-    static constexpr int kUnitElems      = 4;
-    static constexpr int kUnitsPerRow    = WARP_N / kUnitElems;
-    static constexpr int kRowBytes       = WARP_N * kE;
-    static constexpr int kUnitBytes      = kUnitElems * kE;
-    static_assert(WARP_N % kElemsPerLane == 0, "WARP_N multiple of elems/lane");
-    static_assert(kLog2ColsPerRow >= 0, "kColsPerRow power of 2");
-    static_assert(64 % kColsPerRow == 0, "wave tiles rows evenly");
-    static_assert((kUnitsPerRow & (kUnitsPerRow - 1)) == 0, "units/row power of 2");
-};
-
-template<int WARP_M, int WARP_N, typename Element_O>
-struct EpiPassF32 {
-    using G = EpiGeomF32<WARP_N, Element_O>;
-    static constexpr int kBudgetBytes  = 8192;
-    static constexpr int kPasses       = (WARP_M * G::kRowBytes + kBudgetBytes - 1) / kBudgetBytes;
-    static constexpr int kRowsInFlight = WARP_M / kPasses;
-    static_assert(WARP_M % kPasses == 0, "kPasses must divide WARP_M");
-    static_assert(kRowsInFlight % G::kRowsPerPass == 0,
-                  "rows-in-flight multiple of reload rows/pass");
-};
-
-template<typename Element_O>
-struct EpiUnitF32 {
-    Element_O v[4];
-};
-
-template<typename Element_O>
-struct EpiRow16F32 {
-    Element_O v[16 / sizeof(Element_O)];
-};
-
-
-template<int WARP_N, typename Element_O>
-__device__ __forceinline__ int epi_lds_offset_bytes_f32(int row_in_slab, int col) {
-    using G = EpiGeomF32<WARP_N, Element_O>;
-    int col_q = col >> 2;
-    int swizzled_q = col_q ^ (row_in_slab & (G::kUnitsPerRow - 1));
-    return row_in_slab * G::kRowBytes
-         + swizzled_q * G::kUnitBytes
-         + (col & 3) * G::kE;
-}
-
-template<int WARP_N, typename Element_O>
-__device__ __forceinline__ void epi_unit_read_f32(
-    const Element_O* lds_slab, int row_in_slab, int col, void* dst) {
-    const int off = epi_lds_offset_bytes_f32<WARP_N, Element_O>(row_in_slab, col);
-    *(dword4_t*)dst = *(const dword4_t*)((const char*)lds_slab + off);
-}
-
-template<int WARP_N, typename Element_O>
-__device__ __forceinline__ void epi_unit_write_f32(
-    Element_O* lds_slab, int row_in_slab, int col, const void* src) {
-    const int off = epi_lds_offset_bytes_f32<WARP_N, Element_O>(row_in_slab, col);
-    *(dword4_t*)((char*)lds_slab + off) = *(const dword4_t*)src;
-}
-
-
-template<typename Element_O, int WARP_M, int WARP_N>
-__device__ __forceinline__ void epi_store_slice_f32(
-    Element_O* lds_slab, int lane_id, int slice,
-    const EpiUnitF32<Element_O>* out)
-{
-    using P = EpiPassF32<WARP_M, WARP_N, Element_O>;
-    constexpr int kSubN = WARP_N / 16;
-    constexpr int kSliceRows    = P::kRowsInFlight;
-    constexpr int kSubMPerSlice = kSliceRows / 16;
-
-    const int lane_and_15 = lane_id & 15;
-    const int lane_lsr_4  = lane_id >> 4;
-
-    #pragma unroll
-    for (int mm_local = 0; mm_local < kSubMPerSlice; ++mm_local) {
-        int mm_global   = slice * kSubMPerSlice + mm_local;
-        int row_in_slab = mm_local * 16 + lane_and_15;
-        #pragma unroll
-        for (int nn = 0; nn < kSubN; ++nn) {
-            int col_base = nn * 16 + lane_lsr_4 * 4;
-            int flat_idx = mm_global * kSubN + nn;
-            epi_unit_write_f32<WARP_N, Element_O>(
-                lds_slab, row_in_slab, col_base, out[flat_idx].v);
-        }
-    }
-}
-
-
-template<typename Element_O, int WARP_M, int WARP_N>
-__device__ __forceinline__ void epi_load_lds_and_store_global_f32(
-    const Element_O* lds_slab, Element_O* d_ptr, int ldd,
-    int row_base_global, int col_base_global, int row_offset_in_wave,
-    int M, int N, int lane_id)
-{
-    using G = EpiGeomF32<WARP_N, Element_O>;
-    using P = EpiPassF32<WARP_M, WARP_N, Element_O>;
-    constexpr int kColsPerRow     = G::kColsPerRow;
-    constexpr int kRowsPerPass    = G::kRowsPerPass;
-    constexpr int kLog2ColsPerRow = G::kLog2ColsPerRow;
-    constexpr int kElemsPerLane   = G::kElemsPerLane;
-    constexpr int kSliceRows      = P::kRowsInFlight;
-    constexpr int kPasses         = kSliceRows / kRowsPerPass;
-    static_assert(kPasses * kRowsPerPass == kSliceRows, "reload must tile rows evenly");
-
-    const int row_in_pass = lane_id >> kLog2ColsPerRow;
-    const int col_in_wave = (lane_id & (kColsPerRow - 1)) * kElemsPerLane;
-    const int col_global  = col_base_global + col_in_wave;
-
-
-    EpiRow16F32<Element_O> buf[kPasses];
-    #pragma unroll
-    for (int pass = 0; pass < kPasses; ++pass) {
-        int row_in_slab = pass * kRowsPerPass + row_in_pass;
-        epi_unit_read_f32<WARP_N, Element_O>(
-            lds_slab, row_in_slab, col_in_wave, buf[pass].v);
-    }
-    __builtin_hcu_sched_barrier(0);
-    asm volatile("s_waitcnt lgkmcnt(0)\n");
-    __builtin_hcu_sched_barrier(0);
-
-
-    bool all_rows_in_bounds = true;
-    #pragma unroll
-    for (int pass = 0; pass < kPasses; ++pass) {
-        int row_global = row_base_global + row_offset_in_wave
-                       + pass * kRowsPerPass + row_in_pass;
-        if (row_global >= M) { all_rows_in_bounds = false; break; }
-    }
-    bool cols_in_bounds = (col_global + kElemsPerLane <= N);
-
-    if (all_rows_in_bounds && cols_in_bounds) {
-        #pragma unroll
-        for (int pass = 0; pass < kPasses; ++pass) {
-            int row_global = row_base_global + row_offset_in_wave
-                           + pass * kRowsPerPass + row_in_pass;
-            *(EpiRow16F32<Element_O>*)(d_ptr + row_global * ldd + col_global)
-                = buf[pass];
-        }
-    } else {
-        #pragma unroll
-        for (int pass = 0; pass < kPasses; ++pass) {
-            int row_global = row_base_global + row_offset_in_wave
-                           + pass * kRowsPerPass + row_in_pass;
-            if (row_global >= M) continue;
-            if (cols_in_bounds) {
-                *(EpiRow16F32<Element_O>*)(d_ptr + row_global * ldd + col_global)
-                    = buf[pass];
-            } else {
-                #pragma unroll
-                for (int i = 0; i < kElemsPerLane; ++i) {
-                    if (col_global + i < N) {
-                        d_ptr[row_global * ldd + col_global + i] = buf[pass].v[i];
-                    }
-                }
-            }
-        }
-    }
-}
-
-
-template<typename Element_O, int WARP_M, int WARP_N>
-__device__ __forceinline__ void epi_writeback_slices_f32(
-    Element_O* lds_slab, Element_O* d_ptr, int ldd, int M, int N,
-    int row_base_global, int col_base_global,
-    int consumer_id, int lane_id,
-    const EpiUnitF32<Element_O>* unit_src)
-{
-    using P = EpiPassF32<WARP_M, WARP_N, Element_O>;
-    constexpr int kSliceRows = P::kRowsInFlight;
-    constexpr int kPasses    = P::kPasses;
-
-    #pragma unroll
-    for (int slice = 0; slice < kPasses; ++slice) {
-        epi_store_slice_f32<Element_O, WARP_M, WARP_N>(
-            lds_slab, lane_id, slice, unit_src);
-
-        __builtin_hcu_sched_barrier(0);
-        asm volatile("s_waitcnt lgkmcnt(0)\n");
-        __builtin_hcu_sched_barrier(0);
-
-        epi_load_lds_and_store_global_f32<Element_O, WARP_M, WARP_N>(
-            lds_slab, d_ptr, ldd,
-            row_base_global, col_base_global,
-            slice * kSliceRows,
-            M, N, lane_id);
-
-        if (slice + 1 < kPasses) {
-            __builtin_hcu_sched_barrier(0);
-            asm volatile("s_waitcnt lgkmcnt(0)\n");
-            __builtin_hcu_sched_barrier(0);
-        }
-    }
-}
-
-
-template<typename Element_O, int WARP_M, int WARP_N>
-__device__ __forceinline__ void gemm_epilogue_writeback_f32(
-    Element_O* d_ptr, int ldd, int M, int N,
-    int row_base_global, int col_base_global,
-    int consumer_id, int lane_id,
-    union_vec4_fp32* acc_o_flat,
-    Element_O* lds_scratch_base,
-    const union_vec16_dword* scale_regs,
-    bool has_scale,
-    float alpha, float beta)
-{
-    static_assert(sizeof(Element_O) == 4, "fp32 epilogue is for float output only");
-    using G = EpiGeomF32<WARP_N, Element_O>;
-    using P = EpiPassF32<WARP_M, WARP_N, Element_O>;
-    constexpr int kSubM     = WARP_M / 16;
-    constexpr int kSubN     = WARP_N / 16;
-    constexpr int kTotalSub = kSubM * kSubN;
-    constexpr int kSliceRows = P::kRowsInFlight;
-
-    if (alpha != 1.0f) {
-        const vec4_fp32 alpha4 = {alpha, alpha, alpha, alpha};
-        #pragma unroll
-        for (int i = 0; i < kTotalSub; ++i) {
-            acc_o_flat[i].f32 = acc_o_flat[i].f32 * alpha4;
-        }
-    }
-
-    auto acc_writeback = [&](int i, int v, const vec2_fp32& scaled) {
-        acc_o_flat[i].f32x2[v] = scaled;
-    };
-
-    if (has_scale) {
-        if (beta != 0.0f) {
-            #pragma unroll
-            for (int i = 0; i < kTotalSub; ++i) {
-                const int m_local = i / kSubN;
-                const int n_local = i % kSubN;
-                const int row_g = row_base_global + m_local * 16 + (lane_id & 15);
-                const int col_g = col_base_global + n_local * 16 + (lane_id >> 4) * 4;
-                const float sa = scale_regs[0].f[m_local];
-                const float* sb = scale_regs[1].f;
-                float c[4];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    c[j] = (row_g < M && col_g + j < N)
-                               ? (float)d_ptr[(int64_t)row_g * ldd + col_g + j]
-                               : 0.0f;
-                #pragma unroll
-                for (int v = 0; v < 2; ++v) {
-                    vec2_fp32 scaled = acc_o_flat[i].f32x2[v];
-                    scaled[0] *= sa * sb[n_local * 4 + (v * 2)];
-                    scaled[1] *= sa * sb[n_local * 4 + (v * 2) + 1];
-                    scaled[0] += beta * c[v * 2];
-                    scaled[1] += beta * c[v * 2 + 1];
-                    acc_writeback(i, v, scaled);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int i = 0; i < kTotalSub; ++i) {
-                #pragma unroll
-                for (int v = 0; v < 2; ++v) {
-                    vec2_fp32 scaled = acc_o_flat[i].f32x2[v];
-                    const int m_local = i / kSubN;
-                    const int n_local = i % kSubN;
-                    const float sa = scale_regs[0].f[m_local];
-                    const float* sb = scale_regs[1].f;
-                    scaled[0] *= sa * sb[n_local * 4 + (v * 2)];
-                    scaled[1] *= sa * sb[n_local * 4 + (v * 2) + 1];
-                    acc_writeback(i, v, scaled);
-                }
-            }
-        }
-    } else {
-        if (beta != 0.0f) {
-            #pragma unroll
-            for (int i = 0; i < kTotalSub; ++i) {
-                const int m_local = i / kSubN;
-                const int n_local = i % kSubN;
-                const int row_g = row_base_global + m_local * 16 + (lane_id & 15);
-                const int col_g = col_base_global + n_local * 16 + (lane_id >> 4) * 4;
-                float c[4];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    c[j] = (row_g < M && col_g + j < N)
-                               ? (float)d_ptr[(int64_t)row_g * ldd + col_g + j]
-                               : 0.0f;
-                #pragma unroll
-                for (int v = 0; v < 2; ++v) {
-                    vec2_fp32 scaled = acc_o_flat[i].f32x2[v];
-                    scaled[0] += beta * c[v * 2];
-                    scaled[1] += beta * c[v * 2 + 1];
-                    acc_writeback(i, v, scaled);
-                }
-            }
-        } else {
-
-        }
-    }
-
-
-    Element_O* lds_slab = reinterpret_cast<Element_O*>(
-        reinterpret_cast<char*>(lds_scratch_base)
-        + consumer_id * (kSliceRows * G::kRowBytes));
-
-
-    epi_writeback_slices_f32<Element_O, WARP_M, WARP_N>(
-        lds_slab, d_ptr, ldd, M, N, row_base_global, col_base_global,
-        consumer_id, lane_id,
-        reinterpret_cast<const EpiUnitF32<Element_O>*>(acc_o_flat));
-}
-
 using bf16x8_bits =
     __attribute__((__vector_size__(8 * sizeof(uint16_t)))) uint16_t;
 union bf16x8_pair_bits {
     bf16x8_bits u16x8;
     vec2_bf16 pair[4];
 };
-
-__device__ __forceinline__ uint16_t pair32_bf16_bits(float value) {
-    union FloatBits {
-        float f;
-        uint32_t u;
-    };
-    FloatBits bits;
-    bits.f = value;
-    const uint32_t lsb = (bits.u >> 16) & 1u;
-    bits.u += 0x7fffu + lsb;
-    return static_cast<uint16_t>(bits.u >> 16);
-}
-
 
 template<typename Element_O>
 __device__ __forceinline__ void pair32_writeback_bf16(
@@ -1027,7 +345,6 @@ __device__ __forceinline__ void pair32_writeback_bf16(
     int lane_id,
     union_vec4_fp32* acc_o,
     const union_vec16_dword* scale_regs,
-    bool has_scale,
     float alpha) {
     static_assert(sizeof(Element_O) == 2,
                   "pair32 WASP currently writes a 2-byte output");
@@ -1041,8 +358,7 @@ __device__ __forceinline__ void pair32_writeback_bf16(
 #pragma unroll
     for (int m_loop = 0; m_loop < GemmTraitsPC::kBlockM / 16; ++m_loop) {
         const int row = row_base + m_loop * 16 + lane_row;
-        const float row_scale =
-            has_scale ? scale_regs[0].f[m_loop] : 1.0f;
+        const float row_scale = scale_regs[0].f[m_loop];
         bf16x8_pair_bits out_bits;
         const vec2_fp32 row_alpha = {row_scale * alpha, row_scale * alpha};
 #pragma unroll
@@ -1052,8 +368,8 @@ __device__ __forceinline__ void pair32_writeback_bf16(
                 acc_o[m_loop * 2 + 1].f32[r],
             };
             const vec2_fp32 col_scale = {
-                has_scale ? scale_regs[1].f[2 * r] : 1.0f,
-                has_scale ? scale_regs[1].f[2 * r + 1] : 1.0f,
+                scale_regs[1].f[2 * r],
+                scale_regs[1].f[2 * r + 1],
             };
             scaled = scaled * row_alpha;
             scaled = scaled * col_scale;
@@ -1103,28 +419,22 @@ __device__ __forceinline__ void producer_body(
     constexpr uint32_t A_stage_bytes_ct = (uint32_t)GemmTraitsPC::A_stage_bytes;
     const uint32_t prod_slab_off = (uint32_t)(prod_id * (int)GemmTraitsPC::A_slab_bytes);
 
+    const int32_t expert_id =
+        __builtin_hcu_readfirstlane(params.m_indices[by * kBlockM]);
+    const uint32_t scale_lds_base =
+        (uint32_t)((n_stages & 1) * (int)GemmTraitsPC::A_stage_bytes);
+    const uint32_t tid4 = ((uint32_t)lane_id << 2) + (uint32_t)(prod_id * 256);
+    const uint32_t ga = (uint32_t)(by * kBlockM * 4) + tid4;
+    const uint32_t gb = (uint32_t)(bx * kBlockN * 4) + tid4;
+    uint32_t la = 0;
 
-    const bool has_scale = (params.scale_a_ptr != nullptr);
-    uint32_t ga = 0, gb = 0, la = 0;
-    buffer_rsrc_t sa_rsrc{}, sb_rsrc{};
-    if (has_scale) {
-        const int32_t expert_id =
-            __builtin_hcu_readfirstlane(params.m_indices[by * kBlockM]);
-        const uint32_t scale_lds_base =
-            (uint32_t)((n_stages & 1) * (int)GemmTraitsPC::A_stage_bytes);
-        const uint32_t tid4 = ((uint32_t)lane_id << 2) + (uint32_t)(prod_id * 256);
-        ga = (uint32_t)(by * kBlockM * 4) + tid4;
-        gb = (uint32_t)(bx * kBlockN * 4) + tid4;
-
-
-        asm volatile("v_add_u32_e32 %0, %1, %2" : "=v"(la) : "v"(tid4), "v"(scale_lds_base));
-        sa_rsrc = make_buffer_rsrc<false>(
-            reinterpret_cast<const float*>(params.scale_a_ptr), 4, (uint32_t)(params.m * 4));
-        sb_rsrc = make_buffer_rsrc<false>(
-            reinterpret_cast<const float*>(params.scale_b_ptr)
-                + static_cast<int64_t>(expert_id) * params.n,
-            4, (uint32_t)(params.n * 4));
-    }
+    asm volatile("v_add_u32_e32 %0, %1, %2" : "=v"(la) : "v"(tid4), "v"(scale_lds_base));
+    buffer_rsrc_t sa_rsrc = make_buffer_rsrc<false>(
+        reinterpret_cast<const float*>(params.scale_a_ptr), 4, (uint32_t)(params.m * 4));
+    buffer_rsrc_t sb_rsrc = make_buffer_rsrc<false>(
+        reinterpret_cast<const float*>(params.scale_b_ptr)
+            + static_cast<int64_t>(expert_id) * params.n,
+        4, (uint32_t)(params.n * 4));
 
     const int k_last_stage = n_stages - 1;
     const int k_left_last  = K - k_last_stage * kStageK;
@@ -1212,27 +522,19 @@ __device__ __forceinline__ void producer_body(
         flash::wait_all_warp_arrived();
     }
 
-    if (has_scale) {
-
-
-        flash::wait_all_warp_arrived();
-        float sa, sb;
-        const uint32_t zero = 0;
-        asm volatile("buffer_load_dword %0, %1, %2, %3 offen offset:0\n\t"
-                     : "=&v"(sa) : "v"(ga), "s"(sa_rsrc), "s"(zero) : "memory");
-        asm volatile("buffer_load_dword %0, %1, %2, %3 offen offset:0\n\t"
-                     : "=&v"(sb) : "v"(gb), "s"(sb_rsrc), "s"(zero) : "memory");
-        asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
-        asm volatile("ds_write_b32 %0, %1\n\t" :: "v"(la), "v"(sa) : "memory");
-        asm volatile("ds_write_b32 %0, %1 offset:1024\n\t" :: "v"(la), "v"(sb) : "memory");
-        asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
-        flash::wait_all_warp_arrived();
-        flash::wait_all_warp_arrived();
-    } else {
-
-        flash::wait_all_warp_arrived();
-        flash::wait_all_warp_arrived();
-    }
+    flash::wait_all_warp_arrived();
+    float sa, sb;
+    const uint32_t zero = 0;
+    asm volatile("buffer_load_dword %0, %1, %2, %3 offen offset:0\n\t"
+                 : "=&v"(sa) : "v"(ga), "s"(sa_rsrc), "s"(zero) : "memory");
+    asm volatile("buffer_load_dword %0, %1, %2, %3 offen offset:0\n\t"
+                 : "=&v"(sb) : "v"(gb), "s"(sb_rsrc), "s"(zero) : "memory");
+    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+    asm volatile("ds_write_b32 %0, %1\n\t" :: "v"(la), "v"(sa) : "memory");
+    asm volatile("ds_write_b32 %0, %1 offset:1024\n\t" :: "v"(la), "v"(sb) : "memory");
+    asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
+    flash::wait_all_warp_arrived();
+    flash::wait_all_warp_arrived();
 }
 
 
@@ -1256,9 +558,6 @@ __device__ __forceinline__ void consumer_body(
     const int row_in_tile = lane_id & 15;
     const int col_group   = lane_id >> 4;
     const int n_stages = ceil_div(params.k, kStageK);
-
-
-    const bool has_scale = (params.scale_a_ptr != nullptr);
 
     const int M = params.m, N = params.n;
     const int ldd = params.d_stride;
@@ -1329,12 +628,13 @@ __device__ __forceinline__ void consumer_body(
 
 
     auto buffer_load_b = [&]<int BUF>(int stage_id) {
+        const int load_col_group = pair32_lane_id_after_vgpr_resize() >> 4;
         const int n32_band = bx * (kBlockN / 32) + consumer_id;
         const int64_t tile0 =
             (static_cast<int64_t>(expert_id) * (params.k / 64) +
              stage_id * 2) * b_n32_tiles + n32_band;
         const int64_t row_offset =
-            (((tile0 * 2) * 4 + col_group) * 16 + row_in_tile) * 16;
+            (((tile0 * 2) * 4 + load_col_group) * 16 + row_in_tile) * 16;
         constexpr int kPairStrideBytes = 4 * 16 * 16;
 
         buffer_load_i32x4_pair32(
@@ -1348,7 +648,7 @@ __device__ __forceinline__ void consumer_body(
 
         const int64_t tile1 = tile0 + b_n32_tiles;
         const int64_t row_offset1 =
-            (((tile1 * 2) * 4 + col_group) * 16 + row_in_tile) * 16;
+            (((tile1 * 2) * 4 + load_col_group) * 16 + row_in_tile) * 16;
         buffer_load_i32x4_pair32(
             reinterpret_cast<const char*>(params.b_ptr),
             b_regs[BUF].d4[2],
@@ -1453,31 +753,29 @@ __device__ __forceinline__ void consumer_body(
         }
     }
 
-
-    if (has_scale) {
-        const uint32_t scale_lds_base =
-            (uint32_t)((n_stages & 1) * (int)GemmTraitsPC::A_stage_bytes);
-        const uint32_t sa_base = scale_lds_base + (uint32_t)(row_in_tile * 4);
-        const uint32_t sb_base = scale_lds_base + 1024u
-                               + (uint32_t)((consumer_id * 32 + col_group * 8) * 4);
-        ds_read_scale_pc(
-            sa_base, sb_base,
-            b_regs[0].f[0],  b_regs[0].f[1],  b_regs[0].f[2],  b_regs[0].f[3],
-            b_regs[0].f[4],  b_regs[0].f[5],  b_regs[0].f[6],  b_regs[0].f[7],
-            b_regs[0].f[8],  b_regs[0].f[9],  b_regs[0].f[10], b_regs[0].f[11],
-            b_regs[0].f[12], b_regs[0].f[13], b_regs[0].f[14], b_regs[0].f[15],
-            b_regs[1].d4[0], b_regs[1].d4[1]);
-        flash::wait_lds_data_arrived<true>(0);
-    }
+    const uint32_t scale_lds_base =
+        (uint32_t)((n_stages & 1) * (int)GemmTraitsPC::A_stage_bytes);
+    const uint32_t sa_base = scale_lds_base + (uint32_t)(row_in_tile * 4);
+    const uint32_t sb_base = scale_lds_base + 1024u
+                           + (uint32_t)((consumer_id * 32 + col_group * 8) * 4);
+    ds_read_scale_pc(
+        sa_base, sb_base,
+        b_regs[0].f[0],  b_regs[0].f[1],  b_regs[0].f[2],  b_regs[0].f[3],
+        b_regs[0].f[4],  b_regs[0].f[5],  b_regs[0].f[6],  b_regs[0].f[7],
+        b_regs[0].f[8],  b_regs[0].f[9],  b_regs[0].f[10], b_regs[0].f[11],
+        b_regs[0].f[12], b_regs[0].f[13], b_regs[0].f[14], b_regs[0].f[15],
+        b_regs[1].d4[0], b_regs[1].d4[1]);
+    flash::wait_lds_data_arrived<true>(0);
 
 
     Element_O* d_ptr = reinterpret_cast<Element_O*>(params.d_ptr);
+    const int writeback_lane_id = pair32_lane_id_after_vgpr_resize();
     pair32_writeback_bf16<Element_O>(
         d_ptr, ldd, M, N,
         by * kBlockM,
         b_col_start,
-        consumer_id, lane_id,
-        acc_o, b_regs, has_scale, params.alpha);
+        consumer_id, writeback_lane_id,
+        acc_o, b_regs, params.alpha);
 }
 
 
@@ -1517,8 +815,8 @@ bool pair32_wasp_is_gfx938() {
     int device_id = 0;
     TORCH_CHECK(hipGetDevice(&device_id) == hipSuccess,
                 "failed to get HIP device");
-    hipDeviceProp_t_v2 prop{};
-    TORCH_CHECK(hipGetDeviceProperties_v2(&prop, device_id) == hipSuccess,
+    hipDeviceProp_t prop{};
+    TORCH_CHECK(hipGetDeviceProperties(&prop, device_id) == hipSuccess,
                 "failed to query HIP device properties");
     return std::string(prop.gcnArchName).find("gfx938") == 0;
 }
