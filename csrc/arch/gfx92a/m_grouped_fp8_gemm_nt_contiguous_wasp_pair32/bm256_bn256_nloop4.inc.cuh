@@ -1551,10 +1551,17 @@ torch::Tensor run(
                 "scales must be float32");
     TORCH_CHECK(m_indices.scalar_type() == at::kInt,
                 "m_indices must be int32");
-    TORCH_CHECK(input.dim() == 2 && packed_weight.dim() == 7 &&
-                    output.dim() == 2 && input_scale.dim() == 1 &&
-                    weight_scale.dim() == 2 && m_indices.dim() == 1,
-                "invalid tensor rank for contiguous pair32 WASP");
+    TORCH_CHECK(input.dim() == 2, "input must be 2D [M,K]");
+    TORCH_CHECK(packed_weight.dim() == 7,
+                "packed_weight must be 7D");
+    TORCH_CHECK(output.dim() == 2, "output must be 2D [M,N]");
+    TORCH_CHECK(m_indices.dim() == 1, "m_indices must be 1D");
+    TORCH_CHECK(input_scale.dim() == 1 ||
+                    (input_scale.dim() == 2 && input_scale.size(1) == 1),
+                "input_scale must be 1D [M] or 2D [M,1]");
+    TORCH_CHECK(weight_scale.dim() == 2 ||
+                    (weight_scale.dim() == 3 && weight_scale.size(2) == 1),
+                "weight_scale must be 2D [E,N] or 3D [E,N,1]");
     TORCH_CHECK(packed_weight.size(3) == 2 &&
                     packed_weight.size(4) == 4 &&
                     packed_weight.size(5) == 16 &&
