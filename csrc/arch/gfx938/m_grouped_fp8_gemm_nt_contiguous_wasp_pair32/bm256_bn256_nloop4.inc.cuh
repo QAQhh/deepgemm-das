@@ -143,6 +143,7 @@ __device__ __forceinline__ vec4_fp32 mmac_4interleave_b8(
     return __builtin_hcu_mmac_f32_16x16x32_fp8_fp8(v1, v2, v3, 0, 0);
 #else
     return v3;
+#endif
 }
 
 __host__ __device__ __forceinline__ bhalf_t float2bfloat16_nonan(float f) {
