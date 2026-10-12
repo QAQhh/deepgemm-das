@@ -109,42 +109,50 @@ def _resolve_shuffle_unique(shuffle_unique: int) -> int:
     return value
 
 
-def _resolve_i8_layout_mode(mode: Any) -> int:
-    value = int(mode)
-    if value not in _I8_LAYOUT_MODES:
-        raise ValueError(
-            "INT8 layout mode must be 1 (W6 HIPC layout) or "
-            f"2 (masked-layout ASM), got {mode}"
+def _check_pair32_weight(weight: torch.Tensor) -> torch.Tensor:
+    if weight.dim() != 3:
+        raise ValueError(f"weight must be [E,N,K], got {tuple(weight.shape)}")
+    if weight.element_size() != 1:
+        raise ValueError(f"weight must have one-byte elements, got dtype={weight.dtype}")
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    _, n, k = weight.shape
+    if n % 256 != 0:
+        raise ValueError(f"N={n} must satisfy N%256==0")
+    if k % 64 != 0:
+        raise ValueError(f"K={k} must satisfy K%64==0")
+    return weight
+
+def pack_fp8_weight_pair32(weight_enk: torch.Tensor) -> torch.Tensor:
+    weight = _check_pair32_weight(weight_enk)
+    experts, n, k = weight.shape
+    stride_n, stride_k = weight.stride()[1:]
+    packed = torch.empty(
+        (experts, k // 64, n // 32, 2, 4, 16, 16),
+        device=weight.device,
+        dtype=weight.dtype,
+    )
+    for expert in range(experts):
+        source_view = torch.as_strided(
+            weight[expert],
+            size=(n // 32, 2, 4, 4, k // 64, 4, 16),
+            stride=(
+                32 * stride_n,
+                stride_n,
+                8 * stride_n,
+                2 * stride_n,
+                64 * stride_k,
+                16 * stride_k,
+                stride_k,
+            ),
         )
-    return value
-
-
-def _resolve_i8_layout_mode_from_config(config: Optional[dict[str, Any]]) -> int:
-    if config is None or "MODE" not in config:
-        return I8_LAYOUT_MODE_DEFAULT
-    value = int(config["MODE"])
-    if value in _I8_LAYOUT_MODES:
-        return value
-    return I8_LAYOUT_MODE_DEFAULT
-
-
-def _strip_i8_layout_mode_from_config(config: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    if config is None or "MODE" not in config:
-        return config
-    value = int(config["MODE"])
-    if value not in _I8_LAYOUT_MODES:
-        return config
-    stripped = dict(config)
-    stripped.pop("MODE", None)
-    return stripped or None
-
-
-def _is_gfx936_contiguous_arch(arch: str) -> bool:
-    return arch in ("gfx936", "gfx92a", "gfx928")
+        packed_view = source_view.permute(4, 0, 1, 5, 3, 2, 6)
+        packed[expert].copy_(packed_view.contiguous().view_as(packed[expert]))
+    return packed
 
 
 def _is_fp8_low_latency_arch(arch: str) -> bool:
-    return arch == "gfx938"
+    return arch == "gfx938" or arch == "gfx92a"
 
 
 def pack_i8_weight_gfx936_w6(weight_enk: torch.Tensor) -> torch.Tensor:
@@ -489,6 +497,7 @@ def marlin_i8_masked_weight(
     if arch == "gfx92a":
         return pack_i8_weight_gfx936_w6(weight)
     if arch == "gfx938":
+        # return pack_fp8_weight_pair32(weight)
         return pack_int8_weight_w6_ll(weight)
     raise RuntimeError(
         f"marlin_i8_masked_weight does not support GPU arch {arch}; "
@@ -515,11 +524,12 @@ def marlin_fp8_masked_weight(
     arch: Optional[str] = None,
 ) -> torch.Tensor:
     arch = _resolve_arch(arch)
-    if _is_fp8_low_latency_arch(arch):
-        return pack_int8_weight_w6_ll(weight)
+    # if _is_fp8_low_latency_arch(arch):
+    if arch == "gfx938":
+        return pack_fp8_weight_pair32(weight)
     if arch == "gfx92a":
         return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
-    raise RuntimeError(f"marlin_fp8_masked_weight does not support GPU arch {arch}; expected gfx938")
+    raise RuntimeError(f"marlin_fp8_masked_weight does not support GPU arch {arch}; expected gfx92a/gfx938")
 
 
 def marlin_fp8_contiguous_weight(
@@ -528,10 +538,11 @@ def marlin_fp8_contiguous_weight(
     arch: Optional[str] = None,
 ) -> torch.Tensor:
     arch = _resolve_arch(arch)
-    if _is_fp8_low_latency_arch(arch):
-        return pack_int8_weight_w6_ll(weight)
+    # if _is_fp8_low_latency_arch(arch):
+    if arch == "gfx938":
+        return pack_fp8_weight_pair32(weight)
     if arch == "gfx92a":
-        return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
+       return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
     raise RuntimeError(f"marlin_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx92a/gfx938/gfx946")
 
 

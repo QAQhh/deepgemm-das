@@ -2,6 +2,7 @@ import torch
 from typing import Optional, Dict, Any, List, NamedTuple, Tuple
 import functools
 import os
+
 from . import op
 from .config_deepgemm import gemm_deepgemm_masked_config
 from .config import get_deepgemm_groupgemm_w8a8_config
@@ -12,8 +13,6 @@ from .group_gemm_weight_pack import (
     I8_LAYOUT_MODE_MASKED_LAYOUT_ASM,
     I8_LAYOUT_MODE_W6_HIPC,
     _get_current_gfx_arch,
-    _is_gfx936_contiguous_arch,
-    _resolve_i8_layout_mode_from_config,
     _resolve_shuffle_unique,
 )
 from .configs.w4a8_masked_hipc import select_w4a8_hipc_masked_mode
@@ -267,6 +266,45 @@ def m_grouped_i8_gemm_nt_masked(
         "expected gfx936/gfx92a/gfx928 or gfx938"
     )
 
+
+def m_grouped_fp8_gemm_nt_masked(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    block_wise: bool = False,
+    cu: Optional[int] = None,
+) -> torch.Tensor:
+    from .m_group_gemm import m_grouped_fp8_gemm_nt_masked_pair32
+    from .m_group_gemm import m_grouped_w8a8_gemm_nt_masked_ll
+
+    arch = _get_current_gfx_arch()
+    if arch == "gfx938":
+        return m_grouped_fp8_gemm_nt_masked_pair32(
+            a,
+            b,
+            d,
+            masked_m,
+            expected_m_per_group,
+            config=config
+        )
+
+    if arch == "gfx92a":
+        return m_grouped_w8a8_gemm_nt_masked_ll(
+            a,
+            b,
+            d,
+            masked_m,
+            expected_m_per_group,
+            config,
+            block_wise=block_wise,
+            cu=cu,
+        ) # 内核 k_grouped_gemm
 
 
 def _i8_masked_layout_asm_impl(

@@ -41,16 +41,15 @@ GFX936_GFX938_SHARED_SOURCES = [
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_sparse.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_grouped_sparse.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/opus/paged_mqa_logits_opus.cu',
+    'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32.cu'
 ]
 
 GFX92a_SOURCES = [
     './csrc/arch/gfx92a/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx92a/wfp4a16_masked_launch.cu',
     './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_contiguous.cu',
-    # # 未完成
-    # './csrc/arch/gfx92a/m_grouped_w4a8_gemm_nt_contiguous.cu',
-    # # 测试
-    # './csrc/arch/gfx936_gfx938_shared/m_grouped_w8a8_gemm_nt_masked_hipc_persistent_kernel.cu',
+    './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_contiguous_pair32.cu',
+    './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_masked_pair32.cu'
 ]
 
 
@@ -76,6 +75,8 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/tf32_hc_pernorm_gemm.cu',
     './csrc/arch/gfx938/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx938/wfp4a16_masked_launch.cu',
+    './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_pair32.cu',
+    './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32.cu'
 ]
 
 
