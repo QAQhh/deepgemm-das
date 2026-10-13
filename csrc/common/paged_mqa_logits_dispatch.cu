@@ -55,6 +55,7 @@ bool is_one_of(int64_t value, std::initializer_list<int64_t> values) {
 // This is the only cross-implementation selection point. Device tensor contents,
 // including context_lens and block_table, must not affect the selected backend.
 Backend select_backend(const torch::Tensor& q,
+                       const torch::Tensor& cache, int64_t max_model_len,
                        const std::string& implementation, int64_t kernel_id, bool gfx936,
                        bool opus_supported, bool native_supported) {
     std::string requested = implementation;
@@ -84,8 +85,13 @@ Backend select_backend(const torch::Tensor& q,
     if (!native_supported) return Backend::opus;
     if (!opus_supported) return Backend::native;
 
-    // Prefer OPUS for supported single-request shapes on either architecture.
-    return !gfx936 || q.size(0) == 1 ? Backend::opus : Backend::native;
+    if (!gfx936) return Backend::opus;
+    // On gfx936, OPUS favors one query or a small single-request cache.
+    // Multi-query requests with larger cache storage favor native KV reuse.
+    // Use allocation metadata only: graph replay may change device lengths.
+    const bool small_single = q.size(0) == 1 &&
+        (q.size(1) == 1 || cache.size(0) * cache.size(1) <= max_model_len / 2);
+    return small_single ? Backend::opus : Backend::native;
 }
 
 void print_debug_info(const torch::Tensor& q,
@@ -165,7 +171,8 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
         TORCH_CHECK(q.is_cuda(), "paged_mqa_logits: prefix prefill requires GPU tensors");
         const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(device_of(q));
         const auto& device = get_device_info(q.get_device());
-        select_backend(q, implementation, kernel_id, device.gfx936, false, device.gfx936);
+        select_backend(q, fused_kv_cache, max_model_len, implementation, kernel_id,
+                       device.gfx936, false, device.gfx936);
         TORCH_CHECK(!out, "paged_mqa_logits: prefix prefill does not support supplied out");
 #if defined(DEEPGEMM_ENABLE_GFX936)
         auto result = paged_mqa_logits_prefill_native(
@@ -241,7 +248,8 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                      is_one_of(next_n, {1, 2})) ||
                                     (int8_cache && q_dtype == at::kChar && next_n >= 1 && next_n <= 5) ||
                                     (half_cache && q_dtype == cache_dtype && next_n >= 1 && next_n <= 5));
-    const Backend backend = select_backend(q, implementation, kernel_id, gfx936,
+    const Backend backend = select_backend(q, fused_kv_cache, max_model_len,
+                                           implementation, kernel_id, gfx936,
                                            opus_supported, native_supported);
     const char* debug = std::getenv("DEEPGEMM_PAGED_MQA_LOGITS_DEBUG");
     if (debug && std::strcmp(debug, "1") == 0) {
@@ -283,7 +291,7 @@ std::vector<torch::Tensor> sparse_mqa_logits(
                 "sparse MQA: invalid max_model_len, num_warps, persistent_ctas, or group_size");
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(device_of(q));
     const auto& device = get_device_info(q.get_device());
-    select_backend(q, "auto", -1, device.gfx936, false, true);
+    select_backend(q, cache, max_model_len, "auto", -1, device.gfx936, false, true);
     if (independent_rows) {
         TORCH_CHECK(cache.is_contiguous(), "sparse MQA: independent-row cache must be contiguous");
     }

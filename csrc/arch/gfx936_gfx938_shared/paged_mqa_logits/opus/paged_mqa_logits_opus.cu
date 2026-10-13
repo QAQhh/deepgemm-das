@@ -4,6 +4,7 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include "paged_mqa_logits/opus/paged_mqa_logits.h"
 #include "kernels.cuh"
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <optional>
@@ -15,10 +16,13 @@ namespace {
 void launch_half(const torch::Tensor& q, const torch::Tensor& cache,
                  const torch::Tensor& weights, const torch::Tensor& context,
                  const torch::Tensor& tables, torch::Tensor& output,
-                 int max_len, int kernel_id)
+                 int max_len, int kernel_id, bool clean_logits)
 {
     const int batch=q.size(0), next=q.size(1), heads=q.size(2), page_size=cache.size(1);
     const int tokens=cache.size(0)*page_size, table_width=tables.size(1);
+    // Use only tensor metadata so capture/replay can change device lengths.
+    const int64_t launch_tokens=clean_logits ? max_len :
+        std::min<int64_t>(max_len,int64_t(table_width)*page_size);
     const auto stream=at::hip::getCurrentHIPStream();
     const bool grouped=kernel_id==7;
     const uint8_t* qp=static_cast<const uint8_t*>(q.data_ptr());
@@ -28,10 +32,10 @@ void launch_half(const torch::Tensor& q, const torch::Tensor& cache,
         auto converted_q=torch::empty(q.sizes(),q.options().dtype(at::kHalf));
         hipLaunchKernelGGL(convert_q,dim3((q.numel()+255)/256),dim3(256),0,stream,qp,
             reinterpret_cast<uint16_t*>(converted_q.data_ptr()),static_cast<int>(q.numel()));
-        const dim3 grid(((int64_t(max_len)+255)/256)*next,batch);
+        const dim3 grid(((launch_tokens+255)/256)*next,batch);
 #define FUSED(H,R) hipLaunchKernelGGL((paged_mqa_direct_half<H,R>),grid,dim3(256),0,stream, \
     reinterpret_cast<const uint16_t*>(converted_q.data_ptr()),kp,weights.data_ptr<float>(), \
-    context.data_ptr<int>(),tables.data_ptr<int>(),output.data_ptr<float>(),max_len,table_width)
+    context.data_ptr<int>(),tables.data_ptr<int>(),output.data_ptr<float>(),max_len,table_width,clean_logits)
 #define FUSED_NEXT(H) if(next==1) { FUSED(H,1); } else if(next==2) { FUSED(H,2); } else { FUSED(H,4); }
         if(heads==32) { FUSED_NEXT(32) } else { FUSED_NEXT(64) }
 #undef FUSED_NEXT
@@ -64,20 +68,20 @@ void launch_half(const torch::Tensor& q, const torch::Tensor& cache,
             context.data_ptr<int>(),tables.data_ptr<int>(),flags.data_ptr<int>(),
             compact_context.data_ptr<int>(),compact_tables.data_ptr<int>(),
             batch,max_len,page_size,table_width,2);
-        const dim3 grid((int64_t(max_len)+255)/256,groups);
+        const dim3 grid((launch_tokens+255)/256,groups);
 #define GROUP_FP16(S) hipLaunchKernelGGL((paged_mqa_half_grouped<2,S>),grid,dim3(256),16640,stream, \
     reinterpret_cast<const uint16_t*>(qp),reinterpret_cast<const uint16_t*>(kp),weights.data_ptr<float>(), \
     context.data_ptr<int>(),tables.data_ptr<int>(),output.data_ptr<float>(),batch,max_len,table_width,tokens, \
-    flags.data_ptr<int>(),compact_context.data_ptr<int>(),compact_tables.data_ptr<int>())
+    flags.data_ptr<int>(),compact_context.data_ptr<int>(),compact_tables.data_ptr<int>(),clean_logits)
         if(page_size==1) { GROUP_FP16(1); } else { GROUP_FP16(64); }
 #undef GROUP_FP16
     } else {
-        const dim3 grid(((int64_t(max_len)+255)/256)*next,batch);
+        const dim3 grid(((launch_tokens+255)/256)*next,batch);
         const size_t smem=heads==64 ? 16640 : 16384;
 #define SINGLE(H,S,R) \
     hipLaunchKernelGGL((paged_mqa_fp16_single<H,S,R>),grid,dim3(256),smem,stream, \
         reinterpret_cast<const uint16_t*>(qp),reinterpret_cast<const uint16_t*>(kp),weights.data_ptr<float>(), \
-        context.data_ptr<int>(),tables.data_ptr<int>(),output.data_ptr<float>(),batch,max_len,table_width,tokens)
+        context.data_ptr<int>(),tables.data_ptr<int>(),output.data_ptr<float>(),batch,max_len,table_width,tokens,clean_logits)
 #define NEXT(H,S) if(next==1) { SINGLE(H,S,1); } else if(next==2) { SINGLE(H,S,2); } else { SINGLE(H,S,4); }
         if(heads==32) { if(page_size==1) { NEXT(32,1) } else { NEXT(32,64) } }
         else { if(page_size==1) { NEXT(64,1) } else { NEXT(64,64) } }
@@ -135,8 +139,16 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tensor& cach
     }
     TORCH_CHECK(supported,"paged_mqa_logits: supported architectures are gfx936/gfx938");
     if(kernel_id==-1) {
+        // For gfx938 no-clean, small storage favors persistent tiles. A large
+        // shared prefix can still favor grouped; preserve its allocation band.
+        // Allocation metadata only: retain clean/S1 and every explicit ID.
+        const int64_t physical_tokens=cache.size(0)*cache.size(1);
+        const bool prefer_persistent=!is_gfx936 && !clean_logits && cache.size(1)==64 &&
+            ((reinterpret_cast<uintptr_t>(q.data_ptr()) |
+              reinterpret_cast<uintptr_t>(cache.data_ptr())) % 16)==0 &&
+            (physical_tokens<=max_len/2 || physical_tokens>max_len);
         kernel_id=(heads==32 && next==1 && batch>=32 && max_len>=(is_gfx936?4096:16384) &&
-                   cache.size(0)*cache.size(1)<=2*max_len) ? 7 : 6;
+                   physical_tokens<=2*max_len && !prefer_persistent) ? 7 : 6;
     }
     TORCH_CHECK(kernel_id>=0 && kernel_id<=7,"paged_mqa_logits: kernelId must be in [0,7]");
     TORCH_CHECK(kernel_id>=6 || cache.size(1)==1,"paged_mqa_logits: ID0-5 require S=1");
@@ -156,11 +168,11 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tensor& cach
     if(clean_logits && kernel_id<2)output.fill_(-INFINITY);
     if (is_gfx936) {
         launch_half(q, cache, weights, context, tables, output,
-                    static_cast<int>(max_len), static_cast<int>(kernel_id));
+                    static_cast<int>(max_len), static_cast<int>(kernel_id), clean_logits);
     } else {
 #ifdef DEEPGEMM_ENABLE_GFX938
         launch_paged_mqa_logits_fp8(q, cache, weights, context, tables, output,
-                                    static_cast<int>(max_len), static_cast<int>(kernel_id));
+                                    static_cast<int>(max_len), static_cast<int>(kernel_id), clean_logits);
 #else
         TORCH_CHECK(false, "paged_mqa_logits: OPUS FP8 kernels were not built for gfx938");
 #endif

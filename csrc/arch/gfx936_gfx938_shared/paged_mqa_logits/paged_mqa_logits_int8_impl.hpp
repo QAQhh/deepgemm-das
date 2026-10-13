@@ -30,11 +30,331 @@ inline __device__ __forceinline__ void builtin_i8_mmac(const int8x8_t& reg_a, co
 
 template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 128, int BLOCK_KV = 64, int kBatchSplit,
           int kNumWarps = 4, int kTokensPerWarp = BLOCK_KV>
+__device__ __forceinline__ void
+paged_mqa_logits_int8_persistent_tile_loop(const Element* q, const Element* kv_block, const float* kv_block_scales, const float* weights,
+                        const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
+                      const uint64_t block_table_stride, const int* context_lens, float* logits, const int* block_table,
+                      int work_batch, int work_first, int work_last) {
+    static_assert(kNextN == 1, "Persistent tile reuse supports R=1");
+    const int& warp_idx = threadIdx.x / 64;
+    const int& lane_idx = threadIdx.x % 64;
+    const int& t_id = threadIdx.x;
+
+    static constexpr uint32_t kSwizzleAlignment = kHeadDim * 8;
+
+    static constexpr int K_TILE = 64;
+    static constexpr int Q_TILE = 16;
+    static constexpr int KV_TILE = 16;
+    static constexpr int Q_ITER = constexpr_ceil_div(kNumHeads, Q_TILE);
+    static constexpr int KV_ITER = kTokensPerWarp / KV_TILE;
+    static constexpr int PAGES_PER_WARP = kTokensPerWarp / BLOCK_KV;
+    static constexpr int Stages = kHeadDim / K_TILE;
+    static_assert(std::is_same<Element, int8_t>::value, "Invalid INT8 element type");
+    static_assert(kBatchSplit == BLOCK_KV * kNumWarps, "Invalid INT8 batch split");
+    static_assert(BLOCK_KV == 16 || BLOCK_KV == 32 || BLOCK_KV == 64, "Invalid BLOCK_KV");
+    static_assert(kTokensPerWarp % BLOCK_KV == 0 && kTokensPerWarp <= WARP_SIZE_GPU,
+                            "Invalid tokens per warp");
+
+    extern __shared__ __align__(kSwizzleAlignment) uint8_t smem_buffer[];
+
+    auto* smem_kv_block = reinterpret_cast<uint8_t*>(smem_buffer);
+
+    const auto next_n = kNextN != 1 ? blockIdx.x % kNextN : 0;
+
+    int q_idx = work_batch;
+    int start_kv_idx = work_first * kNumWarps * PAGES_PER_WARP;
+    int kv_idx = start_kv_idx + warp_idx * PAGES_PER_WARP;
+    int context_len = context_lens[q_idx];
+    int num_kv = ceil_div(context_len, BLOCK_KV);
+
+    // Calculate logits KV block offset in advance
+    auto base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
+    auto base_seq_kv_offset = kv_idx * BLOCK_KV;
+
+    if (start_kv_idx >= num_kv) return;
+
+    // fetch Q && Q weights
+    auto gQ = q + q_idx * kNextN * kNumHeads * kHeadDim + next_n * kNumHeads * kHeadDim;
+    constexpr int kAlignmentQ = 16 / sizeof(uint8_t);
+    constexpr int fetch_q_cnt = constexpr_ceil_div(kNumHeads * kHeadDim, kNumWarps * WARP_SIZE_GPU * kAlignmentQ);
+    constexpr int fetch_q_stride = kAlignmentQ * kNumWarps * WARP_SIZE_GPU;
+
+#pragma unroll
+    for (int i = 0; i < fetch_q_cnt; ++i) {
+        auto pos = t_id * kAlignmentQ + i * fetch_q_stride;
+        if (pos + kAlignmentQ <= kNumHeads * kHeadDim) {
+            *reinterpret_cast<i8x16_t*>(&smem_kv_block[pos]) = *reinterpret_cast<const i8x16_t*>(&gQ[pos]);
+        }
+    }
+
+    auto gW = weights + q_idx * kNextN * kNumHeads + next_n * kNumHeads;
+    auto smem_weight = reinterpret_cast<float*>(smem_kv_block + kNumHeads * kHeadDim);
+    if (warp_idx == 0 && lane_idx < kNumHeads) {
+        smem_weight[lane_idx] = gW[lane_idx];
+    }
+
+    constexpr int heads_cnt = Q_ITER;
+    constexpr int K_BLOCK_MAX = kHeadDim / K_TILE;
+    i8x16_t reg_q_operand[heads_cnt][K_BLOCK_MAX];
+
+    __syncthreads();
+    // pre-fetch Q from smem
+    auto base_fetch_lds_Q = lane_idx % 16 * kHeadDim + lane_idx / 16 * 16;
+#pragma unroll
+    for (int i = 0; i < heads_cnt; ++i) {
+#pragma unroll
+        for (int j = 0; j < K_BLOCK_MAX; ++j) {
+            auto offset = base_fetch_lds_Q + i * Q_TILE * kHeadDim + j * K_TILE;
+            if constexpr (kNumHeads < Q_TILE) {
+                reg_q_operand[i][j] = load_padded_q_operand<kNumHeads, Q_TILE, i8x16_t>(
+                    smem_kv_block, offset, i * Q_TILE + lane_idx % Q_TILE);
+            } else {
+                reg_q_operand[i][j] = *reinterpret_cast<i8x16_t*>(&smem_kv_block[offset]);
+            }
+        }
+    }
+
+    // pre-fetch weights
+    float reg_weights[heads_cnt * 4];
+#pragma unroll
+    for (int j = 0; j < Q_ITER; ++j) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if constexpr (kNumHeads < Q_TILE) {
+                reg_weights[j * 4 + k] = load_padded_weight<kNumHeads, Q_TILE>(
+                    smem_weight, j * Q_TILE + k * 4 + lane_idx / Q_TILE);
+            } else {
+                reg_weights[j * 4 + k] = smem_weight[j * 16 + k * 4 + lane_idx / 16];
+            }
+        }
+    }
+
+    __syncthreads();
+    while (true) {
+        // fetch kv block idx
+        int kv_block_idx[PAGES_PER_WARP];
+        uint64_t block_table_offset = q_idx * block_table_stride + kv_idx;
+    #pragma unroll
+        for (int i = 0; i < PAGES_PER_WARP; ++i) {
+            kv_block_idx[i] = kv_idx + i < num_kv ? block_table[block_table_offset + i] : -1;
+        }
+
+        const int kv_scale_stride = kv_cache_stride_bytes / sizeof(float);
+        float kv_scale[KV_ITER];
+        #pragma unroll
+        for (int i = 0; i < KV_ITER; ++i) {
+            const int row = i * KV_TILE + lane_idx % KV_TILE;
+            const int page = kv_block_idx[row / BLOCK_KV];
+            kv_scale[i] = page >= 0 ? kv_block_scales[int64_t(page) * kv_scale_stride + row % BLOCK_KV] : 0.0f;
+        }
+        // fetch kv block
+        constexpr int kAlignmentKV = 16 / sizeof(uint8_t);
+        constexpr int prefetch_kv_stage = KV_ITER >= 2 ? 2 : 1;
+        constexpr int smem_kv_block_per_warp = prefetch_kv_stage * KV_TILE * kHeadDim;
+
+        auto smem_warp_kv_start = smem_kv_block + warp_idx * smem_kv_block_per_warp;
+
+    #pragma unroll
+        for (int i = 0; i < prefetch_kv_stage; ++i) {
+            const int page_delta = i * KV_TILE / BLOCK_KV;
+            const int row_in_page = i * KV_TILE % BLOCK_KV;
+            const int current_block_idx = kv_block_idx[page_delta];
+            auto gKv =
+                current_block_idx != -1 ? kv_block + (int64_t)current_block_idx * BLOCK_KV * (kHeadDim + 4) : kv_block;
+            long glob_kv_desc[2];
+            glob_kv_desc[0] = *reinterpret_cast<const long*>(&gKv);
+            glob_kv_desc[1] = (long)0x20000 << 32 | 0xFFFFFFFE;
+            auto* src = reinterpret_cast<v4i*>(glob_kv_desc);
+            auto glob_stage_offset = row_in_page * kHeadDim;
+            auto smem_per_stage = smem_warp_kv_start + i * KV_TILE * kHeadDim;
+    #pragma unroll
+            for (int j = 0; j < Stages; ++j) {
+                auto smem_ptr = smem_per_stage + j * KV_TILE * K_TILE;
+                auto inner_warp_offset = current_block_idx != -1 ? glob_stage_offset + lane_idx % 4 * kAlignmentKV +
+                                                                       lane_idx / 4 * kHeadDim + j * K_TILE
+                                                                 : -1;
+                buffer_load_lds_x4(src, smem_ptr, inner_warp_offset);
+            }
+        }
+
+        // pre-fetch KV from smem
+        i8x16_t reg_kv_operand;
+
+        auto base_fetch_lds_KV = lane_idx % 16 * K_TILE + lane_idx / 16 * 16;
+
+        int32x4_t acc[Q_ITER][KV_ITER];
+    #pragma unroll
+        for (int q_iter = 0; q_iter < Q_ITER; ++q_iter) {
+    #pragma unroll
+            for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
+                acc[q_iter][kv_iter] = {0, 0, 0, 0};
+            }
+        }
+        float sum_result[KV_ITER] = {0.f};
+        constexpr int num_issue_kv_prefetch = Stages * prefetch_kv_stage;
+
+    #pragma unroll
+        for (uint32_t kv_iter = 0; kv_iter < KV_ITER - prefetch_kv_stage; ++kv_iter) {
+            const uint32_t load_kv_iter = kv_iter + prefetch_kv_stage;
+            const int page_delta = load_kv_iter * KV_TILE / BLOCK_KV;
+            const int row_in_page = load_kv_iter * KV_TILE % BLOCK_KV;
+            const int current_block_idx = kv_block_idx[page_delta];
+            auto gKv =
+                current_block_idx != -1 ? kv_block + (int64_t)current_block_idx * BLOCK_KV * (kHeadDim + 4) : kv_block;
+            long glob_kv_desc[2];
+            glob_kv_desc[0] = *reinterpret_cast<const long*>(&gKv);
+            glob_kv_desc[1] = (long)0x20000 << 32 | 0xFFFFFFFE;
+            auto* src = reinterpret_cast<v4i*>(glob_kv_desc);
+            auto glob_stage_offset = row_in_page * kHeadDim;
+            auto smem_per_stage = smem_warp_kv_start + kv_iter % prefetch_kv_stage * KV_TILE * kHeadDim;
+    #pragma unroll
+            for (uint32_t k_block = 0; k_block < K_BLOCK_MAX; ++k_block) {
+                auto fetch_lds_kv = base_fetch_lds_KV + k_block * K_TILE * KV_TILE;
+                WAIT_VMCNT_LDS(num_issue_kv_prefetch - 1);
+
+                int lds_addr = reinterpret_cast<size_t>(smem_per_stage + fetch_lds_kv);
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("\n ds_read_b128 %0 ,%1\n\t"
+                             "s_waitcnt lgkmcnt(0) \n\t"
+                             "s_barrier \n\t"
+                             : "=v"(reg_kv_operand)
+                             : "v"(lds_addr)
+                             :);
+                __builtin_amdgcn_sched_barrier(0);
+
+                auto smem_ptr = smem_per_stage + k_block * KV_TILE * K_TILE;
+                int inner_warp_offset = current_block_idx != -1 ? glob_stage_offset + lane_idx % 4 * kAlignmentKV +
+                                                                      lane_idx / 4 * kHeadDim + k_block * K_TILE
+                                                                : -1;
+                buffer_load_lds_x4(src, smem_ptr, inner_warp_offset);
+
+    #pragma unroll
+                for (int i = 0; i < Q_ITER; ++i) {
+                    builtin_i8_mmac(reg_kv_operand.front, reg_q_operand[i][k_block].front, acc[i][kv_iter]);
+                    builtin_i8_mmac(reg_kv_operand.rear, reg_q_operand[i][k_block].rear, acc[i][kv_iter]);
+                }
+
+                if (k_block == K_BLOCK_MAX - 1) {
+                    const auto& transform = [&](const uint32_t& j, const uint32_t& k, const int32_t& value) {
+                        return fmaxf(static_cast<float>(value), 0.0f) * reg_weights[j * 4 + k];
+                    };
+
+                    auto& sum = sum_result[kv_iter];
+                    // Intra-thread reduction
+                    for (int j = 0; j < Q_ITER; ++j) {
+                        for (int k = 0; k < 4; ++k) {
+                            sum += transform(j, k, acc[j][kv_iter][k]);
+                        }
+                    }
+
+                    sum *= kv_scale[kv_iter];
+
+    // Inter-thread reduction
+    #pragma unroll
+                    for (uint32_t shfl_idx = 16, j = 0; j < 2; ++j, shfl_idx = shfl_idx << 1) {
+                        sum += __shfl_down_sync(0xffffffffffffffff, sum, shfl_idx);
+                    }
+                }
+            }
+        }
+
+    #pragma unroll
+        for (uint32_t kv_iter = KV_ITER - prefetch_kv_stage; kv_iter < KV_ITER; ++kv_iter) {
+            auto smem_per_stage = smem_warp_kv_start + kv_iter % prefetch_kv_stage * KV_TILE * kHeadDim;
+    #pragma unroll
+            for (uint32_t k_block = 0; k_block < Stages; ++k_block) {
+                auto fetch_lds_kv = base_fetch_lds_KV + k_block * K_TILE * KV_TILE;
+                WAIT_VMCNT_LDS(num_issue_kv_prefetch - (kv_iter - (KV_ITER - prefetch_kv_stage)) * Stages - k_block - 1);
+
+                int lds_addr = reinterpret_cast<size_t>(smem_per_stage + fetch_lds_kv);
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("\n ds_read_b128 %0 ,%1\n\t"
+                             "s_waitcnt lgkmcnt(0) \n\t"
+                             : "=v"(reg_kv_operand)
+                             : "v"(lds_addr)
+                             :);
+                __builtin_amdgcn_sched_barrier(0);
+
+    #pragma unroll
+                for (int i = 0; i < Q_ITER; ++i) {
+                    builtin_i8_mmac(reg_kv_operand.front, reg_q_operand[i][k_block].front, acc[i][kv_iter]);
+                    builtin_i8_mmac(reg_kv_operand.rear, reg_q_operand[i][k_block].rear, acc[i][kv_iter]);
+                }
+
+                if (k_block == K_BLOCK_MAX - 1) {
+                    const auto& transform = [&](const uint32_t& j, const uint32_t& k, const int32_t& value) {
+                        return fmaxf(static_cast<float>(value), 0.0f) * reg_weights[j * 4 + k];
+                    };
+
+                    auto& sum = sum_result[kv_iter];
+                    // Intra-thread reduction
+                    for (int j = 0; j < Q_ITER; ++j) {
+                        for (int k = 0; k < 4; ++k) {
+                            sum += transform(j, k, acc[j][kv_iter][k]);
+                        }
+                    }
+
+                    sum *= kv_scale[kv_iter];
+
+    // Inter-thread reduction
+    #pragma unroll
+                    for (uint32_t shfl_idx = 16, j = 0; j < 2; ++j, shfl_idx = shfl_idx << 1) {
+                        sum += __shfl_down_sync(0xffffffffffffffff, sum, shfl_idx);
+                    }
+                }
+            }
+        }
+
+        __syncthreads();
+        auto* smem_write_back = reinterpret_cast<float*>(smem_kv_block);
+        if (lane_idx < 16) {
+    #pragma unroll
+            for (int i = 0; i < KV_ITER; ++i) {
+                smem_write_back[warp_idx * kTokensPerWarp + i * KV_TILE + lane_idx % 16] = sum_result[i];
+            }
+        }
+        __syncthreads();
+
+        float permuted_result = lane_idx < kTokensPerWarp ? smem_write_back[warp_idx * kTokensPerWarp + lane_idx] : 0.0f;
+
+        // Store into the global memory
+        auto seq_kv_offset = base_seq_kv_offset + lane_idx;
+        if (lane_idx < kTokensPerWarp && seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+            logits[base_logits_offset + seq_kv_offset] = permuted_result;
+        } else if (lane_idx < kTokensPerWarp && seq_kv_offset < logits_stride &&
+                   (seq_kv_offset < context_len)) {
+            logits[base_logits_offset + seq_kv_offset] = -INFINITY;
+        }
+
+        start_kv_idx += kNumWarps * PAGES_PER_WARP;
+        if (start_kv_idx >= work_last * kNumWarps * PAGES_PER_WARP) break;
+        kv_idx = start_kv_idx + warp_idx * PAGES_PER_WARP;
+        base_seq_kv_offset = kv_idx * BLOCK_KV;
+        __syncthreads();
+    }
+}
+
+template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 128, int BLOCK_KV = 64, int kBatchSplit,
+          int kNumWarps = 4, int kTokensPerWarp = BLOCK_KV>
 __attribute__((amdgpu_flat_work_group_size(1, 512))) __global__ void
 paged_mqa_logits_int8(const Element* q, const Element* kv_block, const float* kv_block_scales, const float* weights,
-                      const int, const int, const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
+                      const int batch_size, const int num_kv_blocks, const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
                       const uint64_t block_table_stride, const int* context_lens, float* logits, const int* block_table,
-                      const int*) {
+                      bool clean_logits) {
+    if constexpr (kNextN == 1) {
+        if (!clean_logits) {
+            PagedMqaWorkRange work(context_lens, logits_stride, kNumWarps * kTokensPerWarp, batch_size);
+            int work_batch, work_first, work_last;
+            while (work.next(work_batch, work_first, work_last)) {
+                paged_mqa_logits_int8_persistent_tile_loop<Element, kNextN, kNumHeads, kHeadDim, BLOCK_KV, kBatchSplit, kNumWarps, kTokensPerWarp>(
+                    q, kv_block, kv_block_scales, weights, kv_cache_stride_bytes, logits_stride,
+                    block_table_stride, context_lens, logits, block_table, work_batch, work_first, work_last);
+                __syncthreads(); // Q/KV LDS may be reused by the next request.
+            }
+            return;
+        }
+    }
+
     const int& warp_idx = threadIdx.x / 64;
     const int& lane_idx = threadIdx.x % 64;
     const int& t_id = threadIdx.x;
@@ -71,6 +391,7 @@ paged_mqa_logits_int8(const Element* q, const Element* kv_block, const float* kv
     auto base_seq_kv_offset = kv_idx * BLOCK_KV;
 
     if (start_kv_idx >= num_kv) {
+        if (!clean_logits) return;
         const uint64_t fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
         if (lane_idx < kTokensPerWarp && base_seq_kv_offset + lane_idx < logits_stride) {
             logits[fill_offset] = -INFINITY;
@@ -169,6 +490,7 @@ paged_mqa_logits_int8(const Element* q, const Element* kv_block, const float* kv
 
     // shared data loading complete, invalid warps return in advance
     if (kv_idx >= num_kv) {
+        if (!clean_logits) return;
         const uint64_t fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
         if (lane_idx < kTokensPerWarp && base_seq_kv_offset + lane_idx < logits_stride) {
             logits[fill_offset] = -INFINITY;
@@ -350,7 +672,8 @@ paged_mqa_logits_int8(const Element* q, const Element* kv_block, const float* kv
     auto seq_kv_offset = base_seq_kv_offset + lane_idx;
     if (lane_idx < kTokensPerWarp && seq_kv_offset < context_len - (kNextN - next_n) + 1) {
         logits[base_logits_offset + seq_kv_offset] = permuted_result;
-    } else if (lane_idx < kTokensPerWarp && seq_kv_offset < logits_stride) {
+    } else if (lane_idx < kTokensPerWarp && seq_kv_offset < logits_stride &&
+               (clean_logits || seq_kv_offset < context_len)) {
         logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }
@@ -375,7 +698,7 @@ paged_mqa_logits_int8_multi_next_reg_qw(const Element* q,
                                          const int* context_lens,
                                          float* logits,
                                          const int* block_table,
-                                         const int*) {
+                                         bool clean_logits) {
     constexpr int K_TILE = 64;
     constexpr int Q_TILE = 16;
     constexpr int KV_TILE = 16;
@@ -401,6 +724,7 @@ paged_mqa_logits_int8_multi_next_reg_qw(const Element* q,
     const int num_kv = ceil_div(context_len, BLOCK_KV);
     const int cta_seq_kv_offset = blockIdx.x * kTokensPerCta;
     if (cta_seq_kv_offset >= num_kv * BLOCK_KV) {
+        if (!clean_logits) return;
         #pragma unroll
         for (int next_n = 0; next_n < kNextN; ++next_n) {
             const int seq_kv_offset = cta_seq_kv_offset + t_id;
@@ -534,7 +858,8 @@ paged_mqa_logits_int8_multi_next_reg_qw(const Element* q,
                 const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
                 if (tile_valid && seq_kv_offset < context_len - (kNextN - next_n) + 1) {
                     logits[base_logits_offset + seq_kv_offset] = sum;
-                } else if (seq_kv_offset < logits_stride) {
+                } else if (seq_kv_offset < logits_stride &&
+                           (clean_logits || seq_kv_offset < context_len)) {
                     logits[base_logits_offset + seq_kv_offset] = -INFINITY;
                 }
             }
@@ -548,7 +873,7 @@ __attribute__((amdgpu_flat_work_group_size(1, 512))) __global__ void
 paged_mqa_logits_int8_small_block(const Element* q, const Element* kv_block, const float* kv_block_scales,
                                   const float* weights, const int, const int, const uint64_t kv_cache_stride_bytes,
                                   const uint64_t logits_stride, const uint64_t block_table_stride,
-                                  const int* context_lens, float* logits, const int* block_table, const int*) {
+                                  const int* context_lens, float* logits, const int* block_table, bool clean_logits) {
     const int& warp_idx = threadIdx.x / 64;
     const int& lane_idx = threadIdx.x % 64;
     const int& t_id = threadIdx.x;
@@ -584,6 +909,7 @@ paged_mqa_logits_int8_small_block(const Element* q, const Element* kv_block, con
     auto base_seq_kv_offset = warp_kv_idx * BLOCK_KV;
 
     if (start_kv_idx >= num_kv) {
+        if (!clean_logits) return;
 #pragma unroll
         for (int offset = 0; offset < kTokensPerWarp; offset += WARP_SIZE_GPU) {
             auto seq_kv_offset = base_seq_kv_offset + offset + lane_idx;
@@ -702,6 +1028,7 @@ paged_mqa_logits_int8_small_block(const Element* q, const Element* kv_block, con
     __syncthreads();
 
     if (warp_kv_idx >= num_kv) {
+        if (!clean_logits) return;
 #pragma unroll
         for (int offset = 0; offset < kTokensPerWarp; offset += WARP_SIZE_GPU) {
             auto seq_kv_offset = base_seq_kv_offset + offset + lane_idx;
@@ -906,7 +1233,7 @@ paged_mqa_logits_int8_small_block(const Element* q, const Element* kv_block, con
     auto seq_kv_offset = base_seq_kv_offset + lane_idx;
     if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
         logits[base_logits_offset + seq_kv_offset] = permuted_result;
-    } else {
+    } else if (clean_logits || seq_kv_offset < context_len) {
         logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }

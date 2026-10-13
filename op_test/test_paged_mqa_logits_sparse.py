@@ -65,7 +65,6 @@ def ref_sparse_mqa(inputs, width, mode):
     q, cache, weights, context, table = inputs
     pages, block_kv = cache.shape[:2]
     scale = None
-    native_fp8 = _arch() == "gfx938" and q.dtype == torch.float8_e4m3fn and q.size(2) == 32 and mode != "int8"
     if cache.dtype == torch.uint8:
         raw = cache.reshape(pages, -1)
         dtype = torch.int8 if mode == "int8" else torch.float8_e4m3fn
@@ -74,9 +73,6 @@ def ref_sparse_mqa(inputs, width, mode):
         if mode == "int8":
             keys = (keys * scale[:, :, None]).bfloat16().float()
             scale = None
-        elif not native_fp8:
-            # The imported BF16-operand FP8 decoder flushes E4M3FN subnormals.
-            keys = torch.where(keys.abs() < 2 ** -6, torch.zeros_like(keys), keys)
     else:
         keys = cache[:, :, 0].float()
     output = torch.zeros((q.size(0), width), device=q.device, dtype=torch.float64)
@@ -133,6 +129,11 @@ def test_paged_mqa_logits_sparse(mode="bf16", benchmark=True):
 
 
 def test_paged_mqa_logits_sparse_edges():
+    inputs = _make_inputs("fp8", 1, 32, 64, (4096,) * 4, shared_pages=True,
+                          data_pattern="fp8_subnormal")
+    _print_inputs("sparse FP8 subnormal group_size=4 num_warps=4 persistent_ctas=0", inputs, 4096)
+    error = check_sparse(sparse_call(inputs, 4096, 4, "fp8")(), inputs, 4096, "fp8")
+    print(f"  PASS | signed subnormal sparse values/mask rel_l2={error:.3e}", flush=True)
     for mode in ("bf16", "mixed", "fp8", "int8"):
         for group in (1, 3, 4, 5, 6):
             inputs = list(make_sparse_case(mode, 32, group, 320, requests=5))

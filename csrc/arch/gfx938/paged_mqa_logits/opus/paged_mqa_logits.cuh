@@ -14,7 +14,7 @@ template<int Heads, bool WaveReduce=false>
 __global__ __launch_bounds__(256)
 void paged_mqa_id0(const unsigned char* q, const unsigned char* cache,
                    const float* weights, const int* context, const int* tables,
-                   float* output, int next_n, int max_len, int table_width)
+                   float* output, int next_n, int max_len, int table_width, bool clean_logits)
 {
 #ifdef __HIP_DEVICE_COMPILE__
 #if defined(__gfx938__)
@@ -26,8 +26,15 @@ void paged_mqa_id0(const unsigned char* q, const unsigned char* cache,
     const int token0=block_id_x()*BN;
     const int length=context[batch];
     const int valid_end=length-next_n+query+1;
-    if(length < next_n || length > max_len || length > table_width || token0 >= valid_end)
+    if(length < next_n || length > max_len || length > table_width || token0 >= valid_end) {
+        // ID0/1 used to rely on the host fill for entirely causal tiles.
+        // No-clean must still initialize the causal positions inside context.
+        if(!clean_logits) {
+            if(tid<BN && token0+tid<max_len && token0+tid<length)
+                output[static_cast<long long>(row)*max_len+token0+tid]=-__builtin_inff();
+        }
         return;
+    }
     __shared__ fp8_t qa[Heads*LD];
     __shared__ fp8_t kb[BN*LD];
     // ID0 retains the original full-head scratch. ID1 reduces each 16-head
@@ -102,7 +109,7 @@ void paged_mqa_id0(const unsigned char* q, const unsigned char* cache,
     });
     s_waitcnt_lgkmcnt(0_I);
     __builtin_amdgcn_s_barrier();
-    if(tid<BN && token0+tid<max_len) {
+    if(tid<BN && token0+tid<max_len && (clean_logits || token0+tid<length)) {
         float sum=0;
         for(int head=0;head<PartialRows;head++) sum+=scores[head*BN+tid];
         output[static_cast<long long>(row)*max_len+token0+tid]=
@@ -118,7 +125,7 @@ template<int Heads, bool Prefetch>
 __global__ __launch_bounds__(256)
 void paged_mqa_dpp(const unsigned char* q, const unsigned char* cache,
                    const float* weights, const int* context, const int* tables,
-                   float* output, int next_n, int max_len, int table_width)
+                   float* output, int next_n, int max_len, int table_width, bool clean_logits)
 {
 #ifdef __HIP_DEVICE_COMPILE__
 #if defined(__gfx938__)
@@ -133,7 +140,7 @@ void paged_mqa_dpp(const unsigned char* q, const unsigned char* cache,
     const int length=context[batch];
     const int valid_end=length-next_n+query+1;
     if(length < next_n || length > max_len || length > table_width || token0 >= valid_end) {
-        if(tid<BN && token0+tid<max_len)
+        if(tid<BN && token0+tid<max_len && (clean_logits || token0+tid<length))
             output[static_cast<long long>(row)*max_len+token0+tid]=-__builtin_inff();
         return;
     }
@@ -236,7 +243,7 @@ void paged_mqa_dpp(const unsigned char* q, const unsigned char* cache,
     });
     s_waitcnt_lgkmcnt(0_I);
     __builtin_amdgcn_s_barrier();
-    if(tid<BN && token0+tid<max_len) {
+    if(tid<BN && token0+tid<max_len && (clean_logits || token0+tid<length)) {
         float sum=0;
         for(int head=0;head<PartialRows;head++) sum+=scores[head*BN+tid];
         output[static_cast<long long>(row)*max_len+token0+tid]=

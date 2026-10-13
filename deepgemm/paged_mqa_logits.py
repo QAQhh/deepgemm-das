@@ -19,7 +19,12 @@ def paged_mqa_logits(
     clean_logits: bool = True,
     is_prefill: bool = False,
 ) -> torch.Tensor:
-    """Return FP32 logits with causal/tail masking.
+    """Return FP32 logits with causal masking.
+
+    For decode, ``clean_logits=False`` leaves positions at or beyond each
+    context length unspecified. Valid logits and causal masking inside the
+    context are identical to the clean path. Launch geometry depends only on
+    tensor metadata, so device context lengths may change during graph replay.
 
     Prefix prefill uses INT8 Q/KV on gfx936, one context length per query,
     and a shared block table. Supplied ``out`` is supported only for decode.

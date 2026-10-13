@@ -20,7 +20,7 @@ __device__ __forceinline__ void grouped_half_device(const Element* q,
                                  const int* context_lens,
                                  float* logits,
                                  const int* block_table,
-                                 const float* kv_scales, int q_index) {
+                                 const float* kv_scales, int q_index, bool clean_logits) {
     const int warp_idx = threadIdx.x / kWaveSize;
     const int lane_idx = threadIdx.x % kWaveSize;
     const int t_id = threadIdx.x;
@@ -49,6 +49,7 @@ __device__ __forceinline__ void grouped_half_device(const Element* q,
     const uint64_t base_logits_offset = q_idx * kNextN * logits_stride * QGROUP + next_n * logits_stride;
 
     if (cta_seq_kv_offset >= num_kv * BLOCK_KV) {
+        if (!clean_logits) return;
         #pragma unroll
         for (int i = t_id; i < kTokensPerCta; i += blockDim.x) {
             const int seq_kv_offset = cta_seq_kv_offset + i;
@@ -256,7 +257,7 @@ __device__ __forceinline__ void grouped_half_device(const Element* q,
                 const float sf=kv_scales[p*BLOCK_KV+seq_kv_offset%BLOCK_KV];
                 #pragma unroll
                 for(int g=0;g<QGROUP;++g)logits[base_logits_offset+g*logits_stride+seq_kv_offset]=sum_result[g][kv_iter]*sf;
-            } else if (seq_kv_offset < logits_stride) {
+            } else if (seq_kv_offset < logits_stride && (clean_logits || seq_kv_offset < context_len)) {
                 for(int g=0;g<QGROUP;++g)logits[base_logits_offset+g*logits_stride+seq_kv_offset]=-INFINITY;
             }
         }

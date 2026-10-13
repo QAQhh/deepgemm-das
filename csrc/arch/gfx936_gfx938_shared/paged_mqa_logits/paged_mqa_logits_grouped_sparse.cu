@@ -312,7 +312,7 @@ __global__ void paged_mqa_logits_grouped_sparse_kernel(
                     const intx2 raw = *reinterpret_cast<const intx2*>(
                         page + row_in_page * kHeadDim + pos);
                     *reinterpret_cast<f16x8_t*>(smem_warp_kv + pos) =
-                        convert_fp8x8_e4m3fn_to_bf16_flush_subnormal(raw);
+                        convert_fp8x8_e4m3fn_to_bf16(raw);
                 }
                 if (lane < kTokenTile) {
                     const auto* page_scales = reinterpret_cast<const float*>(

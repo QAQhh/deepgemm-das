@@ -1,3 +1,4 @@
+#include "paged_mqa_logits/cta_schedule.h"
 #include "paged_mqa_logits/paged_mqa_logits.h"
 #include "../../gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_dispatch.hpp"
 #include "paged_mqa_logits_fp8_impl.hpp"
@@ -21,7 +22,8 @@ namespace deepgemm {
 void launch_paged_mqa_logits_fp8(const torch::Tensor& q, const torch::Tensor& kv_cache,
                                  const torch::Tensor& kv_cache_scales, const torch::Tensor& weights,
                                  const torch::Tensor& context_lens, const torch::Tensor& block_table,
-                                 torch::Tensor& logits, int64_t aligned_max_context_len) {
+                                 torch::Tensor& logits, int64_t aligned_max_context_len,
+                                 int64_t launch_tokens, bool clean_logits) {
     const int batch_size = q.size(0), next_n = q.size(1), num_heads = q.size(2);
     const int num_kv_blocks = kv_cache.size(0), block_kv = kv_cache.size(1);
     const auto kv_cache_stride_bytes = kv_cache.stride(0), block_table_stride = block_table.stride(0);
@@ -35,7 +37,7 @@ void launch_paged_mqa_logits_fp8(const torch::Tensor& q, const torch::Tensor& kv
     // B4/B8 reuse their Q/weight/scale cache as a two-stage KV pipe after the first CTA barrier.
     // Four waves * two stages * 16 tokens * 128 FP8 bytes = 16 KiB, not two disjoint 16 KiB regions.
     constexpr int fp8_small_smem_size = num_math_warp_groups * 2 * mmac_row_tile * 128;
-    dim3 grid(ceil_div(logits.size(1), int64_t{kTokensPerCta}), batch_size);
+    dim3 grid(ceil_div(launch_tokens, int64_t{kTokensPerCta}), batch_size);
     const dim3 block(num_math_warp_groups * WARP_SIZE_GPU);
     const auto stream = at::hip::getCurrentHIPStream();
     DISPATCH_FP8_TYPES(q.scalar_type(), FP8_TYPE, [&] {
@@ -52,20 +54,22 @@ void launch_paged_mqa_logits_fp8(const torch::Tensor& q, const torch::Tensor& kv
                                 batch_size, num_kv_blocks, kv_cache_stride_bytes,
                                 aligned_max_context_len, block_table_stride,
                                 context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                                block_table.data_ptr<int32_t>(), nullptr);
+                                block_table.data_ptr<int32_t>(), clean_logits);
                     } else {
                         constexpr int split_kv = BLOCK_KV * 4;
                         paged_mqa_logits_fp8<
                             FP8_TYPE, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv,
                             num_math_warp_groups, kTokensPerWarp>
-                            <<<grid, block, fp8_regular_smem_size, stream>>>(
+                            <<<paged_mqa_persistent_grid<NEXT_N>(grid, (paged_mqa_logits_fp8<
+                            FP8_TYPE, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv,
+                            num_math_warp_groups, kTokensPerWarp>), block.x, fp8_regular_smem_size, q.get_device(), clean_logits), block, fp8_regular_smem_size, stream>>>(
                                 reinterpret_cast<FP8_TYPE*>(q.data_ptr()),
                                 reinterpret_cast<FP8_TYPE*>(kv_cache.data_ptr()),
                                 kv_cache_scales.data_ptr<float>(), weights.data_ptr<float>(),
                                 batch_size, num_kv_blocks, kv_cache_stride_bytes,
                                 aligned_max_context_len, block_table_stride,
                                 context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                                block_table.data_ptr<int32_t>(), nullptr);
+                                block_table.data_ptr<int32_t>(), clean_logits);
                     }
                 });
             });

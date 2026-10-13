@@ -1,3 +1,4 @@
+#include "paged_mqa_logits/cta_schedule.h"
 #include "paged_mqa_logits/paged_mqa_logits.h"
 #include "paged_mqa_logits_dispatch.hpp"
 #include "paged_mqa_logits_impl.hpp"
@@ -6,11 +7,10 @@
 #include "hip/hip_runtime.h"
 #include "hip/hip_fp16.h"
 #include "ATen/Dispatch.h"
+#include <algorithm>
 
 
 namespace deepgemm {
-
-#define USE_CLEAN_LOGITS 1
 
 torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
                                       const torch::Tensor& fused_kv_cache,
@@ -106,35 +106,18 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
     const int64_t aligned_max_context_len = supplied_output ? max_context_len :
         align(static_cast<int64_t>(max_context_len), output_alignment);
 
-    // Allocate output
-    torch::Tensor logits;
-    if (supplied_output) {
-        logits = *supplied_output;
-    } else if (clean_logits) {
-        #if USE_CLEAN_LOGITS
-        logits = torch::empty({batch_size * next_n, aligned_max_context_len}, q.options().dtype(torch::kFloat));
-        #else
-        constexpr float neg_inf = -std::numeric_limits<float>::infinity();
-        logits = torch::full({batch_size * next_n, aligned_max_context_len}, neg_inf, q.options().dtype(torch::kFloat));
-        #endif
-    } else {
-        logits = torch::empty({batch_size * next_n, aligned_max_context_len}, q.options().dtype(torch::kFloat));
-    }
+    // Both variants initialize their required positions in the kernel.
+    torch::Tensor logits = supplied_output ? *supplied_output :
+        torch::empty({batch_size * next_n, aligned_max_context_len}, q.options().dtype(torch::kFloat));
     if (!supplied_output) {
         logits = logits.slice(-1, 0, max_context_len);
     }
 
-    // Calculate shared memory size
-    constexpr int num_q_stages = 1, num_kv_stages = 1;
-
-    constexpr int smem_q_size_per_stage = 0;
-    constexpr int aligned_smem_weight_size_per_stage = 0;
-    constexpr int smem_q_pipe_size = num_q_stages * (smem_q_size_per_stage + aligned_smem_weight_size_per_stage);
-
+    // Shared memory required by the Q cache and KV pipeline.
     // for fp8: prefetch_seq_kv_stage = 2, k_tile = 64;
     // for fp16: prefetch_seq_kv_stage = 1, k_tile = 32;
     // smem_per_warp = prefetch_seq_kv_stage * head_dim * seq_kv_tile(16) * sizeof(T) = 32 * head_dim
-    const int smem_kv_pipe_size = num_kv_stages * num_math_warp_groups * 32 * head_dim;
+    const int smem_kv_pipe_size = num_math_warp_groups * 32 * head_dim;
     const int smem_q_cache_size = num_heads * head_dim * static_cast<int>(q.element_size());
     // The BF16/FP16 kernels reuse the Q cache for weights when a full four-wave H64 Q tile fills LDS. Quantized-Q
     // kernels retain Q, weights, and scales together until all three have been consumed.
@@ -145,10 +128,14 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
         (q_is_fp8 || q_is_int8) ? num_math_warp_groups * 64 * static_cast<int>(sizeof(float)) : 0;
     const int smem_cache_size = smem_q_cache_size + smem_weight_cache_size + smem_scale_cache_size;
 
-    const int smem_size = smem_q_pipe_size +
+    const int smem_size =
         (block_kv < 16 ? (smem_kv_pipe_size > smem_cache_size ? smem_kv_pipe_size : smem_cache_size)
                        : smem_kv_pipe_size);
-    const int max_chunk_size = ceil_div(static_cast<int64_t>(max_context_len), int64_t{kTokensPerCta});
+    // The page-table shape is a fixed upper bound even when graph replay changes
+    // device context lengths. Output stride/width and backend selection stay independent.
+    const int64_t launch_tokens = clean_logits ? max_context_len :
+        std::min<int64_t>(max_context_len, static_cast<int64_t>(max_block_len) * block_kv);
+    const int max_chunk_size = ceil_div(launch_tokens, int64_t{kTokensPerCta});
 
     // Dispatch implementation
     dim3 grid = {(uint32_t)max_chunk_size, (uint32_t)batch_size, 1};
@@ -197,7 +184,7 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
                                             block_table_stride, context_lens.data_ptr<int32_t>(),
                                             logits.data_ptr<float>(),
                                             block_table.data_ptr<int32_t>(),
-                                            nullptr);
+                                            clean_logits);
                                 } else if constexpr (kUseLdsKvMultiNext) {
                                     dim3 multi_next_block = {(uint32_t)(4 * WARP_SIZE_GPU), 1, 1};
                                     constexpr int multi_next_smem_size = 4 * 16 * 128 * sizeof(scalar_t);
@@ -211,7 +198,7 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
                                             block_table_stride, context_lens.data_ptr<int32_t>(),
                                             logits.data_ptr<float>(),
                                             block_table.data_ptr<int32_t>(),
-                                            nullptr);
+                                            clean_logits);
                                 } else if constexpr (BLOCK_KV < 16) {
                                     paged_mqa_logits_small_block<
                                         scalar_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV,
@@ -224,13 +211,15 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
                                         block_table_stride, context_lens.data_ptr<int32_t>(),
                                         logits.data_ptr<float>(),
                                         block_table.data_ptr<int32_t>(),
-                                        nullptr);
+                                        clean_logits);
                                 } else {
                                     constexpr int split_kv = BLOCK_KV * 4;
                                     paged_mqa_logits<
                                         scalar_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv,
                                         num_math_warp_groups, kTokensPerWarp>
-                                        <<<legacy_grid, block, smem_size, stream>>>(
+                            <<<paged_mqa_persistent_grid<NEXT_N>(legacy_grid, (paged_mqa_logits<
+                                        scalar_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv,
+                                        num_math_warp_groups, kTokensPerWarp>), block.x, smem_size, q.get_device(), clean_logits), block, smem_size, stream>>>(
                                         reinterpret_cast<scalar_t*>(q.data_ptr()),
                                         reinterpret_cast<scalar_t*>(kv_cache.data_ptr()),
                                         weights.data_ptr<float>(), batch_size,
@@ -238,7 +227,7 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
                                         block_table_stride, context_lens.data_ptr<int32_t>(),
                                         logits.data_ptr<float>(),
                                         block_table.data_ptr<int32_t>(),
-                                        nullptr);
+                                        clean_logits);
                                 }
                             });
                         });
@@ -266,16 +255,21 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
                                 reinterpret_cast<uint8_t*>(kv_cache.data_ptr()), kv_cache_scales.data_ptr<float>(),
                                 weights.data_ptr<float>(), kv_cache_stride_bytes, aligned_max_context_len,
                                 block_table_stride, context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                                block_table.data_ptr<int32_t>());
+                                block_table.data_ptr<int32_t>(), clean_logits);
                     } else {
+                        // One CTA shares the decoded KV tile across all next queries,
+                        // for both runtime clean modes. R=1 keeps its original LDS size;
+                        // multi-next operands are loaded directly into registers.
+                        const int regular_smem_size = NEXT_N == 1 ? bf16_fp8_smem_size : 0;
                         paged_mqa_logits_bf16_fp8_kv<NEXT_N, NUM_HEADS, BLOCK_KV, num_math_warp_groups,
                                                      kTokensPerWarp>
-                            <<<grid, block, bf16_fp8_smem_size, stream>>>(
+                            <<<paged_mqa_persistent_grid<NEXT_N>(multi_next_grid, (paged_mqa_logits_bf16_fp8_kv<NEXT_N, NUM_HEADS, BLOCK_KV, num_math_warp_groups,
+                                                     kTokensPerWarp>), block.x, regular_smem_size, q.get_device(), clean_logits), block, regular_smem_size, stream>>>(
                                 reinterpret_cast<at::BFloat16*>(q.data_ptr()),
                                 reinterpret_cast<uint8_t*>(kv_cache.data_ptr()), kv_cache_scales.data_ptr<float>(),
                                 weights.data_ptr<float>(), kv_cache_stride_bytes, aligned_max_context_len,
                                 block_table_stride, context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                                block_table.data_ptr<int32_t>());
+                                block_table.data_ptr<int32_t>(), clean_logits, batch_size);
                     }
                 });
             });
@@ -285,7 +279,7 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
             DISPATCH_MULTI_NEXT_N(next_n, NEXT_N, [&] {
                 const dim3 legacy_grid = make_multi_next_legacy_grid(NEXT_N);
                 DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
-                    // N1 remains on the unchanged legacy kernel.  Page-major H8/H16
+                    // R=1 uses the original entry with runtime persistent scheduling. H8/H16
                     // multi-next cases use Register-QW: it loads every KV tile once
                     // and reuses it for every next query without LDS Q/weight reads.
                     // B4/B8 and H32/H64 retain their established kernels.
@@ -298,7 +292,7 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
                                 q.data_ptr<int8_t>(), kv_cache.data_ptr<int8_t>(), kv_cache_scales.data_ptr<float>(),
                                 weights.data_ptr<float>(), batch_size, num_kv_blocks, kv_cache_stride_bytes,
                                 aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
-                                logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), nullptr);
+                                logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits);
                     } else if constexpr (BLOCK_KV < 16) {
                         paged_mqa_logits_int8_small_block<
                             int8_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, kTokensPerWarp, num_math_warp_groups>
@@ -306,16 +300,17 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
                                 q.data_ptr<int8_t>(), kv_cache.data_ptr<int8_t>(), kv_cache_scales.data_ptr<float>(),
                                 weights.data_ptr<float>(), batch_size, num_kv_blocks, kv_cache_stride_bytes,
                                 aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
-                                logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), nullptr);
+                                logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits);
                     } else {
                         constexpr int split_kv = BLOCK_KV * num_math_warp_groups;
                         paged_mqa_logits_int8<
                             int8_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv, num_math_warp_groups, kTokensPerWarp>
-                            <<<legacy_grid, block, smem_size, stream>>>(
+                            <<<paged_mqa_persistent_grid<NEXT_N>(legacy_grid, (paged_mqa_logits_int8<
+                            int8_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv, num_math_warp_groups, kTokensPerWarp>), block.x, smem_size, q.get_device(), clean_logits), block, smem_size, stream>>>(
                                 q.data_ptr<int8_t>(), kv_cache.data_ptr<int8_t>(), kv_cache_scales.data_ptr<float>(),
                                 weights.data_ptr<float>(), batch_size, num_kv_blocks, kv_cache_stride_bytes,
                                 aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
-                                logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), nullptr);
+                                logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits);
                     }
                 });
             });
@@ -323,7 +318,7 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
     } else {
 #ifdef DEEPGEMM_ENABLE_GFX938
         launch_paged_mqa_logits_fp8(q, kv_cache, kv_cache_scales, weights, context_lens,
-                                    block_table, logits, aligned_max_context_len);
+                                    block_table, logits, aligned_max_context_len, launch_tokens, clean_logits);
 #else
         TORCH_CHECK(false, "paged_mqa_logits: native FP8 kernels were not built for gfx938");
 #endif
