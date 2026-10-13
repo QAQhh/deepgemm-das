@@ -14,6 +14,6 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tensor& cach
 void launch_paged_mqa_logits_fp8(const torch::Tensor& q, const torch::Tensor& cache,
                                  const torch::Tensor& weights, const torch::Tensor& context,
                                  const torch::Tensor& tables, torch::Tensor& output,
-                                 int max_len, int kernel_id);
+                                 int max_len, int kernel_id, bool clean_logits);
 
 } // namespace deepgemm::opus

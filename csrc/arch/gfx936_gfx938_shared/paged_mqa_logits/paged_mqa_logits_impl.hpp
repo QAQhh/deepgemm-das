@@ -1,4 +1,5 @@
 #pragma once
+#include "paged_mqa_logits/persistent_work.cuh"
 
 #include "hip/hip_runtime.h"
 #include "hip/hip_fp16.h"
@@ -56,11 +57,13 @@ inline __device__ __forceinline__ float load_padded_weight(const float* smem_wei
     return smem_weights[head_idx];
 }
 
-inline __device__ __forceinline__ uint16_t fp8_e4m3fn_to_bf16_flush_subnormal(const uint8_t src) {
+inline __device__ __forceinline__ uint16_t fp8_e4m3fn_to_bf16(const uint8_t src) {
     const uint16_t sign = static_cast<uint16_t>(src & 0x80) << 8;
     const uint32_t magnitude = src & 0x7f;
     const uint32_t normal = 0x3c00 + (magnitude << 4);
-    uint32_t bf16_magnitude = magnitude >= 8 ? normal : 0;
+    // E4M3FN subnormals are m * 2^-9; every value is exact and normal in BF16.
+    const uint32_t subnormal = __float_as_uint(static_cast<float>(magnitude) * (1.0f / 512.0f)) >> 16;
+    uint32_t bf16_magnitude = magnitude >= 8 ? normal : subnormal;
     bf16_magnitude = magnitude == 0x7f ? 0x7fc0 : bf16_magnitude;
     return sign | static_cast<uint16_t>(bf16_magnitude);
 }
@@ -75,9 +78,8 @@ inline __device__ __forceinline__ uint32_t normal_fp8x2_to_bf16x2(const uint32_t
     return sign | ((magnitude << 4) + 0x3c003c00u);
 }
 
-inline __device__ __forceinline__ void fp8x4_e4m3fn_to_bf16x4_flush_subnormal(const uint32_t fp8_values,
-                                                                               uint32_t& bf16_values_01,
-                                                                               uint32_t& bf16_values_23) {
+inline __device__ __forceinline__ void fp8x4_e4m3fn_to_bf16x4(
+    const uint32_t fp8_values, uint32_t& bf16_values_01, uint32_t& bf16_values_23) {
     const uint32_t exponents = fp8_values & 0x78787878u;
     const uint32_t nan_test = (fp8_values & 0x7f7f7f7fu) ^ 0x7f7f7f7fu;
     if (!has_zero_byte(exponents) && !has_zero_byte(nan_test)) {
@@ -91,20 +93,20 @@ inline __device__ __forceinline__ void fp8x4_e4m3fn_to_bf16x4_flush_subnormal(co
     const auto* fp8_bytes = reinterpret_cast<const uint8_t*>(&fp8_values);
     auto* bf16_01 = reinterpret_cast<uint16_t*>(&bf16_values_01);
     auto* bf16_23 = reinterpret_cast<uint16_t*>(&bf16_values_23);
-    bf16_01[0] = fp8_e4m3fn_to_bf16_flush_subnormal(fp8_bytes[0]);
-    bf16_01[1] = fp8_e4m3fn_to_bf16_flush_subnormal(fp8_bytes[1]);
-    bf16_23[0] = fp8_e4m3fn_to_bf16_flush_subnormal(fp8_bytes[2]);
-    bf16_23[1] = fp8_e4m3fn_to_bf16_flush_subnormal(fp8_bytes[3]);
+    bf16_01[0] = fp8_e4m3fn_to_bf16(fp8_bytes[0]);
+    bf16_01[1] = fp8_e4m3fn_to_bf16(fp8_bytes[1]);
+    bf16_23[0] = fp8_e4m3fn_to_bf16(fp8_bytes[2]);
+    bf16_23[1] = fp8_e4m3fn_to_bf16(fp8_bytes[3]);
 }
 
-inline __device__ __forceinline__ f16x8_t convert_fp8x8_e4m3fn_to_bf16_flush_subnormal(
+inline __device__ __forceinline__ f16x8_t convert_fp8x8_e4m3fn_to_bf16(
     const intx2& fp8_values) {
     f16x8_t bf16_values;
     const auto* fp8_words = reinterpret_cast<const uint32_t*>(&fp8_values);
     auto* bf16_words = reinterpret_cast<uint32_t*>(&bf16_values);
-    fp8x4_e4m3fn_to_bf16x4_flush_subnormal(
+    fp8x4_e4m3fn_to_bf16x4(
         fp8_words[0], bf16_words[0], bf16_words[1]);
-    fp8x4_e4m3fn_to_bf16x4_flush_subnormal(
+    fp8x4_e4m3fn_to_bf16x4(
         fp8_words[1], bf16_words[2], bf16_words[3]);
     return bf16_values;
 }
@@ -223,11 +225,12 @@ inline __device__ void builtin_b16_mmac(const fp16x4& reg_a, const fp16x4& reg_b
 }
 
 template <int kNextN = 1, int kNumHeads = 32, int BLOCK_KV = 64, int kNumWarps = 4, int kTokensPerWarp = 64>
-__attribute__((amdgpu_flat_work_group_size(1, 512))) __global__ void
-paged_mqa_logits_bf16_fp8_kv(const at::BFloat16* q, const uint8_t* kv_block, const float* kv_block_scales,
+__device__ __forceinline__ void
+paged_mqa_logits_bf16_fp8_kv_persistent_tile_loop(const at::BFloat16* q, const uint8_t* kv_block, const float* kv_block_scales,
                              const float* weights, const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
                              const uint64_t block_table_stride, const int* context_lens, float* logits,
-                             const int* block_table) {
+                             const int* block_table, int work_batch, int work_first, int work_last) {
+    static_assert(kNextN == 1, "Persistent tile reuse supports R=1");
     constexpr int kHeadDim = 128;
     constexpr int K_TILE = 32;
     constexpr int K_STAGE = 64;
@@ -252,177 +255,474 @@ paged_mqa_logits_bf16_fp8_kv(const at::BFloat16* q, const uint8_t* kv_block, con
     extern __shared__ __align__(kSwizzleAlignment) uint8_t smem_buffer[];
     auto* smem_bf16 = reinterpret_cast<at::BFloat16*>(smem_buffer);
 
-    const int next_n = kNextN != 1 ? blockIdx.x % kNextN : 0;
+    const int q_idx = work_batch;
+    int cta_idx = work_first;
+    const int context_len = context_lens[q_idx];
+    const int num_kv = ceil_div(context_len, BLOCK_KV);
+    int cta_seq_kv_offset = cta_idx * kTokensPerCta;
+    const uint64_t base_logits_offset = q_idx * kNextN * logits_stride;
+
+    if (cta_seq_kv_offset >= num_kv * BLOCK_KV) return;
+
+    // Q and weights are loaded once for this request and reused by its KV tiles.
+    f16x8_t reg_q_operand[kNextN][Q_ITER][K_BLOCK_MAX];
+    float reg_weights[kNextN][Q_ITER * 4];
+    {
+        const auto* gQ = q + q_idx * kNumHeads * kHeadDim;
+        const auto* gW = weights + q_idx * kNumHeads;
+        constexpr int kAlignmentQ = 16 / sizeof(at::BFloat16);
+        constexpr int fetch_q_cnt = constexpr_ceil_div(kNumHeads * kHeadDim, kNumWarps * WARP_SIZE_GPU * kAlignmentQ);
+        constexpr int fetch_q_stride = kAlignmentQ * kNumWarps * WARP_SIZE_GPU;
+        #pragma unroll
+        for (int i = 0; i < fetch_q_cnt; ++i) {
+            const int pos = t_id * kAlignmentQ + i * fetch_q_stride;
+            if (pos + kAlignmentQ <= kNumHeads * kHeadDim) {
+                *reinterpret_cast<f16x8_t*>(&smem_bf16[pos]) = *reinterpret_cast<const f16x8_t*>(&gQ[pos]);
+            }
+        }
+
+        constexpr bool kWeightsReuseQ = kNumHeads >= KV_TILE * kNumWarps;
+        auto* smem_weight = reinterpret_cast<float*>(smem_bf16 + (kWeightsReuseQ ? 0 : kNumHeads * kHeadDim));
+        if constexpr (!kWeightsReuseQ) {
+            if (warp_idx == 0 && lane_idx < kNumHeads) smem_weight[lane_idx] = gW[lane_idx];
+        }
+        __syncthreads();
+        const int base_fetch_lds_q = lane_idx % Q_TILE * kHeadDim + lane_idx / Q_TILE * kAlignmentQ;
+        #pragma unroll
+        for (int h = 0; h < Q_ITER; ++h) {
+            #pragma unroll
+            for (int j = 0; j < K_BLOCK_MAX; ++j) {
+                const int offset = base_fetch_lds_q + h * Q_TILE * kHeadDim + j * K_TILE;
+                reg_q_operand[0][h][j] = load_padded_q_operand<kNumHeads, Q_TILE, f16x8_t>(
+                    smem_bf16, offset, h * Q_TILE + lane_idx % Q_TILE);
+            }
+        }
+        if constexpr (kWeightsReuseQ) {
+            __syncthreads();
+            if (warp_idx == 0 && lane_idx < kNumHeads) smem_weight[lane_idx] = gW[lane_idx];
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int h = 0; h < Q_ITER; ++h) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                reg_weights[0][h * 4 + j] = load_padded_weight<kNumHeads, Q_TILE>(
+                    smem_weight, h * Q_TILE + j * 4 + lane_idx / Q_TILE);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Q and weights remain in registers across every KV tile.
+    while (true) {
+        constexpr int smem_k_stage_size_per_warp = KV_TILE * K_STAGE;
+        constexpr int smem_k_block_per_warp = kNumKStages * smem_k_stage_size_per_warp;
+        auto* smem_warp_kv_start = smem_buffer + warp_idx * smem_k_block_per_warp;
+        const uint64_t block_table_offset = q_idx * block_table_stride;
+        const int kv_scale_stride = kv_cache_stride_bytes / sizeof(float);
+        float sum_result[kNextN][KV_ITER] = {};
+        float kv_scale[KV_ITER];
+        int kv_block_idx[KV_ITER];
+
+        {
+            int lane_block_idx = -1;
+            if (lane_idx < KV_ITER) {
+                const int cta_tile_idx = lane_idx * kNumWarps + warp_idx;
+                const int seq_kv_tile_offset = cta_seq_kv_offset + cta_tile_idx * KV_TILE;
+                const int page_idx = seq_kv_tile_offset / BLOCK_KV;
+                if (page_idx < num_kv) {
+                    lane_block_idx = block_table[block_table_offset + page_idx];
+                }
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(0)\n\t");
+            __builtin_amdgcn_sched_barrier(0);
+
+            const int scale_kv_iter = lane_idx / KV_TILE;
+            const int scale_block_shuffle_addr = scale_kv_iter * sizeof(int);
+            int scale_block_idx;
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
+                         "s_waitcnt lgkmcnt(0)\n\t"
+                         : "=v"(scale_block_idx)
+                         : "v"(scale_block_shuffle_addr), "v"(lane_block_idx)
+                         :);
+            __builtin_amdgcn_sched_barrier(0);
+
+            const int scale_cta_tile_idx = scale_kv_iter * kNumWarps + warp_idx;
+            const int scale_seq_kv_tile_offset = cta_seq_kv_offset + scale_cta_tile_idx * KV_TILE;
+            float lane_scale = 0.0f;
+            if (scale_block_idx != -1) {
+                const auto* page_scales = kv_block_scales + static_cast<int64_t>(scale_block_idx) * kv_scale_stride;
+                lane_scale = page_scales[scale_seq_kv_tile_offset % BLOCK_KV + lane_idx % KV_TILE];
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(0)\n\t");
+            __builtin_amdgcn_sched_barrier(0);
+
+        #pragma unroll
+            for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
+                const int block_shuffle_addr = kv_iter * sizeof(int);
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
+                             "s_waitcnt lgkmcnt(0)\n\t"
+                             : "=v"(kv_block_idx[kv_iter])
+                             : "v"(block_shuffle_addr), "v"(lane_block_idx)
+                             :);
+                __builtin_amdgcn_sched_barrier(0);
+
+                const int scale_shuffle_addr = (kv_iter * KV_TILE + lane_idx % KV_TILE) * sizeof(float);
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
+                             "s_waitcnt lgkmcnt(0)\n\t"
+                             : "=v"(kv_scale[kv_iter])
+                             : "v"(scale_shuffle_addr), "v"(lane_scale)
+                             :);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+
+        }
+
+        const auto buffer_load_raw_k_stage = [&](const int kv_iter, const int k_stage, const int smem_stage) {
+            const int cta_tile_idx = kv_iter * kNumWarps + warp_idx;
+            const int seq_kv_tile_offset = cta_seq_kv_offset + cta_tile_idx * KV_TILE;
+            const int page_idx = seq_kv_tile_offset / BLOCK_KV;
+            const int block_idx = kv_block_idx[kv_iter];
+            const bool valid = page_idx < num_kv && block_idx != -1;
+            const auto* page = valid ? kv_block + static_cast<int64_t>(block_idx) * kv_cache_stride_bytes : kv_block;
+            buffer_load_page_k_stage_lds<kHeadDim, KV_TILE, K_STAGE>(
+                page, seq_kv_tile_offset % BLOCK_KV, k_stage, lane_idx, valid,
+                smem_warp_kv_start + smem_stage * smem_k_stage_size_per_warp);
+        };
+
+        {
+            buffer_load_raw_k_stage(0, 0, 0);
+            buffer_load_raw_k_stage(0, 1, 1);
+        }
+        const int base_fetch_lds_kv = lane_idx % KV_TILE * K_STAGE + lane_idx / KV_TILE * 8;
+    #pragma unroll
+        for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
+
+            fp32x4 acc[kNextN][Q_ITER] = {};
+
+    #pragma unroll
+            for (int k_stage = 0; k_stage < K_STAGE_ITER; ++k_stage) {
+                v4i raw_kv_words;
+                {
+                    const int linear_k_stage = kv_iter * K_STAGE_ITER + k_stage;
+                    const int next_linear_k_stage = linear_k_stage + 1;
+                    if (next_linear_k_stage < KV_ITER * K_STAGE_ITER) {
+                        WAIT_VMCNT_LDS(1);
+                    } else {
+                        WAIT_VMCNT_LDS(0);
+                    }
+
+                    auto* smem_stage_start = smem_warp_kv_start + linear_k_stage % kNumKStages * smem_k_stage_size_per_warp;
+                    const int lds_addr = reinterpret_cast<size_t>(smem_stage_start + base_fetch_lds_kv);
+                    __builtin_amdgcn_sched_barrier(0);
+                    asm volatile("ds_read2_b64 %0, %1 offset1:4\n\t"
+                                 "s_waitcnt lgkmcnt(0)\n\t"
+                                 : "=v"(raw_kv_words)
+                                 : "v"(lds_addr)
+                                 :);
+                    __builtin_amdgcn_sched_barrier(0);
+
+                    const int prefetch_linear_k_stage = linear_k_stage + kNumKStages;
+                    if (prefetch_linear_k_stage < KV_ITER * K_STAGE_ITER) {
+                        const int next_kv_iter = prefetch_linear_k_stage / K_STAGE_ITER;
+                        const int next_k_stage = prefetch_linear_k_stage % K_STAGE_ITER;
+                        buffer_load_raw_k_stage(next_kv_iter, next_k_stage, prefetch_linear_k_stage % kNumKStages);
+                    }
+                }
+                const auto* raw_kv_operand = reinterpret_cast<const intx2*>(&raw_kv_words);
+
+    #pragma unroll
+                for (int k_block = 0; k_block < K_BLOCKS_PER_STAGE; ++k_block) {
+                    const f16x8_t reg_kv_operand =
+                        convert_fp8x8_e4m3fn_to_bf16(raw_kv_operand[k_block]);
+                    const int q_k_block = k_stage * K_BLOCKS_PER_STAGE + k_block;
+    #pragma unroll
+                    for (int r = 0; r < kNextN; ++r) {
+                        #pragma unroll
+                        for (int i = 0; i < Q_ITER; ++i) {
+                            builtin_b16_mmac<false>(reg_kv_operand.front, reg_q_operand[r][i][q_k_block].front, acc[r][i]);
+                            builtin_b16_mmac<false>(reg_kv_operand.rear, reg_q_operand[r][i][q_k_block].rear, acc[r][i]);
+                        }
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int r = 0; r < kNextN; ++r) {
+                float sum = 0.0f;
+        #pragma unroll
+                for (int j = 0; j < Q_ITER; ++j) {
+        #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        sum += fmaxf(acc[r][j][k], 0.0f) * reg_weights[r][j * 4 + k];
+                    }
+                }
+                sum *= kv_scale[kv_iter];
+        #pragma unroll
+                for (uint32_t shfl_idx = 16; shfl_idx <= 32; shfl_idx <<= 1) {
+                    const uint32_t shuffle_addr = (lane_idx + shfl_idx) * sizeof(float);
+                    float shuffled_sum;
+                    __builtin_amdgcn_sched_barrier(0);
+                    asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
+                                 "s_waitcnt lgkmcnt(0)\n\t"
+                                 : "=v"(shuffled_sum)
+                                 : "v"(shuffle_addr), "v"(sum)
+                                 :);
+                    __builtin_amdgcn_sched_barrier(0);
+                    sum += shuffled_sum;
+                }
+                sum_result[r][kv_iter] = sum;
+            }
+        }
+
+    #pragma unroll
+        for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
+            const int seq_kv_tile_offset = cta_seq_kv_offset +
+                ((kv_iter * kNumWarps + warp_idx) * KV_TILE);
+            if (lane_idx < KV_TILE) {
+                const int seq_kv_offset = seq_kv_tile_offset + lane_idx;
+                #pragma unroll
+                for (int r = 0; r < kNextN; ++r) {
+                    const uint64_t output_offset = base_logits_offset + r * logits_stride + seq_kv_offset;
+                    if (seq_kv_offset < logits_stride &&
+                        (seq_kv_offset < context_len)) {
+                        logits[output_offset] = seq_kv_offset < context_len - (kNextN - r) + 1
+                            ? sum_result[r][kv_iter] : -INFINITY;
+                    }
+                }
+            }
+        }
+
+        // Stop in tile units before forming a one-past-end token offset.
+        if (++cta_idx >= work_last) break;
+        cta_seq_kv_offset = cta_idx * kTokensPerCta;
+    }
+}
+
+template <int kNextN = 1, int kNumHeads = 32, int BLOCK_KV = 64, int kNumWarps = 4, int kTokensPerWarp = 64>
+__global__ __launch_bounds__(kNumWarps * WARP_SIZE_GPU) void
+paged_mqa_logits_bf16_fp8_kv(const at::BFloat16* q, const uint8_t* kv_block, const float* kv_block_scales,
+                             const float* weights, const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
+                             const uint64_t block_table_stride, const int* context_lens, float* logits,
+                             const int* block_table, bool clean_logits, int batch_size) {
+    if constexpr (kNextN == 1) {
+        if (!clean_logits) {
+            PagedMqaWorkRange work(context_lens, logits_stride, kNumWarps * kTokensPerWarp, batch_size);
+            int work_batch, work_first, work_last;
+            while (work.next(work_batch, work_first, work_last)) {
+                paged_mqa_logits_bf16_fp8_kv_persistent_tile_loop<kNextN, kNumHeads, BLOCK_KV, kNumWarps, kTokensPerWarp>(
+                    q, kv_block, kv_block_scales, weights, kv_cache_stride_bytes, logits_stride,
+                    block_table_stride, context_lens, logits, block_table, work_batch, work_first, work_last);
+                __syncthreads(); // Q/KV LDS may be reused by the next request.
+            }
+            return;
+        }
+    }
+
+    constexpr int kHeadDim = 128;
+    constexpr bool kRegisterKv = kNextN > 1;
+    static_assert(kNextN == 1 || kNextN == 2, "Invalid BF16 Q + FP8 KV next_n");
+    constexpr int K_TILE = 32;
+    constexpr int K_STAGE = 64;
+    constexpr int Q_TILE = 16;
+    constexpr int KV_TILE = 16;
+    constexpr int Q_ITER = constexpr_ceil_div(kNumHeads, Q_TILE);
+    constexpr int K_BLOCK_MAX = kHeadDim / K_TILE;
+    constexpr int K_BLOCKS_PER_STAGE = K_STAGE / K_TILE;
+    constexpr int K_STAGE_ITER = kHeadDim / K_STAGE;
+    constexpr int KV_ITER = kTokensPerWarp / KV_TILE;
+    constexpr int kNumKStages = 2;
+    constexpr int kTokensPerCta = kTokensPerWarp * kNumWarps;
+    constexpr uint32_t kSwizzleAlignment = kHeadDim * 8;
+    static_assert(BLOCK_KV == 16 || BLOCK_KV == 32 || BLOCK_KV == 64, "Invalid BF16 Q + FP8 KV BLOCK_KV");
+    static_assert(kNumHeads == 8 || kNumHeads == 16 || kNumHeads == 32 || kNumHeads == 64,
+                          "Invalid BF16 Q + FP8 KV heads");
+    static_assert(kTokensPerWarp == 64 && kNumWarps == 4, "Invalid BF16 Q + FP8 KV tiling");
+
+    const int warp_idx = threadIdx.x / WARP_SIZE_GPU;
+    const int lane_idx = threadIdx.x % WARP_SIZE_GPU;
+    const int t_id = threadIdx.x;
+    extern __shared__ __align__(kSwizzleAlignment) uint8_t smem_buffer[];
+    auto* smem_bf16 = reinterpret_cast<at::BFloat16*>(smem_buffer);
+
     const int q_idx = blockIdx.y;
-    const int cta_idx = blockIdx.x / kNextN;
+    const int cta_idx = blockIdx.x;
     const int context_len = context_lens[q_idx];
     const int num_kv = ceil_div(context_len, BLOCK_KV);
     const int cta_seq_kv_offset = cta_idx * kTokensPerCta;
-    const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
+    const uint64_t base_logits_offset = q_idx * kNextN * logits_stride;
 
     if (cta_seq_kv_offset >= num_kv * BLOCK_KV) {
+        if (!clean_logits) return;
 #pragma unroll
         for (int i = t_id; i < kTokensPerCta; i += blockDim.x) {
             const int seq_kv_offset = cta_seq_kv_offset + i;
             if (seq_kv_offset < logits_stride) {
-                logits[base_logits_offset + seq_kv_offset] = -INFINITY;
+                #pragma unroll
+                for (int r = 0; r < kNextN; ++r) {
+                    logits[base_logits_offset + r * logits_stride + seq_kv_offset] = -INFINITY;
+                }
             }
         }
         return;
     }
 
-    const auto* gQ = q + q_idx * kNextN * kNumHeads * kHeadDim + next_n * kNumHeads * kHeadDim;
-    constexpr int kAlignmentQ = 16 / sizeof(at::BFloat16);
-    constexpr int fetch_q_cnt = constexpr_ceil_div(kNumHeads * kHeadDim, kNumWarps * WARP_SIZE_GPU * kAlignmentQ);
-    constexpr int fetch_q_stride = kAlignmentQ * kNumWarps * WARP_SIZE_GPU;
-#pragma unroll
-    for (int i = 0; i < fetch_q_cnt; ++i) {
-        const int pos = t_id * kAlignmentQ + i * fetch_q_stride;
-        if (pos + kAlignmentQ <= kNumHeads * kHeadDim) {
-            *reinterpret_cast<f16x8_t*>(&smem_bf16[pos]) = *reinterpret_cast<const f16x8_t*>(&gQ[pos]);
+    if constexpr (kRegisterKv) {
+        // Register-only waves are independent: no inactive wave needs to wait
+        // at the LDS barriers used by the single-query path.
+        const int wave_first = cta_seq_kv_offset + warp_idx * kTokensPerWarp;
+        if (wave_first >= context_len) {
+            if (clean_logits && wave_first + lane_idx < logits_stride) {
+                #pragma unroll
+                for (int r = 0; r < kNextN; ++r) {
+                    logits[base_logits_offset + r * logits_stride + wave_first + lane_idx] = -INFINITY;
+                }
+            }
+            return;
         }
     }
 
-    const auto* gW = weights + q_idx * kNextN * kNumHeads + next_n * kNumHeads;
-    auto* smem_weight = reinterpret_cast<float*>(smem_bf16 + kNumHeads * kHeadDim);
-    f16x8_t reg_q_operand[Q_ITER][K_BLOCK_MAX];
-    const int base_fetch_lds_q = lane_idx % Q_TILE * kHeadDim + lane_idx / Q_TILE * kAlignmentQ;
-    float reg_weights[Q_ITER * 4];
+    // A CTA consumes every next query before advancing its KV tile. R=1
+    // retains the established LDS Q cache; multi-next Q/weights stay in VGPRs.
+    f16x8_t reg_q_operand[kNextN][Q_ITER][K_BLOCK_MAX];
+    float reg_weights[kNextN][Q_ITER * 4];
+    if constexpr (kNextN == 1) {
+        const auto* gQ = q + q_idx * kNumHeads * kHeadDim;
+        const auto* gW = weights + q_idx * kNumHeads;
+        constexpr int kAlignmentQ = 16 / sizeof(at::BFloat16);
+        constexpr int fetch_q_cnt = constexpr_ceil_div(kNumHeads * kHeadDim, kNumWarps * WARP_SIZE_GPU * kAlignmentQ);
+        constexpr int fetch_q_stride = kAlignmentQ * kNumWarps * WARP_SIZE_GPU;
+        #pragma unroll
+        for (int i = 0; i < fetch_q_cnt; ++i) {
+            const int pos = t_id * kAlignmentQ + i * fetch_q_stride;
+            if (pos + kAlignmentQ <= kNumHeads * kHeadDim) {
+                *reinterpret_cast<f16x8_t*>(&smem_bf16[pos]) = *reinterpret_cast<const f16x8_t*>(&gQ[pos]);
+            }
+        }
 
-    if constexpr (kNumHeads >= KV_TILE * kNumWarps) {
-        smem_weight = reinterpret_cast<float*>(smem_bf16);
+        constexpr bool kWeightsReuseQ = kNumHeads >= KV_TILE * kNumWarps;
+        auto* smem_weight = reinterpret_cast<float*>(smem_bf16 + (kWeightsReuseQ ? 0 : kNumHeads * kHeadDim));
+        if constexpr (!kWeightsReuseQ) {
+            if (warp_idx == 0 && lane_idx < kNumHeads) smem_weight[lane_idx] = gW[lane_idx];
+        }
         __syncthreads();
-
-#pragma unroll
-        for (int i = 0; i < Q_ITER; ++i) {
-#pragma unroll
+        const int base_fetch_lds_q = lane_idx % Q_TILE * kHeadDim + lane_idx / Q_TILE * kAlignmentQ;
+        #pragma unroll
+        for (int h = 0; h < Q_ITER; ++h) {
+            #pragma unroll
             for (int j = 0; j < K_BLOCK_MAX; ++j) {
-                const int offset = base_fetch_lds_q + i * Q_TILE * kHeadDim + j * K_TILE;
-                if constexpr (kNumHeads < Q_TILE) {
-                    reg_q_operand[i][j] = load_padded_q_operand<kNumHeads, Q_TILE, f16x8_t>(
-                        smem_bf16, offset, i * Q_TILE + lane_idx % Q_TILE);
-                } else {
-                    reg_q_operand[i][j] = *reinterpret_cast<f16x8_t*>(&smem_bf16[offset]);
-                }
+                const int offset = base_fetch_lds_q + h * Q_TILE * kHeadDim + j * K_TILE;
+                reg_q_operand[0][h][j] = load_padded_q_operand<kNumHeads, Q_TILE, f16x8_t>(
+                    smem_bf16, offset, h * Q_TILE + lane_idx % Q_TILE);
             }
         }
-
-        __syncthreads();
-        if (warp_idx == 0 && lane_idx < kNumHeads) {
-            smem_weight[lane_idx] = gW[lane_idx];
+        if constexpr (kWeightsReuseQ) {
+            __syncthreads();
+            if (warp_idx == 0 && lane_idx < kNumHeads) smem_weight[lane_idx] = gW[lane_idx];
+            __syncthreads();
         }
-        __syncthreads();
-
-#pragma unroll
-        for (int j = 0; j < Q_ITER; ++j) {
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                if constexpr (kNumHeads < Q_TILE) {
-                    reg_weights[j * 4 + k] = load_padded_weight<kNumHeads, Q_TILE>(
-                        smem_weight, j * Q_TILE + k * 4 + lane_idx / Q_TILE);
-                } else {
-                    reg_weights[j * 4 + k] = smem_weight[j * Q_TILE + k * 4 + lane_idx / Q_TILE];
-                }
+        #pragma unroll
+        for (int h = 0; h < Q_ITER; ++h) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                reg_weights[0][h * 4 + j] = load_padded_weight<kNumHeads, Q_TILE>(
+                    smem_weight, h * Q_TILE + j * 4 + lane_idx / Q_TILE);
             }
         }
+        __syncthreads();
     } else {
-        if (warp_idx == 0 && lane_idx < kNumHeads) {
-            smem_weight[lane_idx] = gW[lane_idx];
-        }
-        __syncthreads();
-
-#pragma unroll
-        for (int i = 0; i < Q_ITER; ++i) {
-#pragma unroll
-            for (int j = 0; j < K_BLOCK_MAX; ++j) {
-                const int offset = base_fetch_lds_q + i * Q_TILE * kHeadDim + j * K_TILE;
-                if constexpr (kNumHeads < Q_TILE) {
-                    reg_q_operand[i][j] = load_padded_q_operand<kNumHeads, Q_TILE, f16x8_t>(
-                        smem_bf16, offset, i * Q_TILE + lane_idx % Q_TILE);
-                } else {
-                    reg_q_operand[i][j] = *reinterpret_cast<f16x8_t*>(&smem_bf16[offset]);
-                }
-            }
-        }
-
-#pragma unroll
-        for (int j = 0; j < Q_ITER; ++j) {
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                if constexpr (kNumHeads < Q_TILE) {
-                    reg_weights[j * 4 + k] = load_padded_weight<kNumHeads, Q_TILE>(
-                        smem_weight, j * Q_TILE + k * 4 + lane_idx / Q_TILE);
-                } else {
-                    reg_weights[j * 4 + k] = smem_weight[j * Q_TILE + k * 4 + lane_idx / Q_TILE];
+        #pragma unroll
+        for (int r = 0; r < kNextN; ++r) {
+            const auto* query = q + int64_t(q_idx * kNextN + r) * kNumHeads * kHeadDim;
+            const auto* weight = weights + int64_t(q_idx * kNextN + r) * kNumHeads;
+            #pragma unroll
+            for (int h = 0; h < Q_ITER; ++h) {
+                #pragma unroll
+                for (int j = 0; j < K_BLOCK_MAX; ++j) {
+                    const int q_head = h * Q_TILE + lane_idx % Q_TILE;
+                    const int w_head = h * Q_TILE + j * 4 + lane_idx / Q_TILE;
+                    reg_q_operand[r][h][j] = {};
+                    if (q_head < kNumHeads) {
+                        reg_q_operand[r][h][j] = *reinterpret_cast<const f16x8_t*>(
+                            query + q_head * kHeadDim + (lane_idx / Q_TILE) * 8 + j * K_TILE);
+                    }
+                    reg_weights[r][h * 4 + j] = w_head < kNumHeads ? weight[w_head] : 0.0f;
                 }
             }
         }
     }
-    __syncthreads();
 
     constexpr int smem_k_stage_size_per_warp = KV_TILE * K_STAGE;
     constexpr int smem_k_block_per_warp = kNumKStages * smem_k_stage_size_per_warp;
     auto* smem_warp_kv_start = smem_buffer + warp_idx * smem_k_block_per_warp;
     const uint64_t block_table_offset = q_idx * block_table_stride;
     const int kv_scale_stride = kv_cache_stride_bytes / sizeof(float);
-    float sum_result[KV_ITER] = {0.0f};
+    float sum_result[kNextN][KV_ITER] = {};
     float kv_scale[KV_ITER];
     int kv_block_idx[KV_ITER];
 
-    int lane_block_idx = -1;
-    if (lane_idx < KV_ITER) {
-        const int cta_tile_idx = lane_idx * kNumWarps + warp_idx;
-        const int seq_kv_tile_offset = cta_seq_kv_offset + cta_tile_idx * KV_TILE;
-        const int page_idx = seq_kv_tile_offset / BLOCK_KV;
-        if (page_idx < num_kv) {
-            lane_block_idx = block_table[block_table_offset + page_idx];
+    if constexpr (!kRegisterKv) {
+        int lane_block_idx = -1;
+        if (lane_idx < KV_ITER) {
+            const int cta_tile_idx = lane_idx * kNumWarps + warp_idx;
+            const int seq_kv_tile_offset = cta_seq_kv_offset + cta_tile_idx * KV_TILE;
+            const int page_idx = seq_kv_tile_offset / BLOCK_KV;
+            if (page_idx < num_kv) {
+                lane_block_idx = block_table[block_table_offset + page_idx];
+            }
         }
-    }
-    __builtin_amdgcn_sched_barrier(0);
-    asm volatile("s_waitcnt vmcnt(0)\n\t");
-    __builtin_amdgcn_sched_barrier(0);
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt vmcnt(0)\n\t");
+        __builtin_amdgcn_sched_barrier(0);
 
-    const int scale_kv_iter = lane_idx / KV_TILE;
-    const int scale_block_shuffle_addr = scale_kv_iter * sizeof(int);
-    int scale_block_idx;
-    __builtin_amdgcn_sched_barrier(0);
-    asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
-                 "s_waitcnt lgkmcnt(0)\n\t"
-                 : "=v"(scale_block_idx)
-                 : "v"(scale_block_shuffle_addr), "v"(lane_block_idx)
-                 :);
-    __builtin_amdgcn_sched_barrier(0);
-
-    const int scale_cta_tile_idx = scale_kv_iter * kNumWarps + warp_idx;
-    const int scale_seq_kv_tile_offset = cta_seq_kv_offset + scale_cta_tile_idx * KV_TILE;
-    float lane_scale = 0.0f;
-    if (scale_block_idx != -1) {
-        const auto* page_scales = kv_block_scales + static_cast<int64_t>(scale_block_idx) * kv_scale_stride;
-        lane_scale = page_scales[scale_seq_kv_tile_offset % BLOCK_KV + lane_idx % KV_TILE];
-    }
-    __builtin_amdgcn_sched_barrier(0);
-    asm volatile("s_waitcnt vmcnt(0)\n\t");
-    __builtin_amdgcn_sched_barrier(0);
-
-#pragma unroll
-    for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
-        const int block_shuffle_addr = kv_iter * sizeof(int);
+        const int scale_kv_iter = lane_idx / KV_TILE;
+        const int scale_block_shuffle_addr = scale_kv_iter * sizeof(int);
+        int scale_block_idx;
         __builtin_amdgcn_sched_barrier(0);
         asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
                      "s_waitcnt lgkmcnt(0)\n\t"
-                     : "=v"(kv_block_idx[kv_iter])
-                     : "v"(block_shuffle_addr), "v"(lane_block_idx)
+                     : "=v"(scale_block_idx)
+                     : "v"(scale_block_shuffle_addr), "v"(lane_block_idx)
                      :);
         __builtin_amdgcn_sched_barrier(0);
 
-        const int scale_shuffle_addr = (kv_iter * KV_TILE + lane_idx % KV_TILE) * sizeof(float);
+        const int scale_cta_tile_idx = scale_kv_iter * kNumWarps + warp_idx;
+        const int scale_seq_kv_tile_offset = cta_seq_kv_offset + scale_cta_tile_idx * KV_TILE;
+        float lane_scale = 0.0f;
+        if (scale_block_idx != -1) {
+            const auto* page_scales = kv_block_scales + static_cast<int64_t>(scale_block_idx) * kv_scale_stride;
+            lane_scale = page_scales[scale_seq_kv_tile_offset % BLOCK_KV + lane_idx % KV_TILE];
+        }
         __builtin_amdgcn_sched_barrier(0);
-        asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
-                     "s_waitcnt lgkmcnt(0)\n\t"
-                     : "=v"(kv_scale[kv_iter])
-                     : "v"(scale_shuffle_addr), "v"(lane_scale)
-                     :);
+        asm volatile("s_waitcnt vmcnt(0)\n\t");
         __builtin_amdgcn_sched_barrier(0);
+
+    #pragma unroll
+        for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
+            const int block_shuffle_addr = kv_iter * sizeof(int);
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
+                         "s_waitcnt lgkmcnt(0)\n\t"
+                         : "=v"(kv_block_idx[kv_iter])
+                         : "v"(block_shuffle_addr), "v"(lane_block_idx)
+                         :);
+            __builtin_amdgcn_sched_barrier(0);
+
+            const int scale_shuffle_addr = (kv_iter * KV_TILE + lane_idx % KV_TILE) * sizeof(float);
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
+                         "s_waitcnt lgkmcnt(0)\n\t"
+                         : "=v"(kv_scale[kv_iter])
+                         : "v"(scale_shuffle_addr), "v"(lane_scale)
+                         :);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
     }
 
     const auto buffer_load_raw_k_stage = [&](const int kv_iter, const int k_stage, const int smem_stage) {
@@ -437,91 +737,127 @@ paged_mqa_logits_bf16_fp8_kv(const at::BFloat16* q, const uint8_t* kv_block, con
             smem_warp_kv_start + smem_stage * smem_k_stage_size_per_warp);
     };
 
-    buffer_load_raw_k_stage(0, 0, 0);
-    buffer_load_raw_k_stage(0, 1, 1);
+    if constexpr (!kRegisterKv) {
+        buffer_load_raw_k_stage(0, 0, 0);
+        buffer_load_raw_k_stage(0, 1, 1);
+    }
     const int base_fetch_lds_kv = lane_idx % KV_TILE * K_STAGE + lane_idx / KV_TILE * 8;
 #pragma unroll
     for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
-        fp32x4 acc[Q_ITER];
-        CLEAR_ACC(acc, Q_ITER);
+        const int tile_first = cta_seq_kv_offset +
+            (kRegisterKv ? warp_idx * kTokensPerWarp + kv_iter * KV_TILE
+                         : (kv_iter * kNumWarps + warp_idx) * KV_TILE);
+        const uint8_t* direct_page = nullptr;
+        if constexpr (kRegisterKv) {
+            if (tile_first >= context_len) continue;
+            const int page_idx = block_table[block_table_offset + tile_first / BLOCK_KV];
+            direct_page = kv_block + int64_t(page_idx) * kv_cache_stride_bytes;
+            kv_scale[kv_iter] = kv_block_scales[int64_t(page_idx) * kv_scale_stride +
+                                               tile_first % BLOCK_KV + lane_idx % KV_TILE];
+        }
+        intx2 reg_raw_kv[K_BLOCK_MAX];
+        if constexpr (kRegisterKv) {
+            #pragma unroll
+            for (int j = 0; j < K_BLOCK_MAX; ++j) {
+                __builtin_memcpy(&reg_raw_kv[j], direct_page +
+                    (tile_first % BLOCK_KV + lane_idx % KV_TILE) * kHeadDim +
+                    (lane_idx / KV_TILE) * 8 + j * K_TILE, sizeof(intx2));
+            }
+        }
+        fp32x4 acc[kNextN][Q_ITER] = {};
 
 #pragma unroll
         for (int k_stage = 0; k_stage < K_STAGE_ITER; ++k_stage) {
-            const int linear_k_stage = kv_iter * K_STAGE_ITER + k_stage;
-            const int next_linear_k_stage = linear_k_stage + 1;
-            if (next_linear_k_stage < KV_ITER * K_STAGE_ITER) {
-                WAIT_VMCNT_LDS(1);
-            } else {
-                WAIT_VMCNT_LDS(0);
-            }
-
-            auto* smem_stage_start = smem_warp_kv_start + linear_k_stage % kNumKStages * smem_k_stage_size_per_warp;
-            const int lds_addr = reinterpret_cast<size_t>(smem_stage_start + base_fetch_lds_kv);
             v4i raw_kv_words;
-            __builtin_amdgcn_sched_barrier(0);
-            asm volatile("ds_read2_b64 %0, %1 offset1:4\n\t"
-                         "s_waitcnt lgkmcnt(0)\n\t"
-                         : "=v"(raw_kv_words)
-                         : "v"(lds_addr)
-                         :);
-            __builtin_amdgcn_sched_barrier(0);
-            const auto* raw_kv_operand = reinterpret_cast<const intx2*>(&raw_kv_words);
+            if constexpr (kRegisterKv) {
+                __builtin_memcpy(&raw_kv_words, reg_raw_kv + k_stage * K_BLOCKS_PER_STAGE, sizeof(raw_kv_words));
+            } else {
+                const int linear_k_stage = kv_iter * K_STAGE_ITER + k_stage;
+                const int next_linear_k_stage = linear_k_stage + 1;
+                if (next_linear_k_stage < KV_ITER * K_STAGE_ITER) {
+                    WAIT_VMCNT_LDS(1);
+                } else {
+                    WAIT_VMCNT_LDS(0);
+                }
 
-            const int prefetch_linear_k_stage = linear_k_stage + kNumKStages;
-            if (prefetch_linear_k_stage < KV_ITER * K_STAGE_ITER) {
-                const int next_kv_iter = prefetch_linear_k_stage / K_STAGE_ITER;
-                const int next_k_stage = prefetch_linear_k_stage % K_STAGE_ITER;
-                buffer_load_raw_k_stage(next_kv_iter, next_k_stage, prefetch_linear_k_stage % kNumKStages);
+                auto* smem_stage_start = smem_warp_kv_start + linear_k_stage % kNumKStages * smem_k_stage_size_per_warp;
+                const int lds_addr = reinterpret_cast<size_t>(smem_stage_start + base_fetch_lds_kv);
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("ds_read2_b64 %0, %1 offset1:4\n\t"
+                             "s_waitcnt lgkmcnt(0)\n\t"
+                             : "=v"(raw_kv_words)
+                             : "v"(lds_addr)
+                             :);
+                __builtin_amdgcn_sched_barrier(0);
+
+                const int prefetch_linear_k_stage = linear_k_stage + kNumKStages;
+                if (prefetch_linear_k_stage < KV_ITER * K_STAGE_ITER) {
+                    const int next_kv_iter = prefetch_linear_k_stage / K_STAGE_ITER;
+                    const int next_k_stage = prefetch_linear_k_stage % K_STAGE_ITER;
+                    buffer_load_raw_k_stage(next_kv_iter, next_k_stage, prefetch_linear_k_stage % kNumKStages);
+                }
             }
+            const auto* raw_kv_operand = reinterpret_cast<const intx2*>(&raw_kv_words);
 
 #pragma unroll
             for (int k_block = 0; k_block < K_BLOCKS_PER_STAGE; ++k_block) {
                 const f16x8_t reg_kv_operand =
-                    convert_fp8x8_e4m3fn_to_bf16_flush_subnormal(raw_kv_operand[k_block]);
+                    convert_fp8x8_e4m3fn_to_bf16(raw_kv_operand[k_block]);
                 const int q_k_block = k_stage * K_BLOCKS_PER_STAGE + k_block;
 #pragma unroll
-                for (int i = 0; i < Q_ITER; ++i) {
-                    builtin_b16_mmac<false>(reg_kv_operand.front, reg_q_operand[i][q_k_block].front, acc[i]);
-                    builtin_b16_mmac<false>(reg_kv_operand.rear, reg_q_operand[i][q_k_block].rear, acc[i]);
+                for (int r = 0; r < kNextN; ++r) {
+                    #pragma unroll
+                    for (int i = 0; i < Q_ITER; ++i) {
+                        builtin_b16_mmac<false>(reg_kv_operand.front, reg_q_operand[r][i][q_k_block].front, acc[r][i]);
+                        builtin_b16_mmac<false>(reg_kv_operand.rear, reg_q_operand[r][i][q_k_block].rear, acc[r][i]);
+                    }
                 }
             }
         }
 
-        float sum = 0.0f;
-#pragma unroll
-        for (int j = 0; j < Q_ITER; ++j) {
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                sum += fmaxf(acc[j][k], 0.0f) * reg_weights[j * 4 + k];
+        #pragma unroll
+        for (int r = 0; r < kNextN; ++r) {
+            float sum = 0.0f;
+    #pragma unroll
+            for (int j = 0; j < Q_ITER; ++j) {
+    #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    sum += fmaxf(acc[r][j][k], 0.0f) * reg_weights[r][j * 4 + k];
+                }
             }
+            sum *= kv_scale[kv_iter];
+    #pragma unroll
+            for (uint32_t shfl_idx = 16; shfl_idx <= 32; shfl_idx <<= 1) {
+                const uint32_t shuffle_addr = (lane_idx + shfl_idx) * sizeof(float);
+                float shuffled_sum;
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
+                             "s_waitcnt lgkmcnt(0)\n\t"
+                             : "=v"(shuffled_sum)
+                             : "v"(shuffle_addr), "v"(sum)
+                             :);
+                __builtin_amdgcn_sched_barrier(0);
+                sum += shuffled_sum;
+            }
+            sum_result[r][kv_iter] = sum;
         }
-        sum *= kv_scale[kv_iter];
-#pragma unroll
-        for (uint32_t shfl_idx = 16; shfl_idx <= 32; shfl_idx <<= 1) {
-            const uint32_t shuffle_addr = (lane_idx + shfl_idx) * sizeof(float);
-            float shuffled_sum;
-            __builtin_amdgcn_sched_barrier(0);
-            asm volatile("ds_bpermute_b32 %0, %1, %2\n\t"
-                         "s_waitcnt lgkmcnt(0)\n\t"
-                         : "=v"(shuffled_sum)
-                         : "v"(shuffle_addr), "v"(sum)
-                         :);
-            __builtin_amdgcn_sched_barrier(0);
-            sum += shuffled_sum;
-        }
-        sum_result[kv_iter] = sum;
     }
 
 #pragma unroll
     for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
-        const int cta_tile_idx = kv_iter * kNumWarps + warp_idx;
-        const int seq_kv_tile_offset = cta_seq_kv_offset + cta_tile_idx * KV_TILE;
+        const int seq_kv_tile_offset = cta_seq_kv_offset +
+            (kRegisterKv ? warp_idx * kTokensPerWarp + kv_iter * KV_TILE
+                         : (kv_iter * kNumWarps + warp_idx) * KV_TILE);
         if (lane_idx < KV_TILE) {
             const int seq_kv_offset = seq_kv_tile_offset + lane_idx;
-            if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
-                logits[base_logits_offset + seq_kv_offset] = sum_result[kv_iter];
-            } else if (seq_kv_offset < logits_stride) {
-                logits[base_logits_offset + seq_kv_offset] = -INFINITY;
+            #pragma unroll
+            for (int r = 0; r < kNextN; ++r) {
+                const uint64_t output_offset = base_logits_offset + r * logits_stride + seq_kv_offset;
+                if (seq_kv_offset < logits_stride &&
+                    (clean_logits || seq_kv_offset < context_len)) {
+                    logits[output_offset] = seq_kv_offset < context_len - (kNextN - r) + 1
+                        ? sum_result[r][kv_iter] : -INFINITY;
+                }
             }
         }
     }
@@ -547,7 +883,7 @@ paged_mqa_logits_multi_next_reg_qw(const Element* q,
                                    const int* context_lens,
                                    float* logits,
                                    const int* block_table,
-                                   const int*) {
+                                   bool clean_logits) {
     constexpr int K_TILE = 32;
     constexpr int Q_TILE = 16;
     constexpr int KV_TILE = 16;
@@ -574,6 +910,7 @@ paged_mqa_logits_multi_next_reg_qw(const Element* q,
     const int num_kv = ceil_div(context_len, BLOCK_KV);
     const int cta_seq_kv_offset = blockIdx.x * kTokensPerCta;
     if (cta_seq_kv_offset >= num_kv * BLOCK_KV) {
+        if (!clean_logits) return;
         #pragma unroll
         for (int next_n = 0; next_n < kNextN; ++next_n) {
             const int seq_kv_offset = cta_seq_kv_offset + t_id;
@@ -715,11 +1052,258 @@ paged_mqa_logits_multi_next_reg_qw(const Element* q,
                 const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
                 if (valid && seq_kv_offset < context_len - (kNextN - next_n) + 1) {
                     logits[base_logits_offset + seq_kv_offset] = sum;
-                } else if (seq_kv_offset < logits_stride) {
+                } else if (seq_kv_offset < logits_stride &&
+                           (clean_logits || seq_kv_offset < context_len)) {
                     logits[base_logits_offset + seq_kv_offset] = -INFINITY;
                 }
             }
         }
+    }
+}
+
+template <typename Element, int kNextN = 1, int kNumHeads = 64,
+          int kHeadDim = 128, int BLOCK_KV = 64,
+          int kBatchSplit, int kNumWarps = 4,
+          int kTokensPerWarp = BLOCK_KV>
+__device__ __forceinline__ void paged_mqa_logits_persistent_tile_loop(const Element* q,
+                                 const Element* kv_block,
+                                 const float* weights,
+                                 const uint64_t kv_cache_stride_bytes,
+                                 const uint64_t logits_stride,
+                                 const uint64_t block_table_stride,
+                                 const int* context_lens,
+                                 float* logits,
+                                 const int* block_table,
+                                 int work_batch, int work_first, int work_last) {
+    static_assert(kNextN == 1, "Persistent tile reuse supports R=1");
+    const int warp_idx = threadIdx.x / WARP_SIZE_GPU;
+    const int lane_idx = threadIdx.x % WARP_SIZE_GPU;
+    const int t_id = threadIdx.x;
+
+    static constexpr uint32_t kSwizzleAlignment = kHeadDim * 8;
+    static constexpr int K_TILE = 32;
+    static constexpr int Q_TILE = 16;
+    static constexpr int KV_TILE = 16;
+    static constexpr int Q_ITER = constexpr_ceil_div(kNumHeads, Q_TILE);
+    static constexpr int K_BLOCK_MAX = kHeadDim / K_TILE;
+    static constexpr int KV_ITER = kTokensPerWarp / KV_TILE;
+    static constexpr int kTokensPerCta = kTokensPerWarp * kNumWarps;
+    static_assert(BLOCK_KV == 16 || BLOCK_KV == 32 || BLOCK_KV == 64, "Invalid page-major BLOCK_KV");
+    static_assert(kTokensPerWarp == 64 && kNumWarps == 4, "Invalid page-major tiling");
+
+    extern __shared__ __align__(kSwizzleAlignment) uint8_t smem_buffer[];
+    auto* smem_kv_block = reinterpret_cast<Element*>(smem_buffer);
+    constexpr bool is_half = std::is_same<Element, at::Half>::value;
+
+    const int next_n = kNextN != 1 ? blockIdx.x % kNextN : 0;
+    const int q_idx = work_batch;
+    int cta_idx = work_first;
+    const int context_len = context_lens[q_idx];
+    const int num_kv = ceil_div(context_len, BLOCK_KV);
+    int cta_seq_kv_offset = cta_idx * kTokensPerCta;
+    const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
+
+    if (cta_seq_kv_offset >= num_kv * BLOCK_KV) return;
+
+    auto gQ = q + q_idx * kNextN * kNumHeads * kHeadDim + next_n * kNumHeads * kHeadDim;
+    constexpr int kAlignmentQ = 16 / sizeof(Element);
+    constexpr int fetch_q_cnt = constexpr_ceil_div(kNumHeads * kHeadDim,
+                                                    kNumWarps * WARP_SIZE_GPU * kAlignmentQ);
+    constexpr int fetch_q_stride = kAlignmentQ * kNumWarps * WARP_SIZE_GPU;
+
+    #pragma unroll
+    for (int i = 0; i < fetch_q_cnt; ++i) {
+        const int pos = t_id * kAlignmentQ + i * fetch_q_stride;
+        if (pos + kAlignmentQ <= kNumHeads * kHeadDim) {
+            *reinterpret_cast<f16x8_t*>(&smem_kv_block[pos]) = *reinterpret_cast<const f16x8_t*>(&gQ[pos]);
+        }
+    }
+
+    f16x8_t reg_q_operand[Q_ITER][K_BLOCK_MAX];
+    const int base_fetch_lds_Q = lane_idx % Q_TILE * kHeadDim + lane_idx / Q_TILE * kAlignmentQ;
+
+    auto gW = weights + q_idx * kNextN * kNumHeads + next_n * kNumHeads;
+    auto* smem_weight = reinterpret_cast<float*>(smem_kv_block + kNumHeads * kHeadDim);
+    float reg_weights[Q_ITER * 4];
+
+    if constexpr (kNumHeads >= KV_TILE * kNumWarps) {
+        smem_weight = reinterpret_cast<float*>(smem_kv_block);
+        __syncthreads();
+
+        #pragma unroll
+        for (int i = 0; i < Q_ITER; ++i) {
+            #pragma unroll
+            for (int j = 0; j < K_BLOCK_MAX; ++j) {
+                const int offset = base_fetch_lds_Q + i * Q_TILE * kHeadDim + j * K_TILE;
+                if constexpr (kNumHeads < Q_TILE) {
+                    reg_q_operand[i][j] = load_padded_q_operand<kNumHeads, Q_TILE, f16x8_t>(
+                        smem_kv_block, offset, i * Q_TILE + lane_idx % Q_TILE);
+                } else {
+                    reg_q_operand[i][j] = *reinterpret_cast<f16x8_t*>(&smem_kv_block[offset]);
+                }
+            }
+        }
+
+        __syncthreads();
+        if (warp_idx == 0 && lane_idx < kNumHeads) {
+            smem_weight[lane_idx] = gW[lane_idx];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int j = 0; j < Q_ITER; ++j) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if constexpr (kNumHeads < Q_TILE) {
+                    reg_weights[j * 4 + k] = load_padded_weight<kNumHeads, Q_TILE>(
+                        smem_weight, j * Q_TILE + k * 4 + lane_idx / Q_TILE);
+                } else {
+                    reg_weights[j * 4 + k] = smem_weight[j * Q_TILE + k * 4 + lane_idx / Q_TILE];
+                }
+            }
+        }
+    } else {
+        if (warp_idx == 0 && lane_idx < kNumHeads) {
+            smem_weight[lane_idx] = gW[lane_idx];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int i = 0; i < Q_ITER; ++i) {
+            #pragma unroll
+            for (int j = 0; j < K_BLOCK_MAX; ++j) {
+                const int offset = base_fetch_lds_Q + i * Q_TILE * kHeadDim + j * K_TILE;
+                if constexpr (kNumHeads < Q_TILE) {
+                    reg_q_operand[i][j] = load_padded_q_operand<kNumHeads, Q_TILE, f16x8_t>(
+                        smem_kv_block, offset, i * Q_TILE + lane_idx % Q_TILE);
+                } else {
+                    reg_q_operand[i][j] = *reinterpret_cast<f16x8_t*>(&smem_kv_block[offset]);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < Q_ITER; ++j) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if constexpr (kNumHeads < Q_TILE) {
+                    reg_weights[j * 4 + k] = load_padded_weight<kNumHeads, Q_TILE>(
+                        smem_weight, j * Q_TILE + k * 4 + lane_idx / Q_TILE);
+                } else {
+                    reg_weights[j * 4 + k] = smem_weight[j * Q_TILE + k * 4 + lane_idx / Q_TILE];
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+
+    // Q and weights remain in registers across every KV tile.
+    while (true) {
+        constexpr int smem_kv_block_per_warp = KV_TILE * kHeadDim;
+        auto* smem_warp_kv_start = smem_kv_block + warp_idx * smem_kv_block_per_warp;
+        const uint64_t block_table_offset = q_idx * block_table_stride;
+        float sum_result[KV_ITER] = {0.0f};
+        const auto prefetch_tile = [&](const int kv_iter) {
+            const int cta_tile_idx = kv_iter * kNumWarps + warp_idx;
+            const int seq_kv_tile_offset = cta_seq_kv_offset + cta_tile_idx * KV_TILE;
+            const int page_idx = seq_kv_tile_offset / BLOCK_KV;
+            if (page_idx < num_kv) {
+                const int block_idx = block_table[block_table_offset + page_idx];
+                const auto* page = kv_block + static_cast<int64_t>(block_idx) * BLOCK_KV * kHeadDim;
+                buffer_load_page_tile_lds<Element, kHeadDim, KV_TILE>(page, seq_kv_tile_offset % BLOCK_KV,
+                                                                      lane_idx, smem_warp_kv_start);
+            }
+        };
+
+        prefetch_tile(0);
+
+        #pragma unroll
+        for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
+            const int cta_tile_idx = kv_iter * kNumWarps + warp_idx;
+            const int seq_kv_tile_offset = cta_seq_kv_offset + cta_tile_idx * KV_TILE;
+            const bool valid = seq_kv_tile_offset / BLOCK_KV < num_kv;
+
+            #if defined(__gfx936__) || defined(__gfx938__)
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile(
+                "s_waitcnt vmcnt(0)\n\t"
+                "s_barrier\n\t");
+            __builtin_amdgcn_sched_barrier(0);
+            #else
+            __syncthreads();
+            #endif
+
+            fp32x4 acc[Q_ITER];
+            if (valid) {
+                CLEAR_ACC(acc, Q_ITER);
+            }
+
+            const int base_fetch = lane_idx % KV_TILE * kHeadDim + lane_idx / KV_TILE * kAlignmentQ;
+            #pragma unroll
+            for (int k_block = 0; k_block < K_BLOCK_MAX; ++k_block) {
+                f16x8_t reg_kv_operand;
+                if (valid) {
+                    const int fetch_lds = base_fetch + k_block * K_TILE;
+                    const int lds_addr = reinterpret_cast<size_t>(smem_warp_kv_start + fetch_lds);
+                    __builtin_amdgcn_sched_barrier(0);
+                    asm volatile(
+                        "\n ds_read_b128 %0, %1\n\t"
+                        "s_waitcnt lgkmcnt(0)\n\t"
+                        : "=v"(reg_kv_operand)
+                        : "v"(lds_addr)
+                        :);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+
+                if (k_block == K_BLOCK_MAX - 1 && kv_iter + 1 < KV_ITER) {
+                    prefetch_tile(kv_iter + 1);
+                }
+
+                if (valid) {
+                    #pragma unroll
+                    for (int i = 0; i < Q_ITER; ++i) {
+                        builtin_b16_mmac<is_half>(reg_kv_operand.front, reg_q_operand[i][k_block].front, acc[i]);
+                        builtin_b16_mmac<is_half>(reg_kv_operand.rear, reg_q_operand[i][k_block].rear, acc[i]);
+                    }
+                }
+            }
+
+            float sum = 0.0f;
+            if (valid) {
+                #pragma unroll
+                for (int j = 0; j < Q_ITER; ++j) {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        sum += fmaxf(acc[j][k], 0.0f) * reg_weights[j * 4 + k];
+                    }
+                }
+                #pragma unroll
+                for (uint32_t shfl_idx = 16; shfl_idx <= 32; shfl_idx <<= 1) {
+                    sum += __shfl_down_sync(0xffffffffffffffff, sum, shfl_idx);
+                }
+                sum_result[kv_iter] = sum;
+            }
+        }
+
+        #pragma unroll
+        for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
+            const int cta_tile_idx = kv_iter * kNumWarps + warp_idx;
+            const int seq_kv_tile_offset = cta_seq_kv_offset + cta_tile_idx * KV_TILE;
+            if (lane_idx < KV_TILE) {
+                const int seq_kv_offset = seq_kv_tile_offset + lane_idx;
+                if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+                    logits[base_logits_offset + seq_kv_offset] = sum_result[kv_iter];
+                } else if (seq_kv_offset < logits_stride &&
+                           (seq_kv_offset < context_len)) {
+                    logits[base_logits_offset + seq_kv_offset] = -INFINITY;
+                }
+            }
+        }
+
+        // Stop in tile units before forming a one-past-end token offset.
+        if (++cta_idx >= work_last) break;
+        cta_seq_kv_offset = cta_idx * kTokensPerCta;
     }
 }
 
@@ -739,7 +1323,21 @@ __global__ void paged_mqa_logits(const Element* q,
                                  const int* context_lens,
                                  float* logits,
                                  const int* block_table,
-                                 const int* schedule_meta) {
+                                 bool clean_logits) {
+    if constexpr (kNextN == 1) {
+        if (!clean_logits) {
+            PagedMqaWorkRange work(context_lens, logits_stride, kNumWarps * kTokensPerWarp, batch_size);
+            int work_batch, work_first, work_last;
+            while (work.next(work_batch, work_first, work_last)) {
+                paged_mqa_logits_persistent_tile_loop<Element, kNextN, kNumHeads, kHeadDim, BLOCK_KV, kBatchSplit, kNumWarps, kTokensPerWarp>(
+                    q, kv_block, weights, kv_cache_stride_bytes, logits_stride, block_table_stride,
+                    context_lens, logits, block_table, work_batch, work_first, work_last);
+                __syncthreads(); // Q/KV LDS may be reused by the next request.
+            }
+            return;
+        }
+    }
+
     const int warp_idx = threadIdx.x / WARP_SIZE_GPU;
     const int lane_idx = threadIdx.x % WARP_SIZE_GPU;
     const int t_id = threadIdx.x;
@@ -768,6 +1366,7 @@ __global__ void paged_mqa_logits(const Element* q,
     const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
 
     if (cta_seq_kv_offset >= num_kv * BLOCK_KV) {
+        if (!clean_logits) return;
         #pragma unroll
         for (int i = t_id; i < kTokensPerCta; i += blockDim.x) {
             const int seq_kv_offset = cta_seq_kv_offset + i;
@@ -965,7 +1564,8 @@ __global__ void paged_mqa_logits(const Element* q,
             const int seq_kv_offset = seq_kv_tile_offset + lane_idx;
             if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
                 logits[base_logits_offset + seq_kv_offset] = sum_result[kv_iter];
-            } else if (seq_kv_offset < logits_stride) {
+            } else if (seq_kv_offset < logits_stride &&
+                       (clean_logits || seq_kv_offset < context_len)) {
                 logits[base_logits_offset + seq_kv_offset] = -INFINITY;
             }
         }
@@ -977,7 +1577,7 @@ __attribute__((amdgpu_flat_work_group_size(1, 512))) __global__ void
 paged_mqa_logits_bf16_fp8_kv_small_block(const at::BFloat16* q, const uint8_t* kv_block, const float* kv_block_scales,
                                          const float* weights, const uint64_t kv_cache_stride_bytes,
                                          const uint64_t logits_stride, const uint64_t block_table_stride,
-                                         const int* context_lens, float* logits, const int* block_table) {
+                                         const int* context_lens, float* logits, const int* block_table, bool clean_logits) {
     extern __shared__ __align__(128 * 8) uint8_t smem_buffer[];
 
     constexpr int kHeadDim = 128;
@@ -1015,6 +1615,7 @@ paged_mqa_logits_bf16_fp8_kv_small_block(const at::BFloat16* q, const uint8_t* k
     const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
 
     if (start_page_idx >= num_pages) {
+        if (!clean_logits) return;
         const int seq_kv_offset = base_seq_kv_offset + lane_idx;
         if (seq_kv_offset < logits_stride) {
             logits[base_logits_offset + seq_kv_offset] = -INFINITY;
@@ -1213,6 +1814,7 @@ paged_mqa_logits_bf16_fp8_kv_small_block(const at::BFloat16* q, const uint8_t* k
     }
 
     if (warp_page_idx >= num_pages) {
+        if (!clean_logits) return;
         const int seq_kv_offset = base_seq_kv_offset + lane_idx;
         if (seq_kv_offset < logits_stride) {
             logits[base_logits_offset + seq_kv_offset] = -INFINITY;
@@ -1313,7 +1915,7 @@ paged_mqa_logits_bf16_fp8_kv_small_block(const at::BFloat16* q, const uint8_t* k
 #pragma unroll
             for (int k_block = 0; k_block < K_BLOCKS_PER_STAGE; ++k_block) {
                 const f16x8_t reg_kv_operand =
-                    convert_fp8x8_e4m3fn_to_bf16_flush_subnormal(raw_kv_operand[k_block]);
+                    convert_fp8x8_e4m3fn_to_bf16(raw_kv_operand[k_block]);
                 const int q_k_block = k_stage * K_BLOCKS_PER_STAGE + k_block;
 #pragma unroll
                 for (int i = 0; i < Q_ITER; ++i) {
@@ -1370,7 +1972,8 @@ paged_mqa_logits_bf16_fp8_kv_small_block(const at::BFloat16* q, const uint8_t* k
     const int seq_kv_offset = base_seq_kv_offset + lane_idx;
     if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
         logits[base_logits_offset + seq_kv_offset] = smem_write_back[lane_idx];
-    } else if (seq_kv_offset < logits_stride) {
+    } else if (seq_kv_offset < logits_stride &&
+               (clean_logits || seq_kv_offset < context_len)) {
         logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }
@@ -1390,7 +1993,7 @@ __global__ void paged_mqa_logits_small_block(const Element* q,
                                              const int* context_lens,
                                              float* logits,
                                              const int* block_table,
-                                             const int* schedule_meta) {
+                                             bool clean_logits) {
     const int& warp_idx = threadIdx.x / 64;
     const int& lane_idx = threadIdx.x % 64;
     const int& t_id = threadIdx.x;
@@ -1426,6 +2029,7 @@ __global__ void paged_mqa_logits_small_block(const Element* q,
     auto base_seq_kv_offset = warp_kv_idx * BLOCK_KV;
 
     if (start_kv_idx >= num_kv) {
+        if (!clean_logits) return;
         auto fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
         if (base_seq_kv_offset + lane_idx < logits_stride) {
             logits[fill_offset] = -INFINITY;
@@ -1544,6 +2148,7 @@ __global__ void paged_mqa_logits_small_block(const Element* q,
     __syncthreads();
 
     if (warp_kv_idx >= num_kv) {
+        if (!clean_logits) return;
         auto fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
         if (base_seq_kv_offset + lane_idx < logits_stride) {
             logits[fill_offset] = -INFINITY;
@@ -1656,7 +2261,7 @@ __global__ void paged_mqa_logits_small_block(const Element* q,
     auto seq_kv_offset = base_seq_kv_offset + lane_idx;
     if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
         logits[base_logits_offset + seq_kv_offset] = permuted_result;
-    } else {
+    } else if (clean_logits || seq_kv_offset < context_len) {
         logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }

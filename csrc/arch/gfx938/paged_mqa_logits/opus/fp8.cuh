@@ -21,7 +21,7 @@ __device__ __forceinline__ void grouped_device(const Element* q,
                                      const int* context_lens,
                                      float* logits,
                                      const int* block_table,
-                                     const int* schedule_meta, int q_index) {
+                                     int q_index, bool clean_logits) {
     const int& warp_idx = threadIdx.x / 64;
     const int& lane_idx = threadIdx.x % 64;
     const int& t_id = threadIdx.x;
@@ -59,6 +59,7 @@ __device__ __forceinline__ void grouped_device(const Element* q,
     auto base_seq_kv_offset = kv_idx * BLOCK_KV;
 
     if (start_kv_idx >= num_kv) {
+        if (!clean_logits) return;
         uint32_t fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
         if (lane_idx < kTokensPerWarp && base_seq_kv_offset + lane_idx < logits_stride) {
             for(int g=0;g<QGROUP;++g)logits[fill_offset+g*logits_stride] = -INFINITY;
@@ -307,7 +308,7 @@ __device__ __forceinline__ void grouped_device(const Element* q,
     __syncthreads();
 
     const int token=base_seq_kv_offset+lane_idx;
-    if(lane_idx<kTokensPerWarp && token<logits_stride){
+    if(lane_idx<kTokensPerWarp && token<logits_stride && (clean_logits || token<context_len)){
         const bool valid=token<context_len-kNextN+next_n+1;
         const int page=valid?block_table[int64_t(q_idx)*block_table_stride+token/BLOCK_KV]:0;
         const int64_t offset=BLOCK_KV==1?(Repacked?int64_t(page/64)*8448+8192+(page%64)*4:int64_t(page)*132+128):

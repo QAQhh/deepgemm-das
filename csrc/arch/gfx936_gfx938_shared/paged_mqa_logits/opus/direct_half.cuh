@@ -5,12 +5,17 @@
 namespace deepgemm::opus {
 template<int H,int R>
 __global__ __launch_bounds__(256) void paged_mqa_direct_half(const uint16_t* q,const uint8_t* k,
- const float* w,const int* ctx,const int* tb,float* out,int N,int tw) {
+ const float* w,const int* ctx,const int* tb,float* out,int N,int tw, bool clean_logits) {
     constexpr int QI=H/16;
     int lane=threadIdx.x%64,wave=threadIdx.x/64,b=blockIdx.y,r=blockIdx.x%R;
     int first=(blockIdx.x/R)*256,len=ctx[b];
     int64_t output_row=int64_t(b*R+r)*N;
-    if(first>=len) {if(first+threadIdx.x<N)out[output_row+first+threadIdx.x]=-INFINITY;return;}
+    if(first>=len) {
+        if(clean_logits) {
+            if(first+threadIdx.x<N)out[output_row+first+threadIdx.x]=-INFINITY;
+        }
+        return;
+    }
     f16x8_t qr[QI][4];float wr[QI][4];
     #pragma unroll
     for(int h=0;h<QI;++h) {
@@ -46,7 +51,7 @@ __global__ __launch_bounds__(256) void paged_mqa_direct_half(const uint16_t* q,c
         }
         sum+=__shfl_down(sum,16);sum+=__shfl_down(sum,32);
         const int n=first+wave*64+i*16+lane;
-        if(lane<16&&n<N)out[output_row+n]=n<len-R+r+1 ? sum*reinterpret_cast<const float*>(kp+8192)[i*16+lane] : -INFINITY;
+        if(lane<16&&n<N&&(clean_logits||n<len))out[output_row+n]=n<len-R+r+1 ? sum*reinterpret_cast<const float*>(kp+8192)[i*16+lane] : -INFINITY;
     }
 }
 } // namespace deepgemm::opus

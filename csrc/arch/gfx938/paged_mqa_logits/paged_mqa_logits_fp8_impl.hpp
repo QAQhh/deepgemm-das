@@ -133,12 +133,280 @@ inline __device__ __forceinline__ float fp32_mov_dpp(const float value) {
 // of the four 16-lane reduction stages. Only xor-4 remains on the LDS/DS-permute pipe.
 template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 128, int BLOCK_KV = 64, int kBatchSplit,
           int kNumWarps = 4, int kTokensPerWarp = BLOCK_KV>
+
+__device__ __forceinline__ void paged_mqa_logits_fp8_persistent_tile_loop(const Element* q, const Element* kv_block, const float* kv_block_scales,
+                                     const float* weights,
+                                     const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
+                                     const uint64_t block_table_stride, const int* context_lens, float* logits,
+                                     const int* block_table, int work_batch, int work_first, int work_last) {
+    static_assert(kNextN == 1, "Persistent tile reuse supports R=1");
+    constexpr int Q_TILE = 16;
+    constexpr int KV_TILE = 16;
+    constexpr int Q_ITER = constexpr_ceil_div(kNumHeads, Q_TILE);
+    constexpr int KV_ITER = kTokensPerWarp / KV_TILE;
+    constexpr int PAGES_PER_WARP = kTokensPerWarp / BLOCK_KV;
+    constexpr int PAGES_PER_CTA = kNumWarps * PAGES_PER_WARP;
+    constexpr int kTokensPerCta = kNumWarps * kTokensPerWarp;
+    constexpr int kMlsTileBytes = Q_TILE * kHeadDim;
+    constexpr int kKvLdsBytes = kNumWarps * kMlsTileBytes;
+    constexpr int kWeightLdsOffset = kKvLdsBytes;
+    constexpr int kResultLdsOffset = kKvLdsBytes;
+    constexpr uint32_t kSwizzleAlignment = kHeadDim * 8;
+    constexpr bool is_e4m3 = std::is_same<Element, at::Float8_e4m3fn>::value;
+
+    static_assert(kHeadDim == 128, "FP8 MLS requires D128");
+    static_assert(BLOCK_KV == 16 || BLOCK_KV == 32 || BLOCK_KV == 64, "FP8 MLS requires regular pages");
+    static_assert(kNumHeads == 8 || kNumHeads == 16 || kNumHeads == 32 || kNumHeads == 64,
+                          "Invalid MLS head count");
+    static_assert(kTokensPerWarp == 64 && kNumWarps == 4, "Invalid MLS CTA tiling");
+
+    // LDS offset/lifetime map for the 9216-byte launch allocation:
+    //   Q/weight phase: Q [0,8192), weights [8192,8448).
+    //   metadata phase: block IDs [0,64), scales [0,1024).
+    //   KV/result phase: four wave-private KV tiles [0,8192), result scratch [8192,9216).
+    //
+    // S_BARRIER synchronizes waves but does not drain wait counters.  Before every cross-wave phase transition below,
+    // each producer therefore drains exactly the counters that can still own data in the reused LDS range. A global
+    // value feeding an LDS store has a true dependency, so the compiler inserts vmcnt(0) at that ds_write consumer;
+    // the explicit producer-side wait then drains only LGKM_CNT. Q MLS-only waves still drain VM_CNT explicitly.
+    // Q/weight, block-ID, and scale LDS readers drain only LGKM_CNT before their corresponding reuse barriers.
+    // The KV phase has only wave-private producers and consumers, so it requires waitcnt but no CTA barrier.
+
+    const int warp_idx = threadIdx.x / WARP_SIZE_GPU;
+    const int lane_idx = threadIdx.x % WARP_SIZE_GPU;
+    const int t_id = threadIdx.x;
+    extern __shared__ __align__(kSwizzleAlignment) uint8_t smem_buffer[];
+
+    const int next_n = kNextN != 1 ? blockIdx.x % kNextN : 0;
+    const int q_idx = work_batch;
+    int cta_idx = work_first;
+    const int context_len = context_lens[q_idx];
+    const int num_kv = ceil_div(context_len, BLOCK_KV);
+    int cta_seq_kv_offset = cta_idx * kTokensPerCta;
+    const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
+
+    if (cta_seq_kv_offset >= num_kv * BLOCK_KV) return;
+
+    f8x16_t reg_q_operand[Q_ITER][2];
+    float reg_weights[Q_ITER];
+    const auto* gQ =
+        reinterpret_cast<const uint8_t*>(q + q_idx * kNextN * kNumHeads * kHeadDim + next_n * kNumHeads * kHeadDim);
+    constexpr int kPaddedHeads = Q_ITER * Q_TILE;
+    auto* smem_weights = reinterpret_cast<float*>(smem_buffer + kWeightLdsOffset);
+    const auto* gW = weights + q_idx * kNextN * kNumHeads + next_n * kNumHeads;
+
+    // VMEM issue order before this wait:
+    //   wave 0: one Q MLS, then one weight load in each valid head lane;
+    //   waves [1,Q_ITER): one Q MLS and no weight load;
+    //   remaining waves: no request.
+    // H8 wave 0's Q MLS uses nm_filter=8 and only lanes [0,8) load weights; padded lanes write an LDS zero without
+    // issuing a dummy VMEM request. The weight global-to-LDS dependency drains wave 0's VM requests at ds_write;
+    // each remaining Q producer wave uses vmcnt(0). Counts differ by wave and predicate, so vmcnt(N) is not legal.
+    if (warp_idx < Q_ITER) {
+        const auto q_srsrc =
+            make_mls_128x16_b8_srsrc(gQ + warp_idx * kMlsTileBytes, kHeadDim, kNumHeads == 8 ? 8u : 0u);
+        matrix_load_128x16_b8_t(smem_buffer + warp_idx * kMlsTileBytes, q_srsrc);
+    }
+    if (warp_idx == 0 && lane_idx < kPaddedHeads) {
+        smem_weights[lane_idx] = lane_idx < kNumHeads ? gW[lane_idx] : 0.0f;
+    }
+    if (warp_idx == 0) {
+        PAGED_MQA_FP8_WAIT_LGKMCNT_0();
+    } else if (warp_idx < Q_ITER) {
+        PAGED_MQA_FP8_WAIT_VMCNT_0();
+    }
+    PAGED_MQA_FP8_CTA_BARRIER();
+
+    #pragma unroll
+    for (int q_iter = 0; q_iter < Q_ITER; ++q_iter) {
+        auto* q_tile = smem_buffer + q_iter * kMlsTileBytes;
+        *reinterpret_cast<v4i*>(&reg_q_operand[q_iter][0]) = ds_read_matrix_trans_b8(q_tile);
+        *reinterpret_cast<v4i*>(&reg_q_operand[q_iter][1]) = ds_read_matrix_trans_b8(q_tile + 1024);
+        reg_weights[q_iter] = smem_weights[q_iter * Q_TILE + lane_idx % Q_TILE];
+    }
+    PAGED_MQA_FP8_WAIT_LGKMCNT_0();
+    PAGED_MQA_FP8_CTA_BARRIER();
+
+    // Q and weights remain in registers across every KV tile.
+    while (true) {
+        // A single wave reads the CTA's contiguous block-table span. Lane i in wave 0 issues request i iff the logical
+        // page exists; other waves issue none. The global value is consumed by the following LDS store, whose true data
+        // dependency forces vmcnt(0); only wave 0 then drains the LDS store before CTA propagation.
+        auto* smem_block_ids = reinterpret_cast<int*>(smem_buffer);
+        const int cta_first_page = cta_seq_kv_offset / BLOCK_KV;
+        if (warp_idx == 0 && lane_idx < PAGES_PER_CTA) {
+            const int page_idx = cta_first_page + lane_idx;
+            smem_block_ids[lane_idx] = page_idx < num_kv ? block_table[q_idx * block_table_stride + page_idx] : -1;
+        }
+        if (warp_idx == 0) {
+            PAGED_MQA_FP8_WAIT_LGKMCNT_0();
+        }
+        PAGED_MQA_FP8_CTA_BARRIER();
+
+        int kv_block_idx[PAGES_PER_WARP];
+        #pragma unroll
+        for (int page = 0; page < PAGES_PER_WARP; ++page) {
+            kv_block_idx[page] = __builtin_amdgcn_readfirstlane(smem_block_ids[warp_idx * PAGES_PER_WARP + page]);
+        }
+        PAGED_MQA_FP8_WAIT_LGKMCNT_0();
+        PAGED_MQA_FP8_CTA_BARRIER();
+
+        // Each thread owns one of the CTA's 256 token scales. Valid pages issue one VMEM load per lane; invalid pages issue
+        // none and write zero locally. The global value is consumed by the LDS store, which forces vmcnt(0) for a valid
+        // wave; LGKM_CNT is then the only outstanding counter required before CTA propagation.
+        auto* smem_kv_scales = reinterpret_cast<float*>(smem_buffer);
+        const int lane_page_delta = lane_idx / BLOCK_KV;
+        const int lane_row_in_page = lane_idx % BLOCK_KV;
+        const int lane_block_idx = kv_block_idx[lane_page_delta];
+        float lane_scale = 0.0f;
+        if (lane_block_idx != -1) {
+            const int kv_scale_stride = kv_cache_stride_bytes / sizeof(float);
+            const auto* page_scales = kv_block_scales + static_cast<int64_t>(lane_block_idx) * kv_scale_stride;
+            lane_scale = page_scales[lane_row_in_page];
+        }
+        smem_kv_scales[t_id] = lane_scale;
+        PAGED_MQA_FP8_WAIT_LGKMCNT_0();
+        PAGED_MQA_FP8_CTA_BARRIER();
+
+        float reg_kv_scales[KV_ITER][4];
+        const int token_group = lane_idx / Q_TILE;
+        #pragma unroll
+        for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
+            #pragma unroll
+            for (int component = 0; component < 4; ++component) {
+                reg_kv_scales[kv_iter][component] =
+                    smem_kv_scales[warp_idx * kTokensPerWarp + kv_iter * KV_TILE + token_group * 4 + component];
+            }
+        }
+        PAGED_MQA_FP8_WAIT_LGKMCNT_0();
+        PAGED_MQA_FP8_CTA_BARRIER();
+
+        auto* smem_results = reinterpret_cast<float*>(smem_buffer + kResultLdsOffset);
+
+        // Prime KV stage 0. Each valid wave issues one MLS and an invalid wave issues none. Since validity comes from the
+        // block table, vmcnt(0) is the only legal wait at the first DS consumer. Every wave consumes only its own tile.
+        const int first_block_idx = kv_block_idx[0];
+        if (first_block_idx != -1) {
+            const auto* first_page =
+                reinterpret_cast<const uint8_t*>(kv_block) + static_cast<int64_t>(first_block_idx) * kv_cache_stride_bytes;
+            const auto first_kv_srsrc = make_mls_128x16_b8_srsrc(first_page, kHeadDim, 0);
+            matrix_load_128x16_b8_t(smem_buffer + warp_idx * kMlsTileBytes, first_kv_srsrc);
+        }
+        PAGED_MQA_FP8_WAIT_VMCNT_0();
+
+        #pragma unroll
+        for (int kv_iter = 0; kv_iter < KV_ITER; ++kv_iter) {
+            const int page_delta = kv_iter * KV_TILE / BLOCK_KV;
+            const int current_block_idx = kv_block_idx[page_delta];
+            const bool valid = current_block_idx != -1;
+            f8x16_t reg_kv_operand[2] = {};
+            if (valid) {
+                auto* kv_tile = smem_buffer + warp_idx * kMlsTileBytes;
+                *reinterpret_cast<v4i*>(&reg_kv_operand[0]) = ds_read_matrix_trans_b8(kv_tile);
+                *reinterpret_cast<v4i*>(&reg_kv_operand[1]) = ds_read_matrix_trans_b8(kv_tile + 1024);
+            }
+            PAGED_MQA_FP8_WAIT_LGKMCNT_0();
+
+            // Stage (kv_iter + 1) reuses this wave's 2048-byte tile after both current DS reads complete. Each wave issues
+            // one MLS iff the next logical page is valid; the data-dependent request overlaps the current arithmetic and
+            // is drained with vmcnt(0) immediately before the next iteration's DS consumer.
+            const int next_kv_iter = kv_iter + 1;
+            if (next_kv_iter < KV_ITER) {
+                const int next_page_delta = next_kv_iter * KV_TILE / BLOCK_KV;
+                const int next_row_in_page = next_kv_iter * KV_TILE % BLOCK_KV;
+                const int next_block_idx = kv_block_idx[next_page_delta];
+                if (next_block_idx != -1) {
+                    const auto* next_page = reinterpret_cast<const uint8_t*>(kv_block) +
+                                            static_cast<int64_t>(next_block_idx) * kv_cache_stride_bytes;
+                    const auto next_kv_srsrc =
+                        make_mls_128x16_b8_srsrc(next_page + next_row_in_page * kHeadDim, kHeadDim, 0);
+                    matrix_load_128x16_b8_t(smem_buffer + warp_idx * kMlsTileBytes, next_kv_srsrc);
+                }
+            }
+
+            fp32x4 acc[Q_ITER];
+            CLEAR_ACC(acc, Q_ITER);
+            #pragma unroll
+            for (int q_iter = 0; q_iter < Q_ITER; ++q_iter) {
+                builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][0].front, reg_kv_operand[0].front, acc[q_iter]);
+                builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][0].rear, reg_kv_operand[0].rear, acc[q_iter]);
+                builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][1].front, reg_kv_operand[1].front, acc[q_iter]);
+                builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][1].rear, reg_kv_operand[1].rear, acc[q_iter]);
+            }
+
+            fp32x4 sums = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int q_iter = 0; q_iter < Q_ITER; ++q_iter) {
+                #pragma unroll
+                for (int component = 0; component < 4; ++component) {
+                    sums[component] += fmaxf(acc[q_iter][component], 0.0f) * reg_weights[q_iter];
+                }
+            }
+
+            #pragma unroll
+            for (int component = 0; component < 4; ++component) {
+                sums[component] += fp32_mov_dpp<0xb1>(sums[component]);
+                sums[component] += fp32_mov_dpp<0x4e>(sums[component]);
+                sums[component] += __shfl_xor(sums[component], 4, Q_TILE);
+                sums[component] += fp32_mov_dpp<0x128>(sums[component]);
+            }
+
+            if (lane_idx % Q_TILE == 0) {
+                #pragma unroll
+                for (int component = 0; component < 4; ++component) {
+                    const int token_in_warp = token_group * 4 + component;
+                    smem_results[warp_idx * kTokensPerWarp + kv_iter * KV_TILE + token_in_warp] =
+                        sums[component] * reg_kv_scales[kv_iter][component];
+                }
+            }
+
+            // The next MLS has overlapped the current arithmetic. Its variable per-wave request count is drained at the
+            // next true DS consumer. Result LDS is disjoint from every KV tile and is drained at its final consumer.
+            if (next_kv_iter < KV_ITER) {
+                PAGED_MQA_FP8_WAIT_VMCNT_0();
+            }
+        }
+
+        const float result = smem_results[t_id];
+        PAGED_MQA_FP8_WAIT_LGKMCNT_0();
+
+        const int seq_kv_offset = cta_seq_kv_offset + t_id;
+        if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+            logits[base_logits_offset + seq_kv_offset] = result;
+        } else if (seq_kv_offset < logits_stride &&
+                   (seq_kv_offset < context_len)) {
+            logits[base_logits_offset + seq_kv_offset] = -INFINITY;
+        }
+
+        // Stop in tile units before forming a one-past-end token offset.
+        if (++cta_idx >= work_last) break;
+        cta_seq_kv_offset = cta_idx * kTokensPerCta;
+        __syncthreads();
+    }
+}
+
+template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 128, int BLOCK_KV = 64, int kBatchSplit,
+          int kNumWarps = 4, int kTokensPerWarp = BLOCK_KV>
 __attribute__((amdgpu_flat_work_group_size(1, 512)))
 __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, const float* kv_block_scales,
                                      const float* weights, const int batch_size, const int num_kv_blocks,
                                      const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
                                      const uint64_t block_table_stride, const int* context_lens, float* logits,
-                                     const int* block_table, const int* schedule_meta) {
+                                     const int* block_table, bool clean_logits) {
+    if constexpr (kNextN == 1) {
+        if (!clean_logits) {
+            PagedMqaWorkRange work(context_lens, logits_stride, kNumWarps * kTokensPerWarp, batch_size);
+            int work_batch, work_first, work_last;
+            while (work.next(work_batch, work_first, work_last)) {
+                paged_mqa_logits_fp8_persistent_tile_loop<Element, kNextN, kNumHeads, kHeadDim, BLOCK_KV, kBatchSplit, kNumWarps, kTokensPerWarp>(
+                    q, kv_block, kv_block_scales, weights, kv_cache_stride_bytes, logits_stride,
+                    block_table_stride, context_lens, logits, block_table, work_batch, work_first, work_last);
+                __syncthreads(); // Q/KV LDS may be reused by the next request.
+            }
+            return;
+        }
+    }
+
     constexpr int Q_TILE = 16;
     constexpr int KV_TILE = 16;
     constexpr int Q_ITER = constexpr_ceil_div(kNumHeads, Q_TILE);
@@ -161,7 +429,6 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
 
     (void)batch_size;
     (void)num_kv_blocks;
-    (void)schedule_meta;
 
     // LDS offset/lifetime map for the 9216-byte launch allocation:
     //   Q/weight phase: Q [0,8192), weights [8192,8448).
@@ -189,6 +456,7 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
     const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
 
     if (cta_seq_kv_offset >= num_kv * BLOCK_KV) {
+        if (!clean_logits) return;
         const int seq_kv_offset = cta_seq_kv_offset + t_id;
         if (seq_kv_offset < logits_stride) {
             logits[base_logits_offset + seq_kv_offset] = -INFINITY;
@@ -380,7 +648,8 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
     const int seq_kv_offset = cta_seq_kv_offset + t_id;
     if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
         logits[base_logits_offset + seq_kv_offset] = result;
-    } else if (seq_kv_offset < logits_stride) {
+    } else if (seq_kv_offset < logits_stride &&
+               (clean_logits || seq_kv_offset < context_len)) {
         logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }
@@ -397,7 +666,7 @@ __global__ void paged_mqa_logits_fp8_small_block(
     const Element* q, const Element* kv_block, const float* kv_block_scales, const float* weights, const int batch_size,
     const int num_kv_blocks, const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
     const uint64_t block_table_stride, const int* context_lens, float* logits, const int* block_table,
-    const int* schedule_meta) {
+    bool clean_logits) {
     const int& warp_idx = threadIdx.x / 64;
     const int& lane_idx = threadIdx.x % 64;
     const int& t_id = threadIdx.x;
@@ -433,6 +702,7 @@ __global__ void paged_mqa_logits_fp8_small_block(
     auto base_seq_kv_offset = warp_kv_idx * BLOCK_KV;
 
     if (start_kv_idx >= num_kv) {
+        if (!clean_logits) return;
         #pragma unroll
         for (int offset = 0; offset < kTokensPerWarp; offset += WARP_SIZE_GPU) {
             auto seq_kv_offset = base_seq_kv_offset + offset + lane_idx;
@@ -543,6 +813,7 @@ __global__ void paged_mqa_logits_fp8_small_block(
     __syncthreads();
 
     if (warp_kv_idx >= num_kv) {
+        if (!clean_logits) return;
         #pragma unroll
         for (int offset = 0; offset < kTokensPerWarp; offset += WARP_SIZE_GPU) {
             auto seq_kv_offset = base_seq_kv_offset + offset + lane_idx;
@@ -748,7 +1019,7 @@ __global__ void paged_mqa_logits_fp8_small_block(
     auto seq_kv_offset = base_seq_kv_offset + lane_idx;
     if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
         logits[base_logits_offset + seq_kv_offset] = permuted_result;
-    } else {
+    } else if (clean_logits || seq_kv_offset < context_len) {
         logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }
