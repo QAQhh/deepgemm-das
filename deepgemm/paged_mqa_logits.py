@@ -26,8 +26,13 @@ def paged_mqa_logits(
     context are identical to the clean path. Launch geometry depends only on
     tensor metadata, so device context lengths may change during graph replay.
 
-    Prefix prefill uses INT8 Q/KV on gfx936, one context length per query,
-    and a shared block table. Supplied ``out`` is supported only for decode.
+    Prefix prefill on gfx938 supports native E4M3FN FP8 Q and FP8 KV bytes
+    in a packed uint8 cache. INT8 Q and packed INT8 KV remain available on
+    gfx936/gfx938. The shared native entry dispatches by Q/cache dtype.
+    Both paths take one context length per query and a shared block table;
+    Q scales must be folded into weights. Launch parameters depend only on
+    tensor metadata and remain fixed during Graph replay. Supplied ``out``
+    is supported only for decode.
     """
     return op.paged_mqa_logits(
         q, fused_kv_cache, weights, context_lens, block_table, max_model_len,

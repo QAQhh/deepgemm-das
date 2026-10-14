@@ -68,8 +68,12 @@ torch::Tensor paged_mqa_logits_prefill_native(
     }
     TORCH_CHECK(q.dim() == 4 && fused_kv_cache.dim() == 4 && weights.dim() == 2 &&
                 context_lens.dim() == 1 && block_table.dim() == 2, "invalid prefix prefill tensor rank");
-    TORCH_CHECK(q.scalar_type() == torch::kInt8 && fused_kv_cache.scalar_type() == torch::kInt8,
-                "prefix prefill requires INT8 Q and packed INT8 KV cache");
+    const bool fp8 = q.scalar_type() == at::ScalarType::Float8_e4m3fn;
+    TORCH_CHECK(q.scalar_type() == torch::kInt8 || fp8,
+                "prefix prefill Q must be INT8 or E4M3FN FP8");
+    TORCH_CHECK(fused_kv_cache.scalar_type() == (fp8 ? torch::kUInt8 : torch::kInt8),
+                fp8 ? "FP8 prefix prefill requires packed uint8 KV cache"
+                    : "INT8 prefix prefill requires packed INT8 KV cache");
     TORCH_CHECK(weights.scalar_type() == torch::kFloat32 && context_lens.scalar_type() == torch::kInt32 &&
                 block_table.scalar_type() == torch::kInt32, "invalid prefix prefill metadata dtype");
     const int64_t tokens = q.size(0), heads = q.size(2), block_kv = fused_kv_cache.size(1);
@@ -100,26 +104,40 @@ torch::Tensor paged_mqa_logits_prefill_native(
     const auto property_status = hipGetDeviceProperties(&properties, q.get_device());
     TORCH_CHECK(property_status == hipSuccess, hipGetErrorString(property_status));
     const std::string architecture(properties.gcnArchName);
-    TORCH_CHECK(architecture.substr(0, architecture.find(':')) == "gfx936",
-                "prefix prefill currently supports gfx936 only");
+    const auto arch = architecture.substr(0, architecture.find(':'));
+    TORCH_CHECK(arch == "gfx936" || arch == "gfx938",
+                "prefix prefill requires gfx936/gfx938");
+    if (fp8) {
+        TORCH_CHECK(arch == "gfx938", "FP8 prefix prefill requires gfx938");
+#if !defined(DEEPGEMM_ENABLE_GFX938)
+        TORCH_CHECK(false, "FP8 prefix prefill was not built for gfx938");
+#endif
+    }
 
     // No GPU metadata is read on the host. In particular, dispatch and grid
     // never depend on context_lens values, so in-place graph updates are safe.
     auto logits = torch::empty({tokens, max_context_len}, q.options().dtype(torch::kFloat32));
     if (tokens == 0 || max_context_len == 0) return logits;
     (void)clean_logits;  // Every output, including the causal tail, is written.
-    const dim3 grid((max_context_len + 127) / 128, (tokens + 31) / 32);
-    const auto stream = at::cuda::getCurrentCUDAStream();
-    DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
-        DISPATCH_NUM_HEADS(heads, NUM_HEADS, [&] {
-            paged_mqa_logits_prefill_int8_kernel<NUM_HEADS, BLOCK_KV>
-                <<<grid, 256, 0, stream>>>(
-                    q.data_ptr<int8_t>(), fused_kv_cache.data_ptr<int8_t>(), weights.data_ptr<float>(),
-                    context_lens.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                    static_cast<int>(tokens), static_cast<int>(max_context_len),
-                    static_cast<int>(fused_kv_cache.size(0)));
+    if (fp8) {
+#if defined(DEEPGEMM_ENABLE_GFX938)
+        detail::launch_paged_mqa_logits_prefill_fp8(
+            q, fused_kv_cache, weights, context_lens, block_table, logits, max_context_len);
+#endif
+    } else {
+        const dim3 grid((max_context_len + 127) / 128, (tokens + 31) / 32);
+        const auto stream = at::cuda::getCurrentCUDAStream();
+        DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
+            DISPATCH_NUM_HEADS(heads, NUM_HEADS, [&] {
+                paged_mqa_logits_prefill_int8_kernel<NUM_HEADS, BLOCK_KV>
+                    <<<grid, 256, 0, stream>>>(
+                        q.data_ptr<int8_t>(), fused_kv_cache.data_ptr<int8_t>(), weights.data_ptr<float>(),
+                        context_lens.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(), logits.data_ptr<float>(),
+                        static_cast<int>(tokens), static_cast<int>(max_context_len),
+                        static_cast<int>(fused_kv_cache.size(0)));
+            });
         });
-    });
+    }
     const auto launch_status = hipGetLastError();
     TORCH_CHECK(launch_status == hipSuccess, hipGetErrorString(launch_status));
     return logits;

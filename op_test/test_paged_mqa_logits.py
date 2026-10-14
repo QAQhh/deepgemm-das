@@ -557,24 +557,20 @@ def test_paged_mqa_logits_graph():
                     print(f"Graph backend={backend} data_pattern={data_pattern} shared_pages={shared} contiguous_pages={contiguous}", flush=True)
                     _check_graph(inputs, width, supplied, kernel_id, clean)
 
-def test_paged_mqa_logits_prefill(benchmark=True):
+def test_paged_mqa_logits_prefill(benchmark=True, mode="int8"):
     """Prefix queries share one page table; reuse decode's reference and checks.
 
-    T uses the standard batch values, with R=1 and packed INT8 Q/KV. Keep
-    the same KV-length rule and max_len as decode, plus all supported H/S
-    specializations. Output allocation and Graph calls differ from decode.
+    T uses the standard batch values with R=1. Q is INT8 or E4M3FN FP8;
+    packed KV stores the corresponding bytes followed by FP32 scales.
+    INT8 runs on gfx936/gfx938 and native FP8 on gfx938. Keep decode's
+    KV-length rule and max_len, plus all supported H/S specializations.
+    Output allocation and Graph calls differ from decode.
     """
     arch = _arch()
     if os.environ.get("DEEPGEMM_PAGED_MQA_LOGITS_BACKEND"):
         raise RuntimeError("unset DEEPGEMM_PAGED_MQA_LOGITS_BACKEND; prefill tests its own overrides")
-    if arch == "gfx938":
-        inputs = _make_inputs("int8", 1, 32, 64, (4096,), True,
-                              table_max_model_len=STANDARD_MAX_LEN)
-        for clean in (True, False):
-            _print_inputs("prefill unsupported gfx938", inputs, STANDARD_MAX_LEN, clean)
-            _expect_error(partial(paged_mqa_logits, *inputs, STANDARD_MAX_LEN,
-                                  is_prefill=True, clean_logits=clean), "neither backend supports")
-        print("  PASS | prefill gfx938 rejection verified", flush=True)
+    if mode == "fp8" and arch != "gfx938":
+        print("SKIP: FP8 prefix prefill requires gfx938", flush=True)
         return
 
     shapes = [(tokens, heads, STANDARD_BLOCK_KV, average)
@@ -584,7 +580,7 @@ def test_paged_mqa_logits_prefill(benchmark=True):
                for average in STANDARD_AVG_KV if block != 64 or heads == 8]
     for tokens, heads, block, average in shapes:
         lengths = _context_lengths(tokens, 1, heads, average)
-        inputs = _make_inputs("int8", 1, heads, block, lengths, True,
+        inputs = _make_inputs(mode, 1, heads, block, lengths, True,
                               table_max_model_len=STANDARD_MAX_LEN)
         # Prefill reads row zero for every query. Every row therefore holds
         # the same complete shared prefix, including pages needed by longer rows.
@@ -602,7 +598,10 @@ def test_paged_mqa_logits_prefill(benchmark=True):
                     print(f"  PASS | prefill backend={backend} | rel_l2={rel:.3e} | max_abs={absolute:.3e}", flush=True)
                     if benchmark:
                         samples = _bench({"allocated": call})["allocated"]
-                        print(f"  prefill {backend}/allocated: {statistics.median(samples):.3f} us | "
+                        median = statistics.median(samples)
+                        useful_flops = 2 * D * heads * inputs[3].long().clamp(0, STANDARD_MAX_LEN).sum().item()
+                        print(f"  prefill {backend}/allocated: {median:.3f} us | "
+                              f"{useful_flops / median / 1e6:.3f} useful TFLOPS | "
                               f"samples(us)={samples}", flush=True)
 
     # A shared prefix changes the Graph page-table initialization. Exercise
@@ -610,7 +609,7 @@ def test_paged_mqa_logits_prefill(benchmark=True):
     for clean in (True, False):
         for backend in ("auto", "native"):
             lengths = _context_lengths(4, 1, 32, 4096)
-            inputs = _make_inputs("int8", 1, 32, 64, lengths, True,
+            inputs = _make_inputs(mode, 1, 32, 64, lengths, True,
                                   table_max_model_len=STANDARD_MAX_LEN)
             inputs[4].copy_(inputs[4][lengths.index(max(lengths))].clone().expand_as(inputs[4]))
             with patch.dict(os.environ, {"DEEPGEMM_PAGED_MQA_LOGITS_BACKEND": "" if backend == "auto" else backend}):
@@ -624,8 +623,15 @@ def test_paged_mqa_logits_prefill(benchmark=True):
         with patch.dict(os.environ, {"DEEPGEMM_PAGED_MQA_LOGITS_BACKEND": "opus"}):
             _expect_error(call, "OPUS backend does not support")
         wrong_dtype = (inputs[0].to(torch.bfloat16), *inputs[1:])
+        _print_inputs("prefill unsupported Q dtype", wrong_dtype, STANDARD_MAX_LEN, clean)
         _expect_error(partial(paged_mqa_logits, *wrong_dtype, STANDARD_MAX_LEN,
-                              is_prefill=True, clean_logits=clean), "prefix prefill requires INT8")
+                              is_prefill=True, clean_logits=clean), "prefix prefill Q must be INT8 or E4M3FN FP8")
+        wrong_cache = (inputs[0], inputs[1].view(torch.uint8 if mode == "int8" else torch.int8), *inputs[2:])
+        _print_inputs("prefill mismatched Q/cache dtypes", wrong_cache, STANDARD_MAX_LEN, clean)
+        cache_error = ("INT8 prefix prefill requires packed INT8 KV cache" if mode == "int8" else
+                       "FP8 prefix prefill requires packed uint8 KV cache")
+        _expect_error(partial(paged_mqa_logits, *wrong_cache, STANDARD_MAX_LEN,
+                              is_prefill=True, clean_logits=clean), cache_error)
         wrong_r = (inputs[0].repeat(1, 2, 1, 1), *inputs[1:])
         _expect_error(partial(paged_mqa_logits, *wrong_r, STANDARD_MAX_LEN,
                               is_prefill=True, clean_logits=clean), "prefix prefill requires next_n=1")
@@ -707,7 +713,8 @@ def main():
     args = parser.parse_args()
     print(f"Testing paged_mqa_logits on {_arch()}", flush=True)
     test_paged_mqa_logits(benchmark=not args.no_benchmark)
-    test_paged_mqa_logits_prefill(benchmark=not args.no_benchmark)
+    from test_paged_mqa_logits_prefill import run_prefill_tests
+    run_prefill_tests(benchmark=not args.no_benchmark)
     test_paged_mqa_logits_graph()
     for clean in (True, False):
         test_paged_mqa_logits_api(clean)

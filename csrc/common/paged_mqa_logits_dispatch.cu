@@ -172,9 +172,9 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
         const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(device_of(q));
         const auto& device = get_device_info(q.get_device());
         select_backend(q, fused_kv_cache, max_model_len, implementation, kernel_id,
-                       device.gfx936, false, device.gfx936);
+                       device.gfx936, false, device.gfx936 || device.gfx938);
         TORCH_CHECK(!out, "paged_mqa_logits: prefix prefill does not support supplied out");
-#if defined(DEEPGEMM_ENABLE_GFX936)
+#if defined(DEEPGEMM_ENABLE_GFX936) || defined(DEEPGEMM_ENABLE_GFX938)
         auto result = paged_mqa_logits_prefill_native(
             q, fused_kv_cache, weights, context_lens, block_table, max_model_len, clean_logits);
         const char* debug = std::getenv("DEEPGEMM_PAGED_MQA_LOGITS_DEBUG");
@@ -184,7 +184,7 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
         }
         return result;
 #else
-        TORCH_CHECK(false, "paged_mqa_logits: prefix prefill was not built for gfx936");
+        TORCH_CHECK(false, "paged_mqa_logits: prefix prefill was not built for gfx936/gfx938");
 #endif
     }
     TORCH_CHECK(q.is_cuda() && q.dim() == 4 && q.size(0) > 0 && q.size(3) == 128,
