@@ -166,6 +166,34 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(
     return output
 
 
+def m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
+    config: Optional[Dict[str, Any]] = None,
+) -> torch.Tensor:
+    input, a_scale = a
+    b_qweight, b_scale = b
+    b_scale = _normalize_contiguous_i8_b_scale(b_scale)
+
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
+    else:
+        mode = 1000
+
+    torch.ops.deep_gemm.m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
+        input,
+        b_qweight,
+        output,
+        a_scale.contiguous(),
+        b_scale.contiguous(),
+        m_indices.contiguous(),
+        1000
+    )
+    return output
+
+
 def m_grouped_i8_gemm_nt_contiguous(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
@@ -180,8 +208,9 @@ def m_grouped_i8_gemm_nt_contiguous(
     if arch == "gfx936":
         if shuffle_unique == 1:
             return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
-        return _m_grouped_i8_gemm_nt_contiguous_gfx936_masked_layout_impl(a, b, output, m_indices)
-                        
+        return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
+        # return _m_grouped_i8_gemm_nt_contiguous_gfx936_masked_layout_impl(a, b, output, m_indices)
+                       
     if arch == "gfx92a":
         return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
         

@@ -1,6 +1,8 @@
 #include <torch/extension.h>
 
-#include "bm256_bn256_nloop4.inc.cuh"
+#include "bm64_bn256_bk128.inc.cuh"
+#include "bm128_bn256_bk64.inc.cuh"
+#include "bm256_bn128_bk64.inc.cuh"
 
 namespace m_grouped_int8_gemm_nt_masked_pair32 {
 
@@ -11,8 +13,16 @@ torch::Tensor m_grouped_int8_gemm_nt_masked_pair32(torch::Tensor input,
                                                 torch::Tensor masked_m,
                                                 torch::Tensor output,
                                                 int64_t mode) {
-  if (true) {
+  if (mode == 1000) {
     m_grouped_int8_gemm_nt_masked_pair32_bm64_bn256_bk128::run(
+        input, b_qweight, a_scale, b_scale, masked_m, output);
+    return output;
+  } else if (mode == 1001) {
+    m_grouped_int8_gemm_nt_masked_pair32_bm128_bn256_bk64::run(
+        input, b_qweight, a_scale, b_scale, masked_m, output);
+    return output;
+  } else if (mode == 1002) {
+    m_grouped_int8_gemm_nt_masked_pair32_bm256_bn128_bk64::run(
         input, b_qweight, a_scale, b_scale, masked_m, output);
     return output;
   }
@@ -20,4 +30,4 @@ torch::Tensor m_grouped_int8_gemm_nt_masked_pair32(torch::Tensor input,
   TORCH_CHECK(false, "unsupported mode=", mode);        
 }
 
-}  // namespace m_grouped_fp8_contiguous
+}  // namespace m_grouped_int8_gemm_nt_masked_pair32

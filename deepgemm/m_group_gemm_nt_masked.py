@@ -219,6 +219,40 @@ def m_grouped_w8a8_gemm_nt_compact_masked(
         expected_m_per_group,
     )
 
+def m_grouped_int8_gemm_nt_masked_pair32(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    config: Optional[Dict[str, Any]] = None
+) -> torch.Tensor:
+
+    experts = int(a[0].shape[0])
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
+    else:
+        mode = select_w8a8_masked_mode(
+            expected_m_per_group, d.shape[2], a[0].shape[2], a[0].shape[0], "hipc"
+        )
+
+    expected_m_per_group = int(expected_m_per_group)
+
+    torch.ops.deep_gemm.m_grouped_int8_gemm_nt_masked_pair32(
+        matrix_a,
+        matrix_b,
+        a_scale,
+        b_scale,
+        masked_m,
+        d,
+        mode,
+    )
+    return d
+    
+
 
 def m_grouped_i8_gemm_nt_masked(
     a: tuple[torch.Tensor, torch.Tensor],
@@ -241,9 +275,12 @@ def m_grouped_i8_gemm_nt_masked(
     if arch == "gfx936":
         shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
         if shuffle_unique == 0:
-            return _i8_masked_layout_asm_impl(
+            return m_grouped_int8_gemm_nt_masked_pair32(
                 a, b, d, masked_m, expected_m_per_group, config
             )
+            # return _i8_masked_layout_asm_impl(
+            #     a, b, d, masked_m, expected_m_per_group, config
+            # )
         return m_grouped_w8a8_gemm_nt_masked_ll(
             a,
             b,
