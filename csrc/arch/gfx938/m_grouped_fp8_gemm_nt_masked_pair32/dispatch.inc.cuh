@@ -1,5 +1,6 @@
 #include <torch/extension.h>
 
+#include "bm128_bn256_bk64.inc.cuh"
 #include "bm64_bn256_bk128.inc.cuh"
 
 namespace m_grouped_fp8_gemm_nt_masked_pair32 {
@@ -11,8 +12,12 @@ torch::Tensor m_grouped_fp8_gemm_nt_masked_pair32 (torch::Tensor input,
                                                 torch::Tensor masked_m,
                                                 torch::Tensor output,
                                                 int64_t mode) {
-  if (true) {    
+
+  if (mode == 1000) {
     m_grouped_fp8_gemm_nt_masked_bm64_bn256_bk128::launch(input, b_qweight, a_scale, b_scale, masked_m, output);
+    return output;
+  }else if(mode == 1001) {
+    m_grouped_fp8_gemm_nt_masked_bm128_bn256_bk64::launch(input, b_qweight, a_scale, b_scale, masked_m, output);
     return output;
   }
 

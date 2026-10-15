@@ -8,6 +8,7 @@ DEFAULT_W8A8_MASKED_MODE = 1100
 DEFAULT_W8A8_MASKED_MODE_BY_LAYOUT: dict[str, int] = {
     "asm": 1000,
     "hipc": 1100,
+    "hipc_pair32": 1000,
 }
 W8A8_MASKED_CONFIG_DIR = "w8a8_masked"
 

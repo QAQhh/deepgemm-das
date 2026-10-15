@@ -498,12 +498,13 @@ def marlin_i8_contiguous_weight(
     if arch == "gfx936":
         if shuffle_unique == 1:
             return pack_i8_weight_gfx936_w6(weight)
-        return pack_i8_weight_pair32(weight)
-        # return pack_i8_weight_gfx936_asm(weight)
+        # return pack_i8_weight_pair32(weight)
+        return pack_i8_weight_gfx936_asm(weight)
     if arch == "gfx92a":
         return pack_i8_weight_gfx936_w6(weight)
     if arch == "gfx938":
-        return pack_int8_weight_w6_ll(weight)
+        return pack_i8_weight_pair32(weight)
+        # return pack_int8_weight_w6_ll(weight)
     raise RuntimeError(
         f"marlin_i8_masked_weight does not support GPU arch {arch}; "
         "expected gfx936/gfx92a or gfx938"
@@ -522,13 +523,13 @@ def marlin_i8_masked_weight(
     if arch == "gfx936":
         if shuffle_unique == 1:
             return pack_i8_weight_gfx936_w6(weight)
-        return pack_i8_weight_pair32(weight)
-        # return pack_i8_weight_gfx936_asm(weight)
+        # return pack_i8_weight_pair32(weight)
+        return pack_i8_weight_gfx936_asm(weight)
     if arch == "gfx92a":
         return pack_i8_weight_gfx936_w6(weight)
     if arch == "gfx938":
-        # return pack_i8_weight_pair32(weight)
-        return pack_int8_weight_w6_ll(weight)
+        return pack_i8_weight_pair32(weight)
+        # return pack_int8_weight_w6_ll(weight)
     raise RuntimeError(
         f"marlin_i8_masked_weight does not support GPU arch {arch}; "
         "expected gfx936/gfx92a or gfx938"

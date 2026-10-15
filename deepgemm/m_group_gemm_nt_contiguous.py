@@ -208,14 +208,15 @@ def m_grouped_i8_gemm_nt_contiguous(
     if arch == "gfx936":
         if shuffle_unique == 1:
             return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
-        return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
-        # return _m_grouped_i8_gemm_nt_contiguous_gfx936_masked_layout_impl(a, b, output, m_indices)
+        # return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
+        return _m_grouped_i8_gemm_nt_contiguous_gfx936_masked_layout_impl(a, b, output, m_indices)
                        
     if arch == "gfx92a":
         return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
         
     if arch == "gfx938":
-        return _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(a, b, output, m_indices, config)
+        return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
+        # return _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(a, b, output, m_indices, config)
     raise RuntimeError(
         f"m_grouped_i8_gemm_nt_contiguous does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
