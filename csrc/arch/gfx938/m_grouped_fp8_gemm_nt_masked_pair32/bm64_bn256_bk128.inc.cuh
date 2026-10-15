@@ -231,9 +231,7 @@ __device__ __forceinline__ Fp8x16Fragment buffer_load_dwordx4_to_vgpr_fp8(
 
 __device__ __forceinline__ Fp8x16Fragment load_b_fragment(
     const uintx4& global_ptr,
-    int expert,
     int k_pack_iter,
-    int k_pack_tiles,
     int n32_tile_count,
     int n_tile_id,
     int n_pair,
@@ -244,8 +242,7 @@ __device__ __forceinline__ Fp8x16Fragment load_b_fragment(
   const int wave_n32_index = n_pair * kNumWarps + wave_id;
   const int n32_band = n_tile_id * (kBlockN / kN32Cols) + wave_n32_index;
   const int64_t b_offset =
-      ((((((static_cast<int64_t>(expert) * k_pack_tiles + k_pack_iter) *
-               n32_tile_count +
+      (((((static_cast<int64_t>(k_pack_iter) * n32_tile_count +
            n32_band) *
               2 +
           pair_id) *
@@ -259,9 +256,7 @@ __device__ __forceinline__ Fp8x16Fragment load_b_fragment(
 }
 
 __device__ __forceinline__ int compute_b_fragment_byte_offset(
-    int expert,
     int k_pack_iter,
-    int k_pack_tiles,
     int n32_tile_count,
     int n_tile_id,
     int n_pair,
@@ -272,8 +267,7 @@ __device__ __forceinline__ int compute_b_fragment_byte_offset(
   const int wave_n32_index = n_pair * kNumWarps + wave_id;
   const int n32_band = n_tile_id * (kBlockN / kN32Cols) + wave_n32_index;
   const int64_t b_offset =
-      ((((((static_cast<int64_t>(expert) * k_pack_tiles + k_pack_iter) *
-               n32_tile_count +
+      (((((static_cast<int64_t>(k_pack_iter) * n32_tile_count +
            n32_band) *
               2 +
           pair_id) *
@@ -287,9 +281,7 @@ __device__ __forceinline__ int compute_b_fragment_byte_offset(
 
 __device__ __forceinline__ BPairFragment load_b_pair_fragment(
     const uintx4& global_ptr,
-    int expert,
     int k_pack_iter,
-    int k_pack_tiles,
     int n32_tile_count,
     int n_tile_id,
     int n_pair,
@@ -298,10 +290,10 @@ __device__ __forceinline__ BPairFragment load_b_pair_fragment(
     int row_id) {
   BPairFragment b_pair;
   b_pair.even = load_b_fragment(
-      global_ptr, expert, k_pack_iter, k_pack_tiles, n32_tile_count, n_tile_id, n_pair, 0,
+      global_ptr, k_pack_iter, n32_tile_count, n_tile_id, n_pair, 0,
       wave_id, b_k_group, row_id);
   b_pair.odd = load_b_fragment(
-      global_ptr, expert, k_pack_iter, k_pack_tiles, n32_tile_count, n_tile_id, n_pair, 1,
+      global_ptr, k_pack_iter, n32_tile_count, n_tile_id, n_pair, 1,
       wave_id, b_k_group, row_id);
   return b_pair;
 }
@@ -310,9 +302,7 @@ template <int kNPairs>
 __device__ __forceinline__ void load_b_pairs(
     BPairFragment (&b_pair)[kNPairs],
     const uintx4& global_ptr,
-    int expert,
     int k_pack_iter,
-    int k_pack_tiles,
     int n32_tile_count,
     int n_tile_id,
     int wave_id,
@@ -322,9 +312,7 @@ __device__ __forceinline__ void load_b_pairs(
   for (int n_pair = 0; n_pair < kNPairs; ++n_pair) {
     b_pair[n_pair] = load_b_pair_fragment(
         global_ptr,
-        expert,
         k_pack_iter,
-        k_pack_tiles,
         n32_tile_count,
         n_tile_id,
         n_pair,
@@ -339,9 +327,7 @@ __device__ __forceinline__ void load_b_pairs_2k64_precompute_offsets(
     BPairFragment (&b_first)[kNPairs],
     BPairFragment (&b_second)[kNPairs],
     const uintx4& global_ptr,
-    int expert,
     int k_pack_iter_first,
-    int k_pack_tiles,
     int n32_tile_count,
     int n_tile_id,
     int wave_id,
@@ -358,16 +344,16 @@ __device__ __forceinline__ void load_b_pairs_2k64_precompute_offsets(
 #pragma unroll
   for (int n_pair = 0; n_pair < kNPairs; ++n_pair) {
     first_even[n_pair] = compute_b_fragment_byte_offset(
-        expert, k_pack_iter_first, k_pack_tiles, n32_tile_count, n_tile_id,
+        k_pack_iter_first, n32_tile_count, n_tile_id,
         n_pair, 0, wave_id, b_k_group, row_id);
     first_odd[n_pair] = compute_b_fragment_byte_offset(
-        expert, k_pack_iter_first, k_pack_tiles, n32_tile_count, n_tile_id,
+        k_pack_iter_first, n32_tile_count, n_tile_id,
         n_pair, 1, wave_id, b_k_group, row_id);
     second_even[n_pair] = compute_b_fragment_byte_offset(
-        expert, k_pack_iter_first + 1, k_pack_tiles, n32_tile_count, n_tile_id,
+        k_pack_iter_first + 1, n32_tile_count, n_tile_id,
         n_pair, 0, wave_id, b_k_group, row_id);
     second_odd[n_pair] = compute_b_fragment_byte_offset(
-        expert, k_pack_iter_first + 1, k_pack_tiles, n32_tile_count, n_tile_id,
+        k_pack_iter_first + 1, n32_tile_count, n_tile_id,
         n_pair, 1, wave_id, b_k_group, row_id);
   }
 
@@ -619,12 +605,7 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_fp8_nt_masked_bm64_b
 
   const int k64_tile_count = size_k / kKPerBPayloadTile;
   const int n32_tile_count = size_n / kN32Cols;
-  uintx4 packed_b_resource;
-  *reinterpret_cast<uint64_t*>(&packed_b_resource) =
-      reinterpret_cast<uint64_t>(packed_b);
-  packed_b_resource[1] += 0x40800000;
-  packed_b_resource[2] = 0x80000000;
-  packed_b_resource[3] = 0x00020000;
+  const int64_t b_expert_stride = static_cast<int64_t>(size_n) * size_k;
 
   int task_id = blockIdx.x;
   const int task_stride = gridDim.x;
@@ -637,6 +618,8 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_fp8_nt_masked_bm64_b
     const int m_tile_count = ceil_div_int(valid_m, kBlockM);
     const int expert_task_count = m_tile_count * n_tiles;
     const int expert_task_end = expert_task_begin + expert_task_count;
+    const uintx4 packed_b_resource = make_raw_buffer_resource(
+        packed_b + static_cast<int64_t>(expert) * b_expert_stride);
 
     while (task_id >= expert_task_begin && task_id < expert_task_end) {
       const int expert_local_task = task_id - expert_task_begin;
@@ -693,9 +676,7 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_fp8_nt_masked_bm64_b
             b_k64_first,
             b_k64_second,
             packed_b_resource,
-            expert,
             0,
-            k64_tile_count,
             n32_tile_count,
             n_tile_id,
             wave_id,
@@ -728,9 +709,7 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_fp8_nt_masked_bm64_b
               b_next_k64_first,
               b_next_k64_second,
               packed_b_resource,
-              expert,
               k64_tile_base + 2,
-              k64_tile_count,
               n32_tile_count,
               n_tile_id,
               wave_id,
@@ -944,6 +923,8 @@ void launch(torch::Tensor a,
   const int size_n = c.size(2);
   TORCH_CHECK(size_k % kBlockK == 0, "K must be divisible by 128");
   TORCH_CHECK(size_n % kBlockN == 0, "N must be divisible by 256");
+  TORCH_CHECK(static_cast<int64_t>(size_n) * size_k <= (int64_t{1} << 31),
+              "per-expert packed weight must fit within a 2 GiB buffer resource");
   TORCH_CHECK(packed_b.size(0) == experts, "packed_b expert dim mismatch");
   TORCH_CHECK(packed_b.size(1) == size_k / 64, "packed_b K dim mismatch");
   TORCH_CHECK(packed_b.size(2) == size_n / 32, "packed_b N32 dim mismatch");
