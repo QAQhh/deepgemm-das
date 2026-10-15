@@ -175,13 +175,14 @@ namespace deepgemm
           int m_tiles = ceil_div(cur_tokens, BLOCK_M);
           int32_t cur_expert_tiles = m_tiles * N_TILES;
           // expert base ptr
-          const char *cur_matrixA = matrixA + e * M * K;
-          const char *cur_matrixB = matrixB + e * N * K;
+          const int64_t expert_index = static_cast<int64_t>(e);
+          const char *cur_matrixA = matrixA + expert_index * M * K;
+          const char *cur_matrixB = matrixB + expert_index * N * K;
           // float *cur_matrixC = cur_matrixC + e * M * N;
           // abort core dump
-          bhalf_t *cur_matrixC = MatrixC + e * M * N;
+          bhalf_t *cur_matrixC = MatrixC + expert_index * M * N;
           // scale base ptr
-          const float *cur_matrix_as = matrixA_scale + e * M;
+          const float *cur_matrix_as = matrixA_scale + expert_index * M;
           float tensor_weight_scale = 1.0f;
           if constexpr (B_TENSOR_WISE)
           {
@@ -372,7 +373,7 @@ namespace deepgemm
 #pragma unroll
             for (int m_loop = 0; m_loop < M_SUBTILES; ++m_loop)
             {
-              int32_t sa_offset = e * M + m_block_start + m_loop * 16 + ld_row;
+              int64_t sa_offset = expert_index * M + m_block_start + m_loop * 16 + ld_row;
               input_scale[m_loop] = matrixA_scale[sa_offset];
             }
             // int32_t sb_offset = e * N + tile_n * BLOCK_N + ld_row;
@@ -381,7 +382,7 @@ namespace deepgemm
             {
               for (int i = 0; i < N_REPEAT; ++i)
               {
-                const vec<float, MMA_C_REGS> *p_ws = reinterpret_cast<const vec<float, MMA_C_REGS> *>(matrixB_scale + e * N + tile_n * BLOCK_N + (i * NUM_WARPS + warp_idx) * MMA_N + ld_col * MMA_C_REGS);
+                const vec<float, MMA_C_REGS> *p_ws = reinterpret_cast<const vec<float, MMA_C_REGS> *>(matrixB_scale + expert_index * N + tile_n * BLOCK_N + (i * NUM_WARPS + warp_idx) * MMA_N + ld_col * MMA_C_REGS);
                 weight_scale[i] = p_ws[0];
               }
             }
