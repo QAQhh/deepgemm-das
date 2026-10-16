@@ -556,11 +556,11 @@ logits = deepgemm.paged_mqa_logits(
 )
 ```
 
-单测：`python3 op_test/test_paged_mqa_logits_prefill.py`。
+单测：`python3 op_test/test_paged_mqa_logits.py`。
 
 ### `page_mqa_logits_sparse_mask`
 
-来源：`op_test/test_paged_mqa_logits_sparse.py`
+来源：`op_test/test_paged_mqa_logits.py`
 
 独立 query 行的分页 MQA，返回稀疏 logits 及每 token 一位的 mask。
 
@@ -599,7 +599,7 @@ values, mask = deepgemm.page_mqa_logits_sparse_mask(
 
 ### `page_mqa_logits_sparse_mask_grouped`
 
-来源：`op_test/test_paged_mqa_logits_sparse.py`
+来源：`op_test/test_paged_mqa_logits.py`
 
 在 sparse MQA 中复用同一请求的 KV，支持独立行或连续多 query 行分组。
 
@@ -634,7 +634,7 @@ values, mask = deepgemm.page_mqa_logits_sparse_mask_grouped(
 
 ### `page_mqa_logits_sparse_mask_grouped_int8`
 
-来源：`op_test/test_paged_mqa_logits_sparse.py`
+来源：`op_test/test_paged_mqa_logits.py`
 
 支持 packed INT8 KV 的 grouped sparse MQA，KV 在 kernel 内反量化为 BF16 后计算。
 
@@ -657,4 +657,4 @@ def page_mqa_logits_sparse_mask_grouped_int8(
 分组、shape、架构和 values/mask 契约与前述 grouped 接口一致。与 dense INT8 模式不同，
 此接口的 KV 容器 dtype 为 uint8，其中前 64×128 bytes 按有符号 INT8 解释；Q 不接受 INT8。
 
-单测：`python3 op_test/test_paged_mqa_logits_sparse.py`，直接输出正确性、Graph 和计时结果。
+单测：`python3 op_test/test_paged_mqa_logits.py`，直接输出正确性、Graph 和计时结果。

@@ -1,4 +1,4 @@
-"""Unified paged_mqa_logits decode/prefill matrices and Graph/API checks.
+"""Unified paged_mqa_logits decode/prefill/sparse cases and eager/Graph/API checks.
 
 Run all tests:
     python3 op_test/test_paged_mqa_logits.py
@@ -23,7 +23,10 @@ from unittest.mock import patch
 
 import torch
 
-from deepgemm import op, paged_mqa_logits
+from deepgemm import (
+    op, paged_mqa_logits, page_mqa_logits_sparse_mask,
+    page_mqa_logits_sparse_mask_grouped, page_mqa_logits_sparse_mask_grouped_int8,
+)
 
 
 D = 128
@@ -191,7 +194,8 @@ def _print_inputs(label, inputs, max_model_len, clean_logits=True):
     print(f"{label}: Q={tuple(q.shape)} {q.dtype}, KV={tuple(cache.shape)} {cache.dtype}, "
           f"weights={tuple(weights.shape)}, context={tuple(context.shape)}, table={tuple(table.shape)}, "
           f"max_model_len={max_model_len}, ctx(min/mean/max)="
-          f"{min(lengths)}/{statistics.mean(lengths):.1f}/{max(lengths)}, seed={SEED}, clean_logits={clean_logits}, "
+          f"{min(lengths, default=0)}/{statistics.mean(lengths) if lengths else 0:.1f}/"
+          f"{max(lengths, default=0)}, seed={SEED}, clean_logits={clean_logits}, "
           f"context_lens={lengths}",
           flush=True)
     if any(not tensor.is_contiguous() for tensor in inputs):
@@ -227,20 +231,378 @@ def _backends(case):
     return ("auto",) + (("native",) if native else ()) + (("opus",) if opus else ())
 
 
-def _test_decode_case(case, *, benchmark):
-    mode, r, h, block, lengths, width, clean = (case[key] for key in
-        ("mode", "next_n", "heads", "block_kv", "context_lengths", "max_model_len", "clean_logits"))
-    inputs = _make_inputs(mode, r, h, block, lengths, case["shared_pages"], case["contiguous_pages"],
-                          table_max_model_len=width, data_pattern=case.get("data_pattern", "random"))
-    if case["strided"]:
+def make_prefix_prefill_case(chunk, mode="int8"):
+    """Four CP8 chunks; FP8 Q/K derive from the same seeded INT8 fixture.
+
+    INT8 cache stores signed K bytes; FP8 cache stores E4M3FN bytes in uint8.
+    Both layouts append per-token FP32 KV scales and fold Q scales into weights.
+    """
+    if chunk not in (1, 2, 3, 4):
+        raise ValueError("chunk must be in [1, 4]")
+    tokens, heads, block_kv, pages = 4096, 64, 64, 1161
+    width = chunk * 8192
+    generator = torch.Generator(device="cuda").manual_seed(SEED)
+    kv = torch.randint(-128, 128, (pages, block_kv, 1, D),
+                       dtype=torch.int8, device="cuda", generator=generator)
+    scales = torch.rand((pages, block_kv), dtype=torch.float32,
+                        device="cuda", generator=generator) * 0.09 + 0.01
+    shared_pages = torch.randperm(pages, device="cuda", generator=generator)[:512].int()
+    table = shared_pages[:width // block_kv].repeat(tokens, 1)
+    generator.manual_seed(SEED + chunk)
+    q = torch.randint(-128, 128, (tokens, 1, heads, D), dtype=torch.int8,
+                      device="cuda", generator=generator)
+    weights = torch.randn((tokens, heads), dtype=torch.float32,
+                          device="cuda", generator=generator)
+    q_scales = torch.rand((tokens, heads), dtype=torch.float32,
+                         device="cuda", generator=generator) * 0.09 + 0.01
+    weights *= q_scales
+    context = torch.arange(tokens, dtype=torch.int32, device="cuda") * 2 + (chunk - 1) * 8192
+    cache = pack_int8_fused_cache(kv, scales)
+    if mode == "fp8":
+        q = q.to(torch.float8_e4m3fn)
+        cache = torch.empty_like(cache, dtype=torch.uint8)
+        raw = cache.view(pages, -1)
+        raw[:, :block_kv * D] = kv.to(torch.float8_e4m3fn).reshape(pages, -1).view(torch.uint8)
+        raw[:, block_kv * D:] = scales.view(torch.uint8)
+    elif mode != "int8":
+        raise ValueError("mode must be int8 or fp8")
+    return (q, cache, weights, context, table), width
+
+def check_prefill(output, inputs, width):
+    """Stored-byte FP32 dots (TF32 disabled), FP64 weighting/head reduction."""
+    q, cache, weights, context, table = inputs
+    tokens, _, heads, dim = q.shape
+    assert output.shape == (tokens, width) and output.dtype == torch.float32
+    if tokens == 0 or width == 0:
+        return 0.0
+    pages, block_kv = cache.shape[:2]
+    raw = cache.view(pages, -1)
+    ids = table[0, :_ceil_div(width, block_kv)].long()
+    key_dtype = torch.float8_e4m3fn if cache.dtype == torch.uint8 else torch.int8
+    keys = raw[:, :block_kv * dim].contiguous().view(key_dtype).reshape(pages, block_kv, dim)[ids].reshape(-1, dim)[:width].float()
+    scales = raw[:, block_kv * dim:].contiguous().view(torch.float32)[ids].reshape(-1)[:width].double()
+    positions = torch.arange(width, device=q.device)
+    max_error = torch.zeros((), device=q.device, dtype=torch.float64)
+    max_reference = torch.zeros_like(max_error)
+    square_error = torch.zeros_like(max_error)
+    square_reference = torch.zeros_like(max_error)
+    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for row in range(0, tokens, 32):
+            dots = q[row:row + 32, 0].reshape(-1, dim).float() @ keys.T
+            reference = (dots.reshape(-1, heads, width).double().relu()
+                         * weights[row:row + 32, :, None].double()).sum(1) * scales
+            valid = positions[None, :] < context[row:row + 32, None]
+            actual = output[row:row + 32]
+            assert torch.equal(torch.isneginf(actual), ~valid), "incorrect prefill mask/tail"
+            assert torch.isfinite(actual[valid]).all()
+            max_reference = torch.maximum(max_reference, reference.masked_fill(~valid, 0).abs().max())
+            max_error = torch.maximum(max_error, (actual.double() - reference).masked_fill(~valid, 0).abs().max())
+            square_error += (actual.double() - reference).masked_fill(~valid, 0).square().sum()
+            square_reference += reference.masked_fill(~valid, 0).square().sum()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+    normalized_error = (max_error / max_reference.clamp_min(1)).item()
+    assert normalized_error < 2e-5, f"normalized max error={normalized_error}"
+    relative_l2 = (square_error / square_reference.clamp_min(1e-30)).sqrt().item()
+    assert relative_l2 <= 2e-5, f"relative_l2={relative_l2}"
+    return normalized_error
+
+def make_sparse_case(mode, heads, group_size, width=4096, requests=1):
+    batch = 8 if group_size == 1 and requests == 1 else group_size * requests
+    inputs = list(_make_inputs("fp8" if mode == "fp8_fnuz" else mode, 1, heads, 64,
+                               (width,) * batch, shared_pages=group_size != 1))
+    q, cache, weights, context, table = inputs
+    context.copy_(torch.tensor([max(0, width - 3 * row) for row in range(batch)],
+                               device=q.device, dtype=torch.int32))
+    if group_size != 1:
+        # Different requests use different logical page orderings, but each
+        # group's rows share one table. The cache still has only width/64+11 pages.
+        for request in range(requests):
+            begin = request * group_size
+            table[begin:begin + group_size].copy_(table[0].roll(request))
+    if mode == "int8":
+        inputs[0] = q.to(torch.bfloat16)
+        inputs[1] = cache.view(torch.uint8)
+    elif mode == "fp8_fnuz":
+        inputs[0] = q.float().to(torch.float8_e4m3fnuz)
+    return tuple(inputs)
+
+def sparse_call(inputs, width, group_size, mode, *, grouped=False, persistent_ctas=0):
+    if mode == "int8":
+        function = page_mqa_logits_sparse_mask_grouped_int8
+    elif group_size == 1 and not grouped:
+        function = page_mqa_logits_sparse_mask
+    else:
+        function = page_mqa_logits_sparse_mask_grouped
+    options = dict(clean_logits=True, num_warps=4, persistent_ctas=persistent_ctas)
+    if function != page_mqa_logits_sparse_mask:
+        options["group_size"] = group_size
+    return partial(function, *inputs, width, **options)
+
+def sparse_valid_bits(result, context, width):
+    values, mask = result
+    assert values.shape == (context.numel(), width) and values.dtype == torch.float32
+    assert mask.shape == (context.numel(), _ceil_div(width, 16)) and mask.dtype == torch.int16
+    positions = torch.arange(width, device=values.device)
+    valid = positions[None, :] < context[:, None].clamp(0, width)
+    bits = ((mask.int()[:, positions // 16] >> (positions % 16)) & 1).bool() & valid
+    return valid, bits
+
+def ref_sparse_mqa(inputs, width, mode):
+    q, cache, weights, context, table = inputs
+    pages, block_kv = cache.shape[:2]
+    scale = None
+    if cache.dtype == torch.uint8:
+        raw = cache.reshape(pages, -1)
+        dtype = torch.int8 if mode == "int8" else torch.float8_e4m3fn
+        keys = raw[:, :block_kv * D].contiguous().view(dtype).reshape(pages, block_kv, D).float()
+        scale = raw[:, block_kv * D:].contiguous().view(torch.float32)
+        if mode == "int8":
+            keys = (keys * scale[:, :, None]).bfloat16().float()
+            scale = None
+    else:
+        keys = cache[:, :, 0].float()
+    output = torch.zeros((q.size(0), width), device=q.device, dtype=torch.float64)
+    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for row, length in enumerate(context.clamp(0, width).cpu().tolist()):
+            ids = table[row, :_ceil_div(length, block_kv)].long()
+            kv = keys[ids].reshape(-1, D)[:length]
+            dots = q[row, 0].float() @ kv.T
+            scores = (dots.double().relu() * weights[row, :, None].double()).sum(0)
+            if scale is not None:
+                scores *= scale[ids].reshape(-1)[:length].double()
+            output[row, :length] = scores
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+    return output
+
+def check_sparse(result, inputs, width, mode):
+    valid, bits = sparse_valid_bits(result, inputs[3], width)
+    # Never inspect uninitialized values, or legacy mask bits beyond context.
+    dense = torch.zeros(result[0].shape, device=result[0].device, dtype=torch.float32)
+    dense[bits] = result[0][bits]
+    assert torch.isfinite(dense[valid]).all()
+    reference = ref_sparse_mqa(inputs, width, mode)
+    error = dense.double()[valid] - reference[valid]
+    relative_l2 = (error.norm() / reference[valid].norm().clamp_min(1e-30)).item()
+    assert relative_l2 <= 2e-5, f"sparse relative_l2={relative_l2}, limit=2e-5"
+    return relative_l2
+
+def _prefill_cases(mode, *, graph=False):
+    """Prefill variants share the eager/Graph runners; only case data differs."""
+    if mode not in (("int8", "fp8") if _arch() == "gfx938" else ("int8",)):
+        return
+    rows = []
+    if graph:
+        rows.append(dict(case="prefill_capacity", heads=32, block_kv=64,
+                         context_lengths=_context_lengths(4, 1, 32, 4096),
+                         max_model_len=STANDARD_MAX_LEN, backends=("auto", "native")))
+        for tokens, width in (((33, 257), (64, 257), (33, 256), (64, 256)) if mode == "fp8" else ((33, 257),)):
+            for heads, block in ((8, 4), (16, 8), (32, 16), (32, 32), (64, 64)):
+                rows.append(dict(case="prefill_alignment", heads=heads, block_kv=block,
+                                 context_lengths=(width,) * tokens, max_model_len=width,
+                                 graph_context="alternating", clean_modes=(True,)))
+    else:
+        shapes = [(tokens, heads, STANDARD_BLOCK_KV, average)
+                  for tokens in STANDARD_BATCHES for heads in STANDARD_HEADS for average in STANDARD_AVG_KV]
+        shapes += [(4, heads, block, average)
+                   for heads in (8, 16, 32, 64) for block in (4, 8, 16, 32, 64)
+                   for average in STANDARD_AVG_KV if block != 64 or heads == 8]
+        for tokens, heads, block, average in shapes:
+            rows.append(dict(case="prefill_capacity", heads=heads, block_kv=block,
+                             context_lengths=_context_lengths(tokens, 1, heads, average),
+                             max_model_len=STANDARD_MAX_LEN, backends=("auto", "native"), benchmark=True))
+        for heads, tokens in ((8, 1), (16, 31), (32, 32), (64, 33)):
+            for block in (4, 8, 16, 32, 64):
+                width = block * 3 + 1
+                lengths = (width, 0, block - 1, block, block + 1)
+                rows.append(dict(case="prefill_boundary", heads=heads, block_kv=block,
+                                 input_lengths=(width,) * tokens,
+                                 context_lengths=tuple(lengths[i % len(lengths)] for i in range(tokens)),
+                                 max_model_len=width))
+        rows.extend((dict(case="prefill_empty_rows", heads=8, block_kv=4, context_lengths=(8,),
+                          max_model_len=8, empty_rows=True, clean_modes=(True,)),
+                     dict(case="prefill_empty_columns", heads=8, block_kv=4, context_lengths=(8,),
+                          max_model_len=0, clean_modes=(True,))))
+        if mode == "fp8":
+            for block in (4, 8, 16, 32, 64):
+                width = block * 3 + 1
+                rows.append(dict(case="prefill_subnormal", heads=64, block_kv=block,
+                                 context_lengths=(width,) * 33, max_model_len=width,
+                                 data_pattern="fp8_subnormal", clean_modes=(True,)))
+            for block in (16, 32, 64):
+                rows.append(dict(case="prefill_fp8_byte_pairs", heads=8, block_kv=block,
+                                 context_lengths=(256,) * 256, max_model_len=256,
+                                 data_pattern="fp8_byte_pairs"))
+            for tokens in (65, 127, 129):
+                for width in (255, 256, 257):
+                    for heads in (8, 16, 32, 64):
+                        for block in (16, 32, 64):
+                            lengths = (width, 0, block - 1, block, block + 1)
+                            rows.append(dict(case="prefill_tail_cta", heads=heads, block_kv=block,
+                                             input_lengths=(width,) * tokens,
+                                             context_lengths=tuple(lengths[i % len(lengths)] for i in range(tokens)),
+                                             max_model_len=width))
+        for chunk in (1, 2, 3, 4):
+            rows.append(dict(case=f"prefill_chunk_{chunk}", heads=64, block_kv=64,
+                             context_lengths=tuple((chunk - 1) * 8192 + 2 * t for t in range(4096)),
+                             max_model_len=chunk * 8192, chunk=chunk, benchmark=True, clean_modes=(True,)))
+    for row in rows:
+        for clean in row.get("clean_modes", (True, False)):
+            yield {"kind": "prefill", "mode": mode, "next_n": 1, "shared_pages": True,
+                   "contiguous_pages": False, "strided": False, "kernel_id": -1,
+                   "backends": ("auto",), "benchmark": False, **row, "clean_logits": clean}
+
+
+def _sparse_cases(mode, *, graph=False):
+    if mode not in ("bf16", "mixed", "fp8", "fp8_fnuz", "int8"):
+        return
+    rows = []
+    if graph:
+        for value, group, heads, q_dtype in (("bf16", 1, 64, None), ("mixed", 3, 8, None),
+                ("fp8", 6, 32, None), ("int8", 5, 16, None),
+                ("int8", 3, 8, torch.float8_e4m3fn), ("int8", 4, 64, torch.float8_e4m3fnuz)):
+            if value == mode:
+                rows.append(dict(case="sparse_graph", heads=heads, group_size=group,
+                                 max_model_len=320, q_dtype=q_dtype, graph_context="alternating"))
+    else:
+        for heads in (8, 16, 32, 64):
+            for group in (1, 3, 4, 5, 6):
+                for q_dtype in ((None, torch.float8_e4m3fn, torch.float8_e4m3fnuz) if mode == "int8" else (None,)):
+                    rows.append(dict(case="sparse_matrix", heads=heads, group_size=group,
+                                     max_model_len=4096, q_dtype=q_dtype,
+                                     benchmark=q_dtype is None and heads == (32 if _arch() == "gfx938" else 64)))
+        if mode == "fp8":
+            rows.append(dict(case="sparse_subnormal", heads=32, group_size=4,
+                             max_model_len=4096, data_pattern="fp8_subnormal"))
+        if mode != "fp8_fnuz":
+            for group in (1, 3, 4, 5, 6):
+                for persistent in (0, 1, 32):
+                    rows.append(dict(case="sparse_edges", heads=32, group_size=group,
+                                     max_model_len=320, requests=5, grouped=True, persistent_ctas=persistent,
+                                     strided=True, context_pattern="sparse_boundary"))
+        if mode == "bf16":
+            rows.append(dict(case="sparse_independent_b40", heads=64, group_size=1,
+                             max_model_len=320, requests=40))
+    for row in rows:
+        yield {"kind": "sparse", "mode": mode, "clean_logits": True, "benchmark": False,
+               "num_warps": 4, "persistent_ctas": 0, "requests": 1, "data_pattern": "random", **row}
+
+
+def _make_case_inputs(case):
+    kind, mode, width = case.get("kind", "decode"), case["mode"], case["max_model_len"]
+    if kind == "sparse":
+        inputs = make_sparse_case(mode, case["heads"], case["group_size"], width, case["requests"])
+        if case["data_pattern"] == "fp8_subnormal":
+            inputs = _make_inputs(mode, 1, case["heads"], inputs[1].size(1),
+                                  (width,) * inputs[0].size(0), shared_pages=True,
+                                  data_pattern="fp8_subnormal")
+        if case.get("q_dtype") is not None:
+            inputs = (inputs[0].to(case["q_dtype"]), *inputs[1:])
+        if case.get("context_pattern") == "sparse_boundary":
+            endpoints = (-1, 0, 1, 15, 16, 63, 64, 319, 320, 321)
+            inputs[3].copy_(torch.tensor([endpoints[i % len(endpoints)] for i in range(inputs[0].size(0))],
+                                         device="cuda", dtype=torch.int32))
+    elif "chunk" in case:
+        inputs, actual_width = make_prefix_prefill_case(case["chunk"], mode)
+        assert actual_width == width
+    elif case.get("data_pattern") == "fp8_byte_pairs":
+        tokens, heads, block = len(case["context_lengths"]), case["heads"], case["block_kv"]
+        pages = width // block
+        codes = torch.arange(256, device="cuda", dtype=torch.int32).to(torch.uint8)
+        q = torch.empty((tokens, 1, heads, D), device="cuda", dtype=torch.float8_e4m3fn)
+        q.view(torch.uint8).copy_(codes[:, None, None, None].expand_as(q))
+        cache = torch.empty((pages, block, 1, D + 4), device="cuda", dtype=torch.uint8)
+        raw = cache.view(pages, -1)
+        raw[:, :block * D] = codes[:, None].expand(width, D).reshape(pages, block * D)
+        raw[:, block * D:].view(torch.float32).fill_(1)
+        inputs = (q, cache, torch.full((tokens, heads), 1 / heads, device="cuda", dtype=torch.float32),
+                  torch.full((tokens,), width, device="cuda", dtype=torch.int32),
+                  torch.arange(pages, device="cuda", dtype=torch.int32).repeat(tokens, 1))
+    else:
+        lengths = case.get("input_lengths", case["context_lengths"])
+        inputs = _make_inputs(mode, case["next_n"], case["heads"], case["block_kv"], lengths,
+                              case["shared_pages"], case["contiguous_pages"],
+                              table_max_model_len=max(width, max(lengths)),
+                              data_pattern=case.get("data_pattern", "random"))
+        if kind == "prefill":
+            inputs[4].copy_(inputs[4][lengths.index(max(lengths))].clone().expand_as(inputs[4]))
+            inputs[3].copy_(torch.tensor(case["context_lengths"], device="cuda", dtype=torch.int32))
+        if case.get("empty_rows"):
+            inputs = tuple(tensor[:0] if index != 1 else tensor for index, tensor in enumerate(inputs))
+    if case.get("strided"):
         q, cache, weights, context, table = inputs
-        padded_cache = torch.empty((cache.size(0), cache.size(1) * cache.size(3) + 8), device=q.device, dtype=cache.dtype)
-        strided_cache = padded_cache[:, :cache.size(1) * cache.size(3)].view_as(cache)
-        strided_cache.copy_(cache)
+        raw = cache.reshape(cache.size(0), -1)
+        if kind == "sparse":
+            raw[:, :16 * D] = 0
+        padding = 16 if kind == "sparse" else 8
+        padded_cache = torch.empty((cache.size(0), raw.size(1) + padding), device=q.device, dtype=cache.dtype)
+        padded_cache[:, :raw.size(1)].copy_(raw)
         padded_table = torch.empty((table.size(0), table.size(1) + 3), device=q.device, dtype=table.dtype)
-        strided_table = padded_table[:, :table.size(1)]
-        strided_table.copy_(table)
-        inputs = q, strided_cache, weights, context, strided_table
+        padded_table[:, :table.size(1)].copy_(table)
+        inputs = q, padded_cache[:, :raw.size(1)].view(cache.shape), weights, context, padded_table[:, :table.size(1)]
+    return inputs
+
+
+def _case_call(case, inputs, *, supplied=None):
+    width = case["max_model_len"]
+    if case.get("kind") == "sparse":
+        return sparse_call(inputs, width, case["group_size"], case["mode"],
+                           grouped=case.get("grouped", False), persistent_ctas=case["persistent_ctas"])
+    function = paged_mqa_logits if case.get("kernel_id", -1) == -1 else partial(
+        op.paged_mqa_logits, kernel_id=case["kernel_id"])
+    return partial(function, *inputs, width, out=supplied, clean_logits=case["clean_logits"],
+                   is_prefill=case.get("kind") == "prefill")
+
+
+def _check_case_output(actual, inputs, case):
+    kind, width = case.get("kind", "decode"), case["max_model_len"]
+    if kind == "sparse":
+        return {"rel_l2": check_sparse(actual, inputs, width, case["mode"])}
+    if kind == "prefill":
+        if case.get("data_pattern") == "fp8_byte_pairs":
+            values = torch.arange(256, device="cuda", dtype=torch.int32).to(torch.uint8).view(torch.float8_e4m3fn).float()
+            reference = torch.fmax(values[:, None] * values[None, :] * D,
+                                   torch.zeros((), device="cuda", dtype=torch.float32))
+            assert torch.equal(actual.view(torch.int32), reference.view(torch.int32))
+            return {"all_65536_fp8_byte_pairs_bitwise_exact": True}
+        return {"normalized_max_error": check_prefill(actual, inputs, width)}
+    rel, absolute = _check_output(actual, *ref_paged_mqa_logits(*inputs, width),
+                                  clean_logits=case["clean_logits"], context=inputs[3])
+    return {"rel_l2": rel, "max_abs": absolute}
+
+
+def _check_eager_case(case, *, benchmark):
+    width, clean = case["max_model_len"], case["clean_logits"]
+    inputs = _make_case_inputs(case)
+    kind = case.get("kind", "decode")
+    if kind != "decode":
+        _print_inputs(f"eager kind={kind} case={case['case']} data_pattern={case.get('data_pattern', 'random')} "
+                      f"group_size={case.get('group_size')} num_warps={case.get('num_warps')} "
+                      f"persistent_ctas={case.get('persistent_ctas')}", inputs, width, clean)
+        for backend in case.get("backends", ("auto",)):
+            with patch.dict(os.environ, {"DEEPGEMM_PAGED_MQA_LOGITS_BACKEND": "" if backend == "auto" else backend}):
+                call = _case_call(case, inputs)
+                metrics = _check_case_output(call(), inputs, case)
+                print(f"  PASS | backend={backend} | metrics={metrics}", flush=True)
+                if benchmark and case.get("benchmark", False):
+                    samples = _bench({"allocated": call})["allocated"]
+                    median = statistics.median(samples)
+                    if kind == "prefill":
+                        useful = 2 * D * inputs[0].size(2) * inputs[3].long().clamp(0, width).sum().item()
+                        dense = 2 * D * inputs[0].size(2) * inputs[0].size(0) * width
+                        print(f"  prefill {backend}/allocated: {median:.3f} us | "
+                              f"{useful / median / 1e6:.3f} useful TFLOPS | "
+                              f"{dense / median / 1e6:.3f} dense TFLOPS | samples(us)={samples}", flush=True)
+                    else:
+                        print(f"  sparse: {median:.3f} us | samples(us)={samples}", flush=True)
+        return
+    mode, r, h, block, lengths = (case[key] for key in
+        ("mode", "next_n", "heads", "block_kv", "context_lengths"))
     _print_inputs(f"matrix {case['case']} data_pattern={case.get('data_pattern', 'random')} shared_pages={case['shared_pages']} "
                   f"contiguous_pages={case['contiguous_pages']} kernel_id={case['kernel_id']}", inputs, width, clean)
     backends = _backends(case)
@@ -434,77 +796,99 @@ def _standard_cases(mode):
 
 
 def test_paged_mqa_logits(mode=None, benchmark=True):
-    """Check and optionally time every matrix row, including both clean modes."""
+    """One eager runner for decode, prefix prefill and sparse case matrices."""
     _arch()
     if os.environ.get("DEEPGEMM_PAGED_MQA_LOGITS_BACKEND"):
         raise RuntimeError("unset DEEPGEMM_PAGED_MQA_LOGITS_BACKEND; the matrix tests its own overrides")
     modes = (mode,) if mode is not None else tuple(dict.fromkeys(
-        _standard_modes() + ("bf16", "fp16", "fp8", "mixed", "int8")))
-    assert all(value in ("bf16", "fp16", "fp8", "mixed", "int8") for value in modes)
+        _standard_modes() + ("bf16", "fp16", "fp8", "mixed", "int8", "fp8_fnuz")))
+    assert all(value in ("bf16", "fp16", "fp8", "mixed", "int8", "fp8_fnuz") for value in modes)
     for value in modes:
-        for case in _standard_cases(value):
-            _test_decode_case(case, benchmark=benchmark)
+        if value != "fp8_fnuz":
+            for case in _standard_cases(value):
+                _check_eager_case(case, benchmark=benchmark)
+        for case in _prefill_cases(value):
+            _check_eager_case(case, benchmark=benchmark)
+        for case in _sparse_cases(value):
+            _check_eager_case(case, benchmark=benchmark)
 
-def _check_graph(inputs, max_model_len, supplied=False, kernel_id=-1, clean_logits=True, *, is_prefill=False):
-    _print_inputs(f"graph prefill={is_prefill} out={supplied} kernel_id={kernel_id}", inputs, max_model_len, clean_logits)
+def _check_graph(inputs, max_model_len, supplied=False, kernel_id=-1, clean_logits=True, *, case=None):
+    case = ({"kind": "decode", "mode": "fp8" if inputs[0].dtype == torch.float8_e4m3fn else "bf16",
+             "max_model_len": max_model_len, "kernel_id": kernel_id, "clean_logits": clean_logits}
+            if case is None else case)
+    kind = case.get("kind", "decode")
     q, cache, weights, context, table = inputs
+    if case.get("graph_context") == "alternating":
+        context[::2] = 0
+    _print_inputs(f"graph kind={kind} case={case.get('case', 'api')} out={supplied} kernel_id={kernel_id} "
+                  f"group_size={case.get('group_size')} persistent_ctas={case.get('persistent_ctas')}",
+                  inputs, max_model_len, clean_logits)
     storage = (torch.empty((q.size(0) * q.size(1), max_model_len), device=q.device, dtype=torch.float32)
                if supplied else None)
-    function = paged_mqa_logits if kernel_id == -1 else partial(
-        op.paged_mqa_logits, implementation="opus", kernel_id=kernel_id)
-    call = partial(function, *inputs, max_model_len, out=storage, clean_logits=clean_logits, is_prefill=is_prefill)
+    call = _case_call(case, inputs, supplied=storage)
     for _ in range(3):
         call()
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = call()
-    pointer = output.data_ptr()
-    graph.replay()
-    torch.cuda.synchronize()
-    _check_output(output, *ref_paged_mqa_logits(*inputs, max_model_len), clean_logits=clean_logits, context=context)
+    tensors = output if kind == "sparse" else (output,)
+    pointers = [tensor.data_ptr() for tensor in tensors]
 
-    if q.dtype == torch.float8_e4m3fn:
-        q.view(torch.uint8).bitwise_xor_(0x80)
-    elif q.dtype == torch.int8:
-        q.neg_()
-    else:
-        q.mul_(-0.75)
-    if cache.dtype in (torch.uint8, torch.int8):
-        raw = cache.view(cache.size(0), -1)
-        keys = raw[:, :cache.size(1) * D]
-        if cache.dtype == torch.uint8:
-            keys.bitwise_xor_(0x80)
-        else:
-            keys.neg_()
-        raw[:, cache.size(1) * D:].view(torch.float32).mul_(1.125)
-    else:
-        cache.mul_(-0.5)
-    weights.mul_(-0.5)
-    context.sub_(1).clamp_min_(0)
-    for row, length in enumerate(context.cpu().tolist()):
-        if _ceil_div(length, cache.size(1)) >= 2:
-            first = table[row, 0].clone()
-            table[row, 0] = table[row, 1]
-            table[row, 1] = first
-    graph.replay()
-    torch.cuda.synchronize()
-    assert output.data_ptr() == pointer, "Graph output pointer changed"
-    relative_l2, max_abs = _check_output(output, *ref_paged_mqa_logits(*inputs, max_model_len),
-                                       clean_logits=clean_logits, context=context)
-    print(f"  PASS | replay after input mutation | rel_l2={relative_l2:.3e} | max_abs={max_abs:.3e}", flush=True)
-
-    # Grow device lengths up to the existing table capacity without recapturing.
-    # Shape-based launch bounds must remain valid after the captured values change.
-    context.fill_(min(max_model_len, table.size(1) * cache.size(1)))
-    output.fill_(float("nan"))
-    graph.replay()
-    torch.cuda.synchronize()
-    assert output.data_ptr() == pointer, "Graph output pointer changed after context growth"
-    relative_l2, max_abs = _check_output(output, *ref_paged_mqa_logits(*inputs, max_model_len),
-                                       clean_logits=clean_logits, context=context)
-    print(f"  PASS | replay after context growth to {context[0].item()} | "
-          f"rel_l2={relative_l2:.3e} | max_abs={max_abs:.3e}", flush=True)
+    for update in ("initial", "Q-only", "K-only", "scale/weights/context/pages", "context growth"):
+        if update == "Q-only":
+            if q.dtype == torch.float8_e4m3fn:
+                q.view(torch.uint8).bitwise_xor_(0x80)
+            elif q.dtype == torch.float8_e4m3fnuz:
+                # FNUZ has no negative zero; a raw sign-bit flip would create NaN.
+                q.copy_(q.float().neg().to(q.dtype))
+            elif q.dtype == torch.int8:
+                q.neg_()
+            else:
+                q.mul_(-0.5 if kind == "sparse" else -0.75)
+        elif update == "K-only":
+            if cache.dtype in (torch.uint8, torch.int8):
+                keys = cache.view(cache.size(0), -1)[:, :cache.size(1) * D]
+                if cache.dtype == torch.int8 or (kind == "sparse" and case["mode"] == "int8"):
+                    keys.view(torch.int8).neg_()
+                else:
+                    keys.bitwise_xor_(0x80)
+            else:
+                cache.mul_(-0.5)
+        elif update == "scale/weights/context/pages":
+            if cache.dtype in (torch.uint8, torch.int8):
+                cache.view(cache.size(0), -1)[:, cache.size(1) * D:].view(torch.float32).mul_(1.125)
+            weights.mul_(-0.75 if kind == "sparse" else -0.5)
+            if kind == "sparse":
+                context.copy_(torch.arange(q.size(0), device=q.device, dtype=torch.int32) * 7 + 257)
+            elif case.get("graph_context") == "alternating":
+                context.copy_(torch.arange(q.size(0), device=q.device, dtype=torch.int32) * 7)
+            else:
+                context.sub_(1).clamp_min_(0)
+            if kind == "prefill":
+                # Row zero owns the shared prefix even when its own context is zero.
+                table[:, :2] = table[:, :2].flip(1)
+            else:
+                for row, length in enumerate(context.cpu().tolist()):
+                    if _ceil_div(length, cache.size(1)) >= 2:
+                        table[row, :2] = table[row, :2].flip(0)
+        elif update == "context growth":
+            # Grow lengths without recapturing; launch metadata must remain fixed.
+            context.fill_(min(max_model_len, table.size(1) * cache.size(1)))
+            if kind != "sparse":
+                output.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert [tensor.data_ptr() for tensor in tensors] == pointers, "Graph output pointer changed"
+        metrics = _check_case_output(output, inputs, case)
+        if kind == "prefill":
+            assert torch.equal(output.view(torch.int32), call().view(torch.int32))
+        elif kind == "sparse":
+            eager = call()
+            _, bits = sparse_valid_bits(output, context, max_model_len)
+            assert torch.equal(bits, sparse_valid_bits(eager, context, max_model_len)[1])
+            assert torch.equal(output[0][bits].view(torch.int32), eager[0][bits].view(torch.int32))
+        print(f"  PASS | {update} replay | metrics={metrics}", flush=True)
 
 
 def test_paged_mqa_logits_graph():
@@ -544,104 +928,28 @@ def test_paged_mqa_logits_graph():
     for heads in (32, 64):
         cases.append(("fp8", 2, heads, 64, (72000,), STANDARD_MAX_LEN,
                       False, False, False, -1, "fp8_subnormal"))
+    graph_cases = []
     for row in cases:
         mode, next_n, heads, block_kv, lengths, width, shared, contiguous, supplied, kernel_id = row[:10]
         data_pattern = row[10] if len(row) > 10 else "random"
-        case = {"mode": mode, "next_n": next_n, "heads": heads, "block_kv": block_kv,
-                "kernel_id": kernel_id, "strided": False}
+        case = {"kind": "decode", "case": "decode_graph", "mode": mode, "next_n": next_n,
+                "heads": heads, "block_kv": block_kv, "kernel_id": kernel_id, "strided": False,
+                "context_lengths": lengths, "max_model_len": width, "shared_pages": shared,
+                "contiguous_pages": contiguous, "data_pattern": data_pattern, "supplied": supplied}
         for clean in (True, False):
             for backend in _backends(case):
-                with patch.dict(os.environ, {"DEEPGEMM_PAGED_MQA_LOGITS_BACKEND": "" if backend == "auto" else backend}):
-                    inputs = _make_inputs(mode, next_n, heads, block_kv, lengths, shared, contiguous,
-                                          table_max_model_len=width, data_pattern=data_pattern)
-                    print(f"Graph backend={backend} data_pattern={data_pattern} shared_pages={shared} contiguous_pages={contiguous}", flush=True)
-                    _check_graph(inputs, width, supplied, kernel_id, clean)
-
-def test_paged_mqa_logits_prefill(benchmark=True, mode="int8"):
-    """Prefix queries share one page table; reuse decode's reference and checks.
-
-    T uses the standard batch values with R=1. Q is INT8 or E4M3FN FP8;
-    packed KV stores the corresponding bytes followed by FP32 scales.
-    INT8 runs on gfx936/gfx938 and native FP8 on gfx938. Keep decode's
-    KV-length rule and max_len, plus all supported H/S specializations.
-    Output allocation and Graph calls differ from decode.
-    """
-    arch = _arch()
-    if os.environ.get("DEEPGEMM_PAGED_MQA_LOGITS_BACKEND"):
-        raise RuntimeError("unset DEEPGEMM_PAGED_MQA_LOGITS_BACKEND; prefill tests its own overrides")
-    if mode == "fp8" and arch != "gfx938":
-        print("SKIP: FP8 prefix prefill requires gfx938", flush=True)
-        return
-
-    shapes = [(tokens, heads, STANDARD_BLOCK_KV, average)
-              for tokens in STANDARD_BATCHES for heads in STANDARD_HEADS for average in STANDARD_AVG_KV]
-    shapes += [(4, heads, block, average)
-               for heads in (8, 16, 32, 64) for block in (4, 8, 16, 32, 64)
-               for average in STANDARD_AVG_KV if block != 64 or heads == 8]
-    for tokens, heads, block, average in shapes:
-        lengths = _context_lengths(tokens, 1, heads, average)
-        inputs = _make_inputs(mode, 1, heads, block, lengths, True,
-                              table_max_model_len=STANDARD_MAX_LEN)
-        # Prefill reads row zero for every query. Every row therefore holds
-        # the same complete shared prefix, including pages needed by longer rows.
-        table = inputs[4]
-        table.copy_(table[lengths.index(max(lengths))].clone().expand_as(table))
-        reference, valid = ref_paged_mqa_logits(*inputs, STANDARD_MAX_LEN)
-        for clean in (True, False):
-            _print_inputs("prefill shared_pages=True", inputs, STANDARD_MAX_LEN, clean)
-            for backend in ("auto", "native"):
-                with patch.dict(os.environ, {"DEEPGEMM_PAGED_MQA_LOGITS_BACKEND": "" if backend == "auto" else backend}):
-                    call = partial(paged_mqa_logits, *inputs, STANDARD_MAX_LEN,
-                                   is_prefill=True, clean_logits=clean)
-                    rel, absolute = _check_output(call(), reference, valid,
-                                                  clean_logits=clean, context=inputs[3])
-                    print(f"  PASS | prefill backend={backend} | rel_l2={rel:.3e} | max_abs={absolute:.3e}", flush=True)
-                    if benchmark:
-                        samples = _bench({"allocated": call})["allocated"]
-                        median = statistics.median(samples)
-                        useful_flops = 2 * D * heads * inputs[3].long().clamp(0, STANDARD_MAX_LEN).sum().item()
-                        print(f"  prefill {backend}/allocated: {median:.3f} us | "
-                              f"{useful_flops / median / 1e6:.3f} useful TFLOPS | "
-                              f"samples(us)={samples}", flush=True)
-
-    # A shared prefix changes the Graph page-table initialization. Exercise
-    # mutation/replay with the existing checker, including growth to capacity.
-    for clean in (True, False):
-        for backend in ("auto", "native"):
-            lengths = _context_lengths(4, 1, 32, 4096)
-            inputs = _make_inputs(mode, 1, 32, 64, lengths, True,
-                                  table_max_model_len=STANDARD_MAX_LEN)
-            inputs[4].copy_(inputs[4][lengths.index(max(lengths))].clone().expand_as(inputs[4]))
+                graph_cases.append({**case, "clean_logits": clean, "backends": (backend,)})
+    for mode in ("int8", "fp8"):
+        graph_cases.extend(_prefill_cases(mode, graph=True))
+    for mode in ("bf16", "mixed", "fp8", "int8"):
+        graph_cases.extend(_sparse_cases(mode, graph=True))
+    for case in graph_cases:
+        for backend in case.get("backends", ("auto",)):
             with patch.dict(os.environ, {"DEEPGEMM_PAGED_MQA_LOGITS_BACKEND": "" if backend == "auto" else backend}):
-                print(f"Prefill Graph backend={backend}", flush=True)
-                _check_graph(inputs, STANDARD_MAX_LEN, clean_logits=clean, is_prefill=True)
-
-        _print_inputs("prefill API", inputs, STANDARD_MAX_LEN, clean)
-        call = partial(paged_mqa_logits, *inputs, STANDARD_MAX_LEN, is_prefill=True, clean_logits=clean)
-        out = torch.empty((4, STANDARD_MAX_LEN), device=inputs[0].device, dtype=torch.float32)
-        _expect_error(partial(call, out=out), "prefix prefill does not support supplied out")
-        with patch.dict(os.environ, {"DEEPGEMM_PAGED_MQA_LOGITS_BACKEND": "opus"}):
-            _expect_error(call, "OPUS backend does not support")
-        wrong_dtype = (inputs[0].to(torch.bfloat16), *inputs[1:])
-        _print_inputs("prefill unsupported Q dtype", wrong_dtype, STANDARD_MAX_LEN, clean)
-        _expect_error(partial(paged_mqa_logits, *wrong_dtype, STANDARD_MAX_LEN,
-                              is_prefill=True, clean_logits=clean), "prefix prefill Q must be INT8 or E4M3FN FP8")
-        wrong_cache = (inputs[0], inputs[1].view(torch.uint8 if mode == "int8" else torch.int8), *inputs[2:])
-        _print_inputs("prefill mismatched Q/cache dtypes", wrong_cache, STANDARD_MAX_LEN, clean)
-        cache_error = ("INT8 prefix prefill requires packed INT8 KV cache" if mode == "int8" else
-                       "FP8 prefix prefill requires packed uint8 KV cache")
-        _expect_error(partial(paged_mqa_logits, *wrong_cache, STANDARD_MAX_LEN,
-                              is_prefill=True, clean_logits=clean), cache_error)
-        wrong_r = (inputs[0].repeat(1, 2, 1, 1), *inputs[1:])
-        _expect_error(partial(paged_mqa_logits, *wrong_r, STANDARD_MAX_LEN,
-                              is_prefill=True, clean_logits=clean), "prefix prefill requires next_n=1")
-        _expect_error(partial(paged_mqa_logits, *inputs[:4], inputs[4][:, :-1], STANDARD_MAX_LEN,
-                              is_prefill=True, clean_logits=clean), "page table does not cover")
-        empty_q = (inputs[0][:0], inputs[1], inputs[2][:0], inputs[3][:0], inputs[4][:0])
-        for empty_inputs, width in ((empty_q, STANDARD_MAX_LEN), (inputs, 0)):
-            actual = paged_mqa_logits(*empty_inputs, width, is_prefill=True, clean_logits=clean)
-            assert actual.shape == (empty_inputs[0].size(0), width) and actual.dtype == torch.float32
-        print(f"  PASS | prefill API restrictions and empty outputs | clean_logits={clean}", flush=True)
+                inputs = _make_case_inputs(case)
+                print(f"Graph backend={backend} case={case['case']} mode={case['mode']}", flush=True)
+                _check_graph(inputs, case["max_model_len"], case.get("supplied", False),
+                             case.get("kernel_id", -1), case["clean_logits"], case=case)
 
 
 def _expect_error(call, message):
@@ -706,6 +1014,44 @@ def test_paged_mqa_logits_api(clean_logits=True):
                               implementation="native", kernel_id=6), "kernel_id applies only")
     print("  PASS | unsupported/invalid overrides rejected; empty override preserves explicit arguments", flush=True)
 
+    for mode in (("int8", "fp8") if _arch() == "gfx938" else ("int8",)):
+        clean = clean_logits
+        lengths = _context_lengths(4, 1, 32, 4096)
+        inputs = _make_inputs(mode, 1, 32, 64, lengths, True, table_max_model_len=STANDARD_MAX_LEN)
+        inputs[4].copy_(inputs[4][lengths.index(max(lengths))].clone().expand_as(inputs[4]))
+        _print_inputs("prefill API", inputs, STANDARD_MAX_LEN, clean)
+        call = partial(paged_mqa_logits, *inputs, STANDARD_MAX_LEN, is_prefill=True, clean_logits=clean)
+        out = torch.empty((4, STANDARD_MAX_LEN), device=inputs[0].device, dtype=torch.float32)
+        _expect_error(partial(call, out=out), "prefix prefill does not support supplied out")
+        with patch.dict(os.environ, {"DEEPGEMM_PAGED_MQA_LOGITS_BACKEND": "opus"}):
+            _expect_error(call, "OPUS backend does not support")
+        wrong_dtype = (inputs[0].to(torch.bfloat16), *inputs[1:])
+        _print_inputs("prefill unsupported Q dtype", wrong_dtype, STANDARD_MAX_LEN, clean)
+        _expect_error(partial(paged_mqa_logits, *wrong_dtype, STANDARD_MAX_LEN,
+                              is_prefill=True, clean_logits=clean), "prefix prefill Q must be INT8 or E4M3FN FP8")
+        wrong_cache = (inputs[0], inputs[1].view(torch.uint8 if mode == "int8" else torch.int8), *inputs[2:])
+        _print_inputs("prefill mismatched Q/cache dtypes", wrong_cache, STANDARD_MAX_LEN, clean)
+        cache_error = ("INT8 prefix prefill requires packed INT8 KV cache" if mode == "int8" else
+                       "FP8 prefix prefill requires packed uint8 KV cache")
+        _expect_error(partial(paged_mqa_logits, *wrong_cache, STANDARD_MAX_LEN,
+                              is_prefill=True, clean_logits=clean), cache_error)
+        wrong_r = (inputs[0].repeat(1, 2, 1, 1), *inputs[1:])
+        _expect_error(partial(paged_mqa_logits, *wrong_r, STANDARD_MAX_LEN,
+                              is_prefill=True, clean_logits=clean), "prefix prefill requires next_n=1")
+        _expect_error(partial(paged_mqa_logits, *inputs[:4], inputs[4][:, :-1], STANDARD_MAX_LEN,
+                              is_prefill=True, clean_logits=clean), "page table does not cover")
+        empty_q = (inputs[0][:0], inputs[1], inputs[2][:0], inputs[3][:0], inputs[4][:0])
+        for empty_inputs, width in ((empty_q, STANDARD_MAX_LEN), (inputs, 0)):
+            actual = paged_mqa_logits(*empty_inputs, width, is_prefill=True, clean_logits=clean)
+            assert actual.shape == (empty_inputs[0].size(0), width) and actual.dtype == torch.float32
+        print(f"  PASS | prefill API restrictions and empty outputs | clean_logits={clean}", flush=True)
+
+    if clean_logits:
+        inputs = make_sparse_case("bf16", 64, 1, 320, requests=40)
+        _print_inputs("sparse API group_size=1 requests=40 num_warps=4 persistent_ctas=0", inputs, 320)
+        _expect_error(partial(page_mqa_logits_sparse_mask, *inputs, 320, clean_logits=False), "clean_logits=True")
+        _expect_error(partial(page_mqa_logits_sparse_mask_grouped, *inputs, 320, group_size=2), "invalid")
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -713,8 +1059,6 @@ def main():
     args = parser.parse_args()
     print(f"Testing paged_mqa_logits on {_arch()}", flush=True)
     test_paged_mqa_logits(benchmark=not args.no_benchmark)
-    from test_paged_mqa_logits_prefill import run_prefill_tests
-    run_prefill_tests(benchmark=not args.no_benchmark)
     test_paged_mqa_logits_graph()
     for clean in (True, False):
         test_paged_mqa_logits_api(clean)
