@@ -591,7 +591,9 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_fp8_nt_masked_bm64_b
     int size_m,
     int size_n,
     int size_k,
-    int n_tiles) {
+    int n_tiles,
+    bool enable_overlap,
+    int32_t* signal) {
   extern __shared__ int8_t a_lds[];
   float* __restrict__ scale_tile_lds =
       reinterpret_cast<float*>(a_lds + kASharedBytes);
@@ -605,6 +607,7 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_fp8_nt_masked_bm64_b
 
   const int k64_tile_count = size_k / kKPerBPayloadTile;
   const int n32_tile_count = size_n / kN32Cols;
+  const int m_tiles_per_expert = ceil_div_int(size_m, kBlockM);
   const int64_t b_expert_stride = static_cast<int64_t>(size_n) * size_k;
 
   int task_id = blockIdx.x;
@@ -883,7 +886,16 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_fp8_nt_masked_bm64_b
         }
       }
 
+      if (enable_overlap) {
+        // Drain each thread's outstanding C stores to the coherence point
+        // before the block-wide barrier, so thread 0's signal update is
+        // ordered after every thread's write-back of this (block_m, block_n).
+        wait_vmcnt_zero();
+      }
       barrier();
+      if (enable_overlap && threadIdx.x == 0) {
+        atomicAdd(signal + expert * m_tiles_per_expert + m_tile_id, 1);
+      }
       task_id += task_stride;
     }
 
@@ -896,6 +908,8 @@ void launch(torch::Tensor a,
             torch::Tensor a_scale,
             torch::Tensor b_scale,
             torch::Tensor masked_m,
+            bool enable_overlap,
+            torch::Tensor signal,
             torch::Tensor c) {
   TORCH_CHECK(a.is_cuda() && packed_b.is_cuda() && a_scale.is_cuda() && b_scale.is_cuda() && masked_m.is_cuda() && c.is_cuda(), "all tensors must be CUDA tensors");
   TORCH_CHECK(a.scalar_type() == at::kFloat8_e4m3fn, "a must be float8_e4m3fn");
@@ -936,6 +950,18 @@ void launch(torch::Tensor a,
   TORCH_CHECK(b_scale.size(0) == experts && b_scale.size(1) == size_n, "b_scale shape mismatch");
   TORCH_CHECK(c.size(0) == experts && c.size(1) == size_m, "c shape mismatch");
 
+  int32_t* signal_ptr = nullptr;
+  if (enable_overlap) {
+    TORCH_CHECK(signal.is_cuda() && signal.scalar_type() == at::kInt &&
+                    signal.is_contiguous(),
+                "signal must be a contiguous CUDA int32 tensor");
+    TORCH_CHECK(signal.numel() >=
+                    static_cast<int64_t>(experts) *
+                        ((size_m + kBlockM - 1) / kBlockM),
+                "signal must have at least E * ceil(M/", kBlockM, ") elements");
+    signal_ptr = reinterpret_cast<int32_t*>(signal.data_ptr());
+  }
+
   c10::hip::HIPGuardMasqueradingAsCUDA guard(a.device());
   int device = 0;
   hipGetDevice(&device);
@@ -966,7 +992,9 @@ void launch(torch::Tensor a,
       size_m,
       size_n,
       size_k,
-      n_tiles);
+      n_tiles,
+      enable_overlap,
+      signal_ptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
