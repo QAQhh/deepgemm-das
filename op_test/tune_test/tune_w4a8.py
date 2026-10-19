@@ -1,6 +1,7 @@
 import argparse
 import csv
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -12,8 +13,11 @@ import yaml
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 OP_TEST = os.path.dirname(SCRIPT_DIR)
 ROOT = os.path.dirname(OP_TEST)
-# if ROOT not in sys.path:
-#     sys.path.insert(0, ROOT)
+if ROOT not in sys.path and any(
+    name.startswith("op.") and name.endswith(".so")
+    for name in os.listdir(os.path.join(ROOT, "deepgemm"))
+):
+    sys.path.insert(0, ROOT)
 if OP_TEST not in sys.path:
     sys.path.insert(0, OP_TEST)
 
@@ -28,16 +32,17 @@ DEFAULT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "tune_w4a8_cfg.yml")
 DEFAULT_CASES_PATH = "masked_cases.yml"
 CASES_KEYS = ("e_list", "shapes", "expected")
 CONFIG_DEFAULTS = {
-    "modes": [1185, 1186, 1321, 1322, 1642, 1644],
-    "persistent_modes": [1185, 1186, 1321, 1322, 1642],
-    "mode_default_mult": {1185: 4, 1186: 2, 1321: 2, 1322: 2, 1642: 2},
+    "modes": [1161, 1162, 1322, 1642, 1644],
+    "persistent_modes": [1161, 1162, 1322, 1642],
+    "mode_default_mult": {1161: 2, 1162: 2, 1322: 2, 1642: 2},
+    "multipliers": [1, 2, 3, 4, 8],
     "cases": DEFAULT_CASES_PATH,
     "gpu": 3,
     "m": 2048,
     "warmup": 8,
     "iters": 40,
     "repeats": 3,
-    "out": "w4a8_masked_e_config_sweep_stable.csv",
+    "out": "w4a8_masked_multiplier_sweep.csv",
     "resume": False,
     "emit_config": False,
     "emit_only": False,
@@ -136,6 +141,17 @@ def load_config(config_path: str):
     E_LIST = [int(x) for x in cases_data["e_list"]]
     SHAPES = [(int(pair[0]), int(pair[1])) for pair in cases_data["shapes"]]
     EXPECTED = [int(x) for x in cases_data["expected"]]
+    merged["multipliers"] = list(dict.fromkeys(int(x) for x in merged["multipliers"]))
+    if not merged["multipliers"] or any(x <= 0 for x in merged["multipliers"]):
+        raise ValueError("multipliers must be a nonempty list of positive integers")
+    if not MODES or not E_LIST or not SHAPES or not EXPECTED:
+        raise ValueError("modes and case lists must not be empty")
+    if any(k < 512 or k % 512 for _, k in SHAPES):
+        raise ValueError("K must be a positive multiple of 512")
+    if any(x <= 0 or x > merged["m"] for x in EXPECTED):
+        raise ValueError("expected M must be between 1 and m")
+    if merged["repeats"] <= 0:
+        raise ValueError("repeats must be positive")
 
     class Config:
         pass
@@ -190,10 +206,11 @@ def alloc_case(e: int, m: int, n: int, k: int):
     return q_a, a_scale, packed_w, kernel_w_scale, out
 
 
-def run_once(tensors, e: int, n: int, k: int, expected: int, mode: int, warmup: int, iters: int):
+def run_once(tensors, e: int, n: int, k: int, expected: int, mode: int, warmup: int, iters: int,
+             persistent_multiplier: int = 0):
     q_a, a_scale, packed_w, kernel_w_scale, out = tensors
     masked_m = torch.full((e,), expected, device="cuda", dtype=torch.int32)
-    cfg = {"MODE": mode}
+    cfg = config_for_mode(mode, persistent_multiplier)
     m_grouped_w4a8_gemm_nt_masked_hipc(
         (q_a, a_scale), (packed_w, kernel_w_scale), out, masked_m, expected, cfg
     )
@@ -218,17 +235,28 @@ def run_once(tensors, e: int, n: int, k: int, expected: int, mode: int, warmup: 
     return cost_us, bandwidth
 
 
-def config_for_mode(mode: int):
+def config_for_mode(mode: int, persistent_multiplier=None):
     config = {"MODE": int(mode)}
     if mode in PERSISTENT_MODES:
-        config["PERSISTENT_MULTIPLIER"] = MODE_DEFAULT_MULT[mode]
+        config["PERSISTENT_MULTIPLIER"] = int(
+            MODE_DEFAULT_MULT[mode] if persistent_multiplier is None else persistent_multiplier
+        )
     return config
 
 
+def tuning_candidates(multipliers):
+    return [(mode, multiplier)
+            for mode in MODES
+            for multiplier in (multipliers if mode in PERSISTENT_MODES else [0])]
+
+
 def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
-    best_by_case = {}
+    latest_by_candidate = {}
     with open(csv_path, newline="") as file:
-        for row in csv.DictReader(file):
+        reader = csv.DictReader(file)
+        if "persistent_multiplier" not in (reader.fieldnames or []):
+            raise ValueError("CSV has no persistent_multiplier column; rerun multiplier tuning")
+        for row in reader:
             try:
                 key = (
                     int(row["E"]),
@@ -237,24 +265,32 @@ def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
                     int(row["expected_m"]),
                 )
                 mode = int(row["mode"])
+                multiplier = int(row["persistent_multiplier"])
                 median_cost = float(row["median_cost_us"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if median_cost == float("inf"):
+            if mode not in MODES or multiplier < 0:
                 continue
-            previous = best_by_case.get(key)
-            if previous is None or median_cost < previous[0]:
-                best_by_case[key] = (median_cost, mode)
+            latest_by_candidate[key + (mode, multiplier)] = median_cost
+
+    best_by_case = {}
+    for (e, n, k, expected, mode, multiplier), cost in latest_by_candidate.items():
+        if not math.isfinite(cost):
+            continue
+        key = (e, n, k, expected)
+        previous = best_by_case.get(key)
+        if previous is None or cost < previous[0]:
+            best_by_case[key] = (cost, mode, multiplier)
 
     configs_by_file = {}
-    for (e, n, k, expected), (_, mode) in best_by_case.items():
+    for (e, n, k, expected), (_, mode, multiplier) in best_by_case.items():
         path = os.path.join(
             config_root,
             arch,
             "w4a8_masked_hipc",
             f"DEEPGEMM_W4A8_MASKED_HIPC_E{e}_N{n}_K{k}.json",
         )
-        configs_by_file.setdefault(path, {})[str(expected)] = config_for_mode(mode)
+        configs_by_file.setdefault(path, {})[str(expected)] = config_for_mode(mode, multiplier)
 
     for path, configs in sorted(configs_by_file.items()):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -292,7 +328,11 @@ def main() -> None:
         emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root)
         return
 
+    if int(os.environ.get("DEEPGEMM_W4A8_MASKED_PERSISTENT_MULT", "0")) > 0:
+        raise ValueError("unset DEEPGEMM_W4A8_MASKED_PERSISTENT_MULT before tuning; it overrides candidates")
     import_runtime_deps()
+    torch.cuda.set_device(cfg.gpu)
+    candidates = tuning_candidates(cfg.multipliers)
 
     fields = [
         "E",
@@ -300,6 +340,7 @@ def main() -> None:
         "K",
         "expected_m",
         "mode",
+        "persistent_multiplier",
         "repeat",
         "cost_us",
         "bandwidth",
@@ -307,18 +348,25 @@ def main() -> None:
         "median_bandwidth",
         "best",
     ]
-    completed = set()
+    completed = {}
     if cfg.resume and os.path.exists(cfg.out):
         with open(cfg.out, newline="") as file:
-            for row in csv.DictReader(file):
+            reader = csv.DictReader(file)
+            if "persistent_multiplier" not in (reader.fieldnames or []):
+                raise ValueError("resume CSV has no persistent_multiplier column; use a new output file")
+            for row in reader:
                 try:
                     key = (
                         int(row["E"]),
                         int(row["N"]),
                         int(row["K"]),
                         int(row["expected_m"]),
+                        int(row["mode"]),
+                        int(row["persistent_multiplier"]),
                     )
-                    completed.add(key)
+                    cost, bandwidth = float(row["cost_us"]), float(row["bandwidth"])
+                    if math.isfinite(cost):
+                        completed.setdefault(key, {})[int(row["repeat"])] = (cost, bandwidth)
                 except (KeyError, TypeError, ValueError):
                     continue
 
@@ -334,36 +382,52 @@ def main() -> None:
                 print(f"ALLOC E={e} N={n} K={k}", flush=True)
                 tensors = alloc_case(e, cfg.m, n, k)
                 for expected in EXPECTED:
-                    if (e, n, k, expected) in completed:
+                    case_key = (e, n, k, expected)
+                    cached = {
+                        candidate: completed.get(case_key + candidate, {})
+                        for candidate in candidates
+                    }
+                    if all(all(repeat in cached[candidate] for repeat in range(cfg.repeats))
+                           for candidate in candidates):
                         print(f"SKIP E={e} N={n} K={k} exp={expected}", flush=True)
                         continue
                     wait_gpu_idle(cfg.gpu)
                     mode_runs = {}
-                    for mode in MODES:
+                    for mode, multiplier in candidates:
                         runs = []
                         for repeat in range(cfg.repeats):
+                            previous = cached[(mode, multiplier)].get(repeat)
+                            if previous is not None:
+                                runs.append((repeat, *previous))
+                                continue
                             wait_gpu_idle(cfg.gpu)
                             try:
                                 cost_us, bandwidth = run_once(
-                                    tensors, e, n, k, expected, mode, cfg.warmup, cfg.iters
+                                    tensors, e, n, k, expected, mode, cfg.warmup, cfg.iters,
+                                    multiplier,
                                 )
-                            except Exception:
+                            except Exception as error:
+                                print(f"FAIL mode={mode} multiplier={multiplier}: {error}", flush=True)
                                 cost_us, bandwidth = float("inf"), 0.0
                             runs.append((repeat, cost_us, bandwidth))
-                        finite_costs = [cost for _, cost, _ in runs if cost != float("inf")]
-                        median_cost = statistics.median(finite_costs) if finite_costs else float("inf")
+                        finite_costs = [cost for _, cost, _ in runs if math.isfinite(cost)]
+                        median_cost = statistics.median(finite_costs) if len(finite_costs) == cfg.repeats else float("inf")
                         finite_bws = [bw for _, _, bw in runs if bw > 0.0]
                         median_bw = statistics.median(finite_bws) if finite_bws else 0.0
-                        mode_runs[mode] = (runs, median_cost, median_bw)
-                    best_mode = min(MODES, key=lambda current: mode_runs[current][1])
-                    best_cost = mode_runs[best_mode][1]
-                    best_bw = mode_runs[best_mode][2]
+                        mode_runs[(mode, multiplier)] = (runs, median_cost, median_bw)
+                    best_candidate = min(candidates, key=lambda current: mode_runs[current][1])
+                    best_mode, best_multiplier = best_candidate
+                    best_cost = mode_runs[best_candidate][1]
+                    best_bw = mode_runs[best_candidate][2]
                     print(
                         f"E={e:2d} N={n} K={k} exp={expected:4d} "
-                        f"best={best_mode:4d} median={best_cost:8.2f}us {best_bw:8.1f}GB/s",
+                        f"best={best_mode:4d} multiplier={best_multiplier} "
+                        f"median={best_cost:8.2f}us {best_bw:8.1f}GB/s",
                         flush=True,
                     )
-                    for mode, (runs, median_cost, median_bw) in mode_runs.items():
+                    for (mode, multiplier), (runs, median_cost, median_bw) in mode_runs.items():
+                        if all(repeat in cached[(mode, multiplier)] for repeat in range(cfg.repeats)):
+                            continue
                         for repeat, cost_us, bandwidth in runs:
                             writer.writerow(
                                 {
@@ -372,12 +436,13 @@ def main() -> None:
                                     "K": k,
                                     "expected_m": expected,
                                     "mode": mode,
+                                    "persistent_multiplier": multiplier,
                                     "repeat": repeat,
                                     "cost_us": cost_us,
                                     "bandwidth": bandwidth,
                                     "median_cost_us": median_cost,
                                     "median_bandwidth": median_bw,
-                                    "best": int(mode == best_mode),
+                                    "best": int((mode, multiplier) == best_candidate and math.isfinite(best_cost)),
                                 }
                             )
                     file.flush()

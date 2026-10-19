@@ -21,7 +21,8 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
     torch::Tensor b_scale,
     torch::Tensor masked_m,
     int expected_m_per_group,
-    int mode);
+    int mode,
+    int persistent_multiplier = 0);
 torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
     torch::Tensor input, 
     torch::Tensor b_qweight, 

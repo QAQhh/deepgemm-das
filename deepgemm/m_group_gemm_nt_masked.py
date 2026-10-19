@@ -15,7 +15,11 @@ from .group_gemm_weight_pack import (
     _get_current_gfx_arch,
     _resolve_shuffle_unique,
 )
-from .configs.w4a8_masked_hipc import select_w4a8_hipc_masked_mode
+from .configs.w4a8_masked_hipc import (
+    DEFAULT_W4A8_HIPC_MASKED_MODE,
+    select_w4a8_hipc_masked_config,
+    select_w4a8_hipc_masked_mode,
+)
 from .configs.bf16_masked import select_bf16_masked_mode
 
 from .configs.w8a8_masked import select_w8a8_masked_mode
@@ -134,16 +138,19 @@ def m_grouped_w4a8_gemm_nt_masked_hipc(a: tuple[torch.Tensor, torch.Tensor],
                                        config: Optional[Dict[str, Any]] = None) -> torch.Tensor:
 
     if config is not None and 'MODE' in config:
-        mode = config['MODE']
+        selected_config = config
     else:
-        mode = _select_w4a8_hipc_masked_mode(
-            expected_m_per_group, d.shape[2], a[0].shape[2]
+        selected_config = select_w4a8_hipc_masked_config(
+            expected_m_per_group, d.shape[2], a[0].shape[2], a[0].shape[0]
         )
+    mode = int(selected_config.get('MODE', DEFAULT_W4A8_HIPC_MASKED_MODE))
+    persistent_multiplier = int(selected_config.get('PERSISTENT_MULTIPLIER', 0))
     input, a_scale = a
     b_qweight, b_scale = b
     output = d
     op.m_grouped_marlin_w4a8_gemm_nt_masked_hipc(input, b_qweight, output, a_scale, b_scale,
-                                             masked_m, expected_m_per_group, mode)
+                                             masked_m, expected_m_per_group, mode,
+                                             persistent_multiplier)
     return output
 
 
