@@ -1,0 +1,68 @@
+{
+    "configs": {
+        "1": {
+            "MODE": 1162,
+            "PERSISTENT_MULTIPLIER": 4
+        },
+        "2": {
+            "MODE": 1162,
+            "PERSISTENT_MULTIPLIER": 5
+        },
+        "4": {
+            "MODE": 1162,
+            "PERSISTENT_MULTIPLIER": 7
+        },
+        "6": {
+            "MODE": 1162,
+            "PERSISTENT_MULTIPLIER": 8
+        },
+        "8": {
+            "MODE": 1162,
+            "PERSISTENT_MULTIPLIER": 4
+        },
+        "14": {
+            "MODE": 1162,
+            "PERSISTENT_MULTIPLIER": 11
+        },
+        "16": {
+            "MODE": 1162,
+            "PERSISTENT_MULTIPLIER": 7
+        },
+        "32": {
+            "MODE": 1322,
+            "PERSISTENT_MULTIPLIER": 4
+        },
+        "56": {
+            "MODE": 1642,
+            "PERSISTENT_MULTIPLIER": 5
+        },
+        "64": {
+            "MODE": 1642,
+            "PERSISTENT_MULTIPLIER": 5
+        },
+        "84": {
+            "MODE": 1322,
+            "PERSISTENT_MULTIPLIER": 9
+        },
+        "112": {
+            "MODE": 1642,
+            "PERSISTENT_MULTIPLIER": 5
+        },
+        "128": {
+            "MODE": 1642,
+            "PERSISTENT_MULTIPLIER": 5
+        },
+        "256": {
+            "MODE": 1644
+        },
+        "512": {
+            "MODE": 1644
+        },
+        "1024": {
+            "MODE": 1644
+        },
+        "2048": {
+            "MODE": 1644
+        }
+    }
+}
