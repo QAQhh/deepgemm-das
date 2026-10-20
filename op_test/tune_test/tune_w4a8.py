@@ -254,11 +254,12 @@ def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
     latest_by_candidate = {}
     with open(csv_path, newline="") as file:
         reader = csv.DictReader(file)
-        if "persistent_multiplier" not in (reader.fieldnames or []):
-            raise ValueError("CSV has no persistent_multiplier column; rerun multiplier tuning")
+        if not {"num_cus", "persistent_multiplier"}.issubset(reader.fieldnames or []):
+            raise ValueError("CSV requires num_cus and persistent_multiplier columns; rerun tuning")
         for row in reader:
             try:
                 key = (
+                    int(row["num_cus"]),
                     int(row["E"]),
                     int(row["N"]),
                     int(row["K"]),
@@ -269,26 +270,26 @@ def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
                 median_cost = float(row["median_cost_us"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if mode not in MODES or multiplier < 0:
+            if key[0] <= 0 or mode not in MODES or multiplier < 0:
                 continue
             latest_by_candidate[key + (mode, multiplier)] = median_cost
 
     best_by_case = {}
-    for (e, n, k, expected, mode, multiplier), cost in latest_by_candidate.items():
+    for (num_cus, e, n, k, expected, mode, multiplier), cost in latest_by_candidate.items():
         if not math.isfinite(cost):
             continue
-        key = (e, n, k, expected)
+        key = (num_cus, e, n, k, expected)
         previous = best_by_case.get(key)
         if previous is None or cost < previous[0]:
             best_by_case[key] = (cost, mode, multiplier)
 
     configs_by_file = {}
-    for (e, n, k, expected), (_, mode, multiplier) in best_by_case.items():
+    for (num_cus, e, n, k, expected), (_, mode, multiplier) in best_by_case.items():
         path = os.path.join(
             config_root,
             arch,
             "w4a8_masked_hipc",
-            f"DEEPGEMM_W4A8_MASKED_HIPC_E{e}_N{n}_K{k}.json",
+            f"DEEPGEMM_W4A8_MASKED_HIPC_E{e}_N{n}_K{k}_CU{num_cus}.json",
         )
         configs_by_file.setdefault(path, {})[str(expected)] = config_for_mode(mode, multiplier)
 
@@ -332,9 +333,16 @@ def main() -> None:
         raise ValueError("unset DEEPGEMM_W4A8_MASKED_PERSISTENT_MULT before tuning; it overrides candidates")
     import_runtime_deps()
     torch.cuda.set_device(cfg.gpu)
+    from deepgemm.configs.w4a8_masked_hipc import _current_num_cus
+
+    num_cus = _current_num_cus()
+    if num_cus is None or num_cus <= 0:
+        raise RuntimeError("could not determine the CU count for tuning")
+    print(f"  num_cus={num_cus}", flush=True)
     candidates = tuning_candidates(cfg.multipliers)
 
     fields = [
+        "num_cus",
         "E",
         "N",
         "K",
@@ -352,11 +360,13 @@ def main() -> None:
     if cfg.resume and os.path.exists(cfg.out):
         with open(cfg.out, newline="") as file:
             reader = csv.DictReader(file)
-            if "persistent_multiplier" not in (reader.fieldnames or []):
-                raise ValueError("resume CSV has no persistent_multiplier column; use a new output file")
+            if not set(fields).issubset(reader.fieldnames or []):
+                raise ValueError("resume CSV is missing tuning columns (including num_cus); use a new output file")
+            fields = reader.fieldnames
             for row in reader:
                 try:
                     key = (
+                        int(row["num_cus"]),
                         int(row["E"]),
                         int(row["N"]),
                         int(row["K"]),
@@ -382,7 +392,7 @@ def main() -> None:
                 print(f"ALLOC E={e} N={n} K={k}", flush=True)
                 tensors = alloc_case(e, cfg.m, n, k)
                 for expected in EXPECTED:
-                    case_key = (e, n, k, expected)
+                    case_key = (num_cus, e, n, k, expected)
                     cached = {
                         candidate: completed.get(case_key + candidate, {})
                         for candidate in candidates
@@ -431,6 +441,7 @@ def main() -> None:
                         for repeat, cost_us, bandwidth in runs:
                             writer.writerow(
                                 {
+                                    "num_cus": num_cus,
                                     "E": e,
                                     "N": n,
                                     "K": k,
