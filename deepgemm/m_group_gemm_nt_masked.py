@@ -135,7 +135,10 @@ def m_grouped_w4a8_gemm_nt_masked_hipc(a: tuple[torch.Tensor, torch.Tensor],
                                        d: torch.Tensor,
                                        masked_m: torch.Tensor,
                                        expected_m_per_group: int,
-                                       config: Optional[Dict[str, Any]] = None) -> torch.Tensor:
+                                       config: Optional[Dict[str, Any]] = None,
+                                       *,
+                                       enable_overlap: bool = False,
+                                       signal: Optional[torch.Tensor] = None) -> torch.Tensor:
 
     if config is not None and 'MODE' in config:
         selected_config = config
@@ -148,10 +151,14 @@ def m_grouped_w4a8_gemm_nt_masked_hipc(a: tuple[torch.Tensor, torch.Tensor],
     input, a_scale = a
     b_qweight, b_scale = b
     output = d
-    op.m_grouped_marlin_w4a8_gemm_nt_masked_hipc(input, b_qweight, output, a_scale, b_scale,
+    # 返回 (block_m, ceil_div(N, block_n))：signal 形状为 E * ceil_div(M / 64)，
+    # 内核每完成专家 e 第 m 个 block_m 的一个 block_n 列块，
+    # 就对 signal[e * ceil_div(M / block_m) + m] 原子加一；
+    # 槽位计数值达到 ceil_div(N, block_n) 即表示该 block_m 行带全部写回完成。
+    return op.m_grouped_marlin_w4a8_gemm_nt_masked_hipc(input, b_qweight, output, a_scale, b_scale,
                                              masked_m, expected_m_per_group, mode,
-                                             persistent_multiplier)
-    return output
+                                             persistent_multiplier,
+                                             enable_overlap, signal)
 
 
 
