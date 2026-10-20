@@ -6,7 +6,6 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <hip/hip_hcc.h>
 #include <cstdlib>
-#include <numeric>
 #include <type_traits>
 #include <vector>
 
@@ -988,7 +987,6 @@ void launch_w4a8_hipc_masked_prefill_kernel(
     dim3 blockDim(WARP_NUM * 64, 1, 1);
     dim3 gridDim;
     if constexpr (PERSISTENT) {
-      const int n_blocks = DIVIDE(params.size_n, BLOCK_SIZE_N * n_loop_num);
       int device = 0;
       hipDeviceProp_t device_properties;
       DG_HIP_CHECK(hipGetDevice(&device));
@@ -1004,8 +1002,7 @@ void launch_w4a8_hipc_masked_prefill_kernel(
         const int env_multiplier = std::strtol(env, nullptr, 10);
         if (env_multiplier > 0) persistent_multiplier = env_multiplier;
       }
-      const int persistent_thread_blocks =
-          std::lcm(n_blocks, hcu_cus) * persistent_multiplier;
+      const int persistent_thread_blocks = hcu_cus * persistent_multiplier;
       gridDim = dim3(persistent_thread_blocks, 1, 1);
     } else {
       gridDim = dim3(1, DIVIDE(params.size_n, BLOCK_SIZE_N * n_loop_num),

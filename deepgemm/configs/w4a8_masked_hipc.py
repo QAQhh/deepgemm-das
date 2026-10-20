@@ -30,7 +30,27 @@ def _current_gfx_arch() -> str:
     return "unknown"
 
 
-def _config_file_candidates(arch: str, n: int, k: int, experts: int | None = None) -> tuple[str, ...]:
+def _current_num_cus() -> int | None:
+    try:
+        override = int(os.environ.get("DEEPGEMM_GPU_CUS", "0"))
+        if override > 0:
+            return override
+    except ValueError:
+        pass
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
+    except Exception:
+        pass
+    return None
+
+
+def _config_file_candidates(
+    arch: str, n: int, k: int, experts: int | None = None, num_cus: int | None = None
+) -> tuple[str, ...]:
     override = os.environ.get("DEEPGEMM_W4A8_MASKED_HIPC_CONFIG")
     if override:
         return (override,)
@@ -41,18 +61,27 @@ def _config_file_candidates(arch: str, n: int, k: int, experts: int | None = Non
             os.path.join(arch_config_dir, f"DEEPGEMM_W4A8_MASKED_HIPC_E{experts}_N{n}_K{k}.json"),
             os.path.join(arch_config_dir, f"DEEPGEMM_W4A8_MASKED_HIPC_E{experts}.json"),
         )
-    return (
+    arch_candidates = (
         *expert_candidates,
         os.path.join(arch_config_dir, f"DEEPGEMM_W4A8_MASKED_HIPC_N{n}_K{k}.json"),
         os.path.join(arch_config_dir, "DEEPGEMM_W4A8_MASKED_HIPC_DEFAULT.json"),
+    )
+    cu_candidates = ()
+    if num_cus is not None and num_cus > 0:
+        cu_candidates = tuple(f"{os.path.splitext(path)[0]}_CU{num_cus}.json" for path in arch_candidates)
+    return (
+        *cu_candidates,
+        *arch_candidates,
         os.path.join(_configs_dir(), f"DEEPGEMM_W4A8_MASKED_HIPC_N{n}_K{k}.json"),
         os.path.join(_configs_dir(), "DEEPGEMM_W4A8_MASKED_HIPC_DEFAULT.json"),
     )
 
 
 @lru_cache(maxsize=256)
-def _load_w4a8_masked_hipc_config(arch: str, n: int, k: int, experts: int | None = None) -> dict[str, Any]:
-    for path in _config_file_candidates(arch, n, k, experts):
+def _load_w4a8_masked_hipc_config(
+    arch: str, n: int, k: int, experts: int | None = None, num_cus: int | None = None
+) -> dict[str, Any]:
+    for path in _config_file_candidates(arch, n, k, experts, num_cus):
         try:
             with open(path, "r") as file:
                 return json.load(file)
@@ -74,9 +103,7 @@ def _lookup_expected_m_config(
             continue
     if not int_keys:
         return {}
-    selected_m = min((m for m in int_keys if m >= expected_m), default=None)
-    if selected_m is None:
-        return {}
+    selected_m = min(int_keys, key=lambda m: (abs(m - expected_m), -m))
     config = raw_configs.get(str(selected_m), {})
     return config if isinstance(config, dict) else {}
 
@@ -84,8 +111,12 @@ def _lookup_expected_m_config(
 def select_w4a8_hipc_masked_config(
     expected_m: int, n: int, k: int, experts: int | None = None
 ) -> dict[str, Any]:
+    arch = _current_gfx_arch()
+    n, k = int(n), int(k)
+    experts = None if experts is None else int(experts)
+    num_cus = _current_num_cus()
     config_infos = _load_w4a8_masked_hipc_config(
-        _current_gfx_arch(), int(n), int(k), None if experts is None else int(experts)
+        arch, n, k, experts, num_cus
     )
     return _lookup_expected_m_config(config_infos, int(expected_m))
 
