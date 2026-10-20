@@ -447,6 +447,15 @@ def _prefill_cases(mode, *, graph=False):
                                              input_lengths=(width,) * tokens,
                                              context_lengths=tuple(lengths[i % len(lengths)] for i in range(tokens)),
                                              max_model_len=width))
+        if mode == "int8":
+            for tokens in (31, 32, 33):
+                for width in (255, 256, 257):
+                    for heads, block in ((8, 4), (16, 8), (32, 16), (32, 32), (64, 64)):
+                        lengths = (width, 0, block - 1, block, block + 1)
+                        rows.append(dict(case="prefill_tail_cta", heads=heads, block_kv=block,
+                                         input_lengths=(width,) * tokens,
+                                         context_lengths=tuple(lengths[i % len(lengths)] for i in range(tokens)),
+                                         max_model_len=width))
         for chunk in (1, 2, 3, 4):
             rows.append(dict(case=f"prefill_chunk_{chunk}", heads=64, block_kv=64,
                              context_lengths=tuple((chunk - 1) * 8192 + 2 * t for t in range(4096)),

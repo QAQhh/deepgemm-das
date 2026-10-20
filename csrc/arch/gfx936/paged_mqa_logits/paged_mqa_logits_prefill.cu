@@ -125,7 +125,7 @@ torch::Tensor paged_mqa_logits_prefill_native(
             q, fused_kv_cache, weights, context_lens, block_table, logits, max_context_len);
 #endif
     } else {
-        const dim3 grid((max_context_len + 127) / 128, (tokens + 31) / 32);
+        const dim3 grid((max_context_len + 255) / 256, (tokens + 31) / 32);
         const auto stream = at::cuda::getCurrentCUDAStream();
         DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
             DISPATCH_NUM_HEADS(heads, NUM_HEADS, [&] {
