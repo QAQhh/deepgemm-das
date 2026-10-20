@@ -152,9 +152,9 @@ def m_grouped_w4a8_gemm_nt_masked_hipc(a: tuple[torch.Tensor, torch.Tensor],
     b_qweight, b_scale = b
     output = d
     # 返回 (block_m, ceil_div(N, block_n))：signal 形状为 E * ceil_div(M / 64)，
-    # 内核每完成专家 e 第 m 个 block_m 的一个 block_n 列块，
-    # 就对 signal[e * ceil_div(M / block_m) + m] 原子加一；
-    # 槽位计数值达到 ceil_div(N, block_n) 即表示该 block_m 行带全部写回完成。
+    # 槽位按 64 行粒度组织。block_m<64 时一个槽位聚合 64/block_m 个 m tile，
+    # 槽位计数值达到 (64/block_m) * ceil_div(N, block_n) 即表示专家 e 第 m64 个
+    # 64 行带全部写回完成（valid_m 不足 64 行的末带由内核补齐差额）。
     return op.m_grouped_marlin_w4a8_gemm_nt_masked_hipc(input, b_qweight, output, a_scale, b_scale,
                                              masked_m, expected_m_per_group, mode,
                                              persistent_multiplier,
