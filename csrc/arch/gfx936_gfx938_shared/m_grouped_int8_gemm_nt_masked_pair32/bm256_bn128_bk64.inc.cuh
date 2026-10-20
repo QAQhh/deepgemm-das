@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace m_grouped_int8_gemm_nt_masked_pair32_bm64_bn256_bk128 {
+namespace m_grouped_int8_gemm_nt_masked_pair32_bm256_bn128_bk64 {
 
 using bf16 = __hip_bfloat16;
 using int8x8 = __attribute__((__vector_size__(8 * sizeof(int8_t)))) int8_t;
@@ -18,9 +18,9 @@ using uintx4 = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
 using bf16x8_bits = __attribute__((__vector_size__(8 * sizeof(uint16_t)))) uint16_t;
 
 constexpr int kMmacM = 16;
-constexpr int kBlockM = 64;
-constexpr int kBlockN = 256;
-constexpr int kBlockK = 128;
+constexpr int kBlockM = 256;
+constexpr int kBlockN = 128;
+constexpr int kBlockK = 64;
 constexpr int kKPerBPayloadTile = 64;
 constexpr int kNumWarps = 4;
 constexpr int kWarpSize = 64;
@@ -42,12 +42,12 @@ constexpr int kScaleSharedFloats = kBlockM + kBlockN;
 constexpr int kScaleSharedBytes = kScaleSharedFloats * sizeof(float);
 constexpr int kSharedBytes = kASharedBytes + kScaleSharedBytes;
 constexpr int kALoaderWaves = kNumWarps;
-static_assert(kMSubtiles == 4, "This kernel expects BM64 as four M16 subtiles");
-static_assert(kNPairsPerWave == 2, "This kernel expects two N32 pairs per wave for BN256");
-static_assert(kAStageBytes == 8192, "A LDS stage should be 8KB");
-static_assert(kASharedBytes == 16384, "double-buffered A LDS should be 16KB");
-static_assert(kScaleSharedBytes == 1280, "scale LDS should be 1.25KB for BM64/BN256");
-static_assert(kSharedBytes == 17664, "total LDS should be 17.25KB");
+static_assert(kMSubtiles == 16, "This kernel expects BM256 as sixteen M16 subtiles");
+static_assert(kNPairsPerWave == 1, "This kernel expects one N32 pair per wave for BN128");
+static_assert(kAStageBytes == 16384, "A LDS stage should be 16KB");
+static_assert(kASharedBytes == 32768, "double-buffered A LDS should be 32KB");
+static_assert(kScaleSharedBytes == 1536, "scale LDS should be 1.5KB for BM256/BN128");
+static_assert(kSharedBytes == 34304, "total LDS should be 33.5KB");
 
 union Int8x16Fragment {
   int8x8 i8[2];
@@ -330,12 +330,11 @@ __device__ __forceinline__ void load_b_pairs(
 }
 
 template <int kNPairs>
-__device__ __forceinline__ void load_b_pairs_2k64_precompute_offsets(
-    BPairFragment (&b_first)[kNPairs],
-    BPairFragment (&b_second)[kNPairs],
+__device__ __forceinline__ void load_b_pairs_k64_precompute_offsets(
+    BPairFragment (&b_pair)[kNPairs],
     const uintx4& global_ptr,
     int expert,
-    int k_pack_iter_first,
+    int k_pack_iter,
     int k_pack_tiles,
     int n32_tile_count,
     int n_tile_id,
@@ -343,26 +342,18 @@ __device__ __forceinline__ void load_b_pairs_2k64_precompute_offsets(
     int b_k_group,
     int row_id) {
   static_assert(kNPairs == kNPairsPerWave,
-                "This kernel precomputes the full per-wave BN256 B payload");
+                "This kernel precomputes the full per-wave BN128 B payload");
 
-  int first_even[kNPairs];
-  int first_odd[kNPairs];
-  int second_even[kNPairs];
-  int second_odd[kNPairs];
+  int even[kNPairs];
+  int odd[kNPairs];
 
 #pragma unroll
   for (int n_pair = 0; n_pair < kNPairs; ++n_pair) {
-    first_even[n_pair] = compute_b_fragment_byte_offset(
-        expert, k_pack_iter_first, k_pack_tiles, n32_tile_count, n_tile_id,
+    even[n_pair] = compute_b_fragment_byte_offset(
+        expert, k_pack_iter, k_pack_tiles, n32_tile_count, n_tile_id,
         n_pair, 0, wave_id, b_k_group, row_id);
-    first_odd[n_pair] = compute_b_fragment_byte_offset(
-        expert, k_pack_iter_first, k_pack_tiles, n32_tile_count, n_tile_id,
-        n_pair, 1, wave_id, b_k_group, row_id);
-    second_even[n_pair] = compute_b_fragment_byte_offset(
-        expert, k_pack_iter_first + 1, k_pack_tiles, n32_tile_count, n_tile_id,
-        n_pair, 0, wave_id, b_k_group, row_id);
-    second_odd[n_pair] = compute_b_fragment_byte_offset(
-        expert, k_pack_iter_first + 1, k_pack_tiles, n32_tile_count, n_tile_id,
+    odd[n_pair] = compute_b_fragment_byte_offset(
+        expert, k_pack_iter, k_pack_tiles, n32_tile_count, n_tile_id,
         n_pair, 1, wave_id, b_k_group, row_id);
   }
 
@@ -370,18 +361,10 @@ __device__ __forceinline__ void load_b_pairs_2k64_precompute_offsets(
 
 #pragma unroll
   for (int n_pair = 0; n_pair < kNPairs; ++n_pair) {
-    b_first[n_pair].even = buffer_load_dwordx4_to_vgpr_i8(
-        global_ptr, first_even[n_pair]);
-    b_first[n_pair].odd = buffer_load_dwordx4_to_vgpr_i8(
-        global_ptr, first_odd[n_pair]);
-  }
-
-#pragma unroll
-  for (int n_pair = 0; n_pair < kNPairs; ++n_pair) {
-    b_second[n_pair].even = buffer_load_dwordx4_to_vgpr_i8(
-        global_ptr, second_even[n_pair]);
-    b_second[n_pair].odd = buffer_load_dwordx4_to_vgpr_i8(
-        global_ptr, second_odd[n_pair]);
+    b_pair[n_pair].even = buffer_load_dwordx4_to_vgpr_i8(
+        global_ptr, even[n_pair]);
+    b_pair[n_pair].odd = buffer_load_dwordx4_to_vgpr_i8(
+        global_ptr, odd[n_pair]);
   }
 
   __builtin_amdgcn_sched_barrier(0);
@@ -400,8 +383,8 @@ __device__ __forceinline__ void load_a_tile_to_lds_4w(
     int wave_id,
     int lane_id,
     bool tile_has_valid_rows) {
-  static_assert(kBlockM_ == kBlockM, "This kernel expects BM64");
-  static_assert(kBlockK_ == kBlockK, "This kernel expects BK128");
+  static_assert(kBlockM_ == kBlockM, "This kernel expects BM256");
+  static_assert(kBlockK_ == kBlockK, "This kernel expects BK64");
 
   if (wave_id >= kALoaderWaves) {
     return;
@@ -589,7 +572,8 @@ __device__ __forceinline__ void store_tail_m_subtile_pair(
   }
 }
 
-__global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_int8_nt_masked_bm64_bn256_bk128_pair32_persistent_a_double_buffer_writeback16_kernel(
+__global__ __launch_bounds__(kThreads, 1) void
+grouped_w8a8_int8_nt_masked_bm256_bn128_bk64_pair32_persistent_a_double_buffer_writeback16_kernel(
     const int8_t* __restrict__ a,
     const int8_t* __restrict__ packed_b,
     const float* __restrict__ a_scale,
@@ -670,23 +654,17 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_int8_nt_masked_bm64_
       int prefetch_stage = 1;
 
       BPairFragment b_k64_first[kNPairsPerWave];
-      BPairFragment b_k64_second[kNPairsPerWave];
       BPairFragment b_next_k64_first[kNPairsPerWave];
-      BPairFragment b_next_k64_second[kNPairsPerWave];
       Int8x16Fragment a_k64_first[kMSubtiles];
-      Int8x16Fragment a_k64_second[kMSubtiles];
 
       if (k64_tile_count > 0) {
         load_a_fragments_for_k64_tile<kMSubtiles>(
             a_k64_first, a_lds, 0, row_id, b_k_group);
-        load_a_fragments_for_k64_tile<kMSubtiles>(
-            a_k64_second, a_lds, kKPerBPayloadTile, row_id, b_k_group);
       }
 
       if (size_k > 0) {
-        load_b_pairs_2k64_precompute_offsets<kNPairsPerWave>(
+        load_b_pairs_k64_precompute_offsets<kNPairsPerWave>(
             b_k64_first,
-            b_k64_second,
             packed_b_resource,
             expert,
             0,
@@ -719,12 +697,11 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_int8_nt_masked_bm64_
               wave_id,
               lane_id,
               true);
-          load_b_pairs_2k64_precompute_offsets<kNPairsPerWave>(
+          load_b_pairs_k64_precompute_offsets<kNPairsPerWave>(
               b_next_k64_first,
-              b_next_k64_second,
               packed_b_resource,
               expert,
-              k64_tile_base + 2,
+              k64_tile_base + 1,
               k64_tile_count,
               n32_tile_count,
               n_tile_id,
@@ -742,24 +719,13 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_int8_nt_masked_bm64_
             b_k64_first,
             acc);
 
-        accumulate_one_k64_tile_from_a_fragments<kMSubtiles, kNPairsPerWave>(
-            a_k64_second,
-            m_block_start,
-            valid_m,
-            b_k64_second,
-            acc);
-
         if (has_next_k) {
           wait_vmcnt_barrier();
           load_a_fragments_for_k64_tile<kMSubtiles>(
               a_k64_first, a_lds_prefetch, 0, row_id, b_k_group);
-          load_a_fragments_for_k64_tile<kMSubtiles>(
-              a_k64_second, a_lds_prefetch, kKPerBPayloadTile, row_id,
-              b_k_group);
 #pragma unroll
           for (int n_pair = 0; n_pair < kNPairsPerWave; ++n_pair) {
             b_k64_first[n_pair] = b_next_k64_first[n_pair];
-            b_k64_second[n_pair] = b_next_k64_second[n_pair];
           }
           read_stage = 1 - read_stage;
           prefetch_stage = 1 - prefetch_stage;
@@ -815,6 +781,38 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_int8_nt_masked_bm64_
         }
 
         switch (full_m_subtiles) {
+          case 16:
+            store_full_m_subtile_pair<15>(
+                acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                store_col_base);
+          case 15:
+            store_full_m_subtile_pair<14>(
+                acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                store_col_base);
+          case 14:
+            store_full_m_subtile_pair<13>(
+                acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                store_col_base);
+          case 13:
+            store_full_m_subtile_pair<12>(
+                acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                store_col_base);
+          case 12:
+            store_full_m_subtile_pair<11>(
+                acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                store_col_base);
+          case 11:
+            store_full_m_subtile_pair<10>(
+                acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                store_col_base);
+          case 10:
+            store_full_m_subtile_pair<9>(
+                acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                store_col_base);
+          case 9:
+            store_full_m_subtile_pair<8>(
+                acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                store_col_base);
           case 8:
             store_full_m_subtile_pair<7>(
                 acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
@@ -893,6 +891,46 @@ __global__ __launch_bounds__(kThreads, 1) void grouped_w8a8_int8_nt_masked_bm64_
                   acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
                   store_col_base, row_id, tail_rows);
               break;
+            case 8:
+              store_tail_m_subtile_pair<8>(
+                  acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                  store_col_base, row_id, tail_rows);
+              break;
+            case 9:
+              store_tail_m_subtile_pair<9>(
+                  acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                  store_col_base, row_id, tail_rows);
+              break;
+            case 10:
+              store_tail_m_subtile_pair<10>(
+                  acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                  store_col_base, row_id, tail_rows);
+              break;
+            case 11:
+              store_tail_m_subtile_pair<11>(
+                  acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                  store_col_base, row_id, tail_rows);
+              break;
+            case 12:
+              store_tail_m_subtile_pair<12>(
+                  acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                  store_col_base, row_id, tail_rows);
+              break;
+            case 13:
+              store_tail_m_subtile_pair<13>(
+                  acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                  store_col_base, row_id, tail_rows);
+              break;
+            case 14:
+              store_tail_m_subtile_pair<14>(
+                  acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                  store_col_base, row_id, tail_rows);
+              break;
+            case 15:
+              store_tail_m_subtile_pair<15>(
+                  acc, n_pair, b_scale_frag, a_scale_frag, c_offset_frag, c,
+                  store_col_base, row_id, tail_rows);
+              break;
             default:
               break;
           }
@@ -937,8 +975,8 @@ void run(torch::Tensor a,
   const int size_m = a.size(1);
   const int size_k = a.size(2);
   const int size_n = c.size(2);
-  TORCH_CHECK(size_k % kBlockK == 0, "K must be divisible by 128");
-  TORCH_CHECK(size_n % kBlockN == 0, "N must be divisible by 256");
+  TORCH_CHECK(size_k % kBlockK == 0, "K must be divisible by 64");
+  TORCH_CHECK(size_n % kBlockN == 0, "N must be divisible by 128");
   TORCH_CHECK(packed_b.size(0) == experts, "packed_b expert dim mismatch");
   TORCH_CHECK(packed_b.size(1) == size_k / 64, "packed_b K dim mismatch");
   TORCH_CHECK(packed_b.size(2) == size_n / 32, "packed_b N32 dim mismatch");
@@ -969,7 +1007,7 @@ void run(torch::Tensor a,
   const dim3 block(kThreads, 1, 1);
   const dim3 grid(grid_x, 1, 1);
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
- hipLaunchKernelGGL(( grouped_w8a8_int8_nt_masked_bm64_bn256_bk128_pair32_persistent_a_double_buffer_writeback16_kernel), dim3(grid), dim3(block), kSharedBytes, stream, 
+ hipLaunchKernelGGL(( grouped_w8a8_int8_nt_masked_bm256_bn128_bk64_pair32_persistent_a_double_buffer_writeback16_kernel), dim3(grid), dim3(block), kSharedBytes, stream, 
       reinterpret_cast<const int8_t*>(a.data_ptr()),
       reinterpret_cast<const int8_t*>(packed_b.data_ptr()),
       reinterpret_cast<const float*>(a_scale.data_ptr()),
@@ -984,5 +1022,4 @@ void run(torch::Tensor a,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-}  // namespace w8a8_int8_masked_bm64_bk128
-
+}  // namespace m_grouped_int8_gemm_nt_masked_pair32_bm256_bn128_bk64

@@ -1,19 +1,33 @@
 #include <torch/extension.h>
+#include <tuple>
 
+#include "bm128_bn256_bk64.inc.cuh"
 #include "bm64_bn256_bk128.inc.cuh"
+
+template <typename T>
+inline T ceil_div(T a, T b) {
+  return (a + b - 1) / b;
+}
 
 namespace m_grouped_fp8_gemm_nt_masked_pair32 {
 
-torch::Tensor m_grouped_fp8_gemm_nt_masked_pair32 (torch::Tensor input,
+std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_pair32 (torch::Tensor input,
                                                 torch::Tensor b_qweight,
                                                 torch::Tensor a_scale,
                                                 torch::Tensor b_scale,
                                                 torch::Tensor masked_m,
                                                 torch::Tensor output,
+                                                bool enable_overlap,
+                                                torch::Tensor signal,
                                                 int64_t mode) {
-  if (true) {    
-    m_grouped_fp8_gemm_nt_masked_bm64_bn256_bk128::launch(input, b_qweight, a_scale, b_scale, masked_m, output);
-    return output;
+
+  int N = b_qweight.size(2) * 32;
+  if (mode == 1000) {
+    m_grouped_fp8_gemm_nt_masked_bm64_bn256_bk128::launch(input, b_qweight, a_scale, b_scale, masked_m, enable_overlap, signal, output);
+    return std::tuple<int64_t, int64_t>(64, ceil_div(N, 256));  //block_m, ceil_div(N, block_n)
+  }else if(mode == 1001) {
+    m_grouped_fp8_gemm_nt_masked_bm128_bn256_bk64::launch(input, b_qweight, a_scale, b_scale, masked_m, enable_overlap, signal, output);
+    return std::tuple<int64_t, int64_t>(128, ceil_div(N, 256)); //block_m, ceil_div(N, block_n)
   }
 
   TORCH_CHECK(false, "unsupported mode=", mode);        

@@ -4,8 +4,8 @@
 
 TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
   m.def("m_grouped_fp8_gemm_nt_masked_pair32(Tensor input, Tensor b_qweight, "
-        "Tensor a_scale, Tensor b_scale, Tensor masked_m, Tensor output, int mode"
-        ") -> Tensor");
+        "Tensor a_scale, Tensor b_scale, Tensor masked_m, Tensor output, bool enable_overlap, Tensor signal, int mode"
+        ") -> (int, int)");
   m.impl("m_grouped_fp8_gemm_nt_masked_pair32", torch::kCUDA,
          &m_grouped_fp8_gemm_nt_masked_pair32::m_grouped_fp8_gemm_nt_masked_pair32);
 }

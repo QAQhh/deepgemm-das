@@ -123,6 +123,34 @@ def _check_pair32_weight(weight: torch.Tensor) -> torch.Tensor:
         raise ValueError(f"K={k} must satisfy K%64==0")
     return weight
 
+
+def pack_i8_weight_pair32(weight_enk: torch.Tensor) -> torch.Tensor:
+    weight = _check_pair32_weight(weight_enk)
+    experts, n, k = weight.shape
+    stride_n, stride_k = weight.stride()[1:]
+    packed = torch.empty(
+        (experts, k // 64, n // 32, 2, 4, 16, 16),
+        device=weight.device,
+        dtype=weight.dtype,
+    )
+    for expert in range(experts):
+        source_view = torch.as_strided(
+            weight[expert],
+            size=(n // 32, 2, 4, 4, k // 64, 4, 16),
+            stride=(
+                32 * stride_n,
+                stride_n,
+                8 * stride_n,
+                2 * stride_n,
+                64 * stride_k,
+                16 * stride_k,
+                stride_k,
+            ),
+        )
+        packed_view = source_view.permute(4, 0, 1, 5, 3, 2, 6)
+        packed[expert].copy_(packed_view.contiguous().view_as(packed[expert]))
+    return packed
+
 def pack_fp8_weight_pair32(weight_enk: torch.Tensor) -> torch.Tensor:
     weight = _check_pair32_weight(weight_enk)
     experts, n, k = weight.shape
@@ -470,11 +498,13 @@ def marlin_i8_contiguous_weight(
     if arch == "gfx936":
         if shuffle_unique == 1:
             return pack_i8_weight_gfx936_w6(weight)
+        # return pack_i8_weight_pair32(weight)
         return pack_i8_weight_gfx936_asm(weight)
     if arch == "gfx92a":
         return pack_i8_weight_gfx936_w6(weight)
     if arch == "gfx938":
-        return pack_int8_weight_w6_ll(weight)
+        return pack_i8_weight_pair32(weight)
+        # return pack_int8_weight_w6_ll(weight)
     raise RuntimeError(
         f"marlin_i8_masked_weight does not support GPU arch {arch}; "
         "expected gfx936/gfx92a or gfx938"
@@ -493,12 +523,13 @@ def marlin_i8_masked_weight(
     if arch == "gfx936":
         if shuffle_unique == 1:
             return pack_i8_weight_gfx936_w6(weight)
+        # return pack_i8_weight_pair32(weight)
         return pack_i8_weight_gfx936_asm(weight)
     if arch == "gfx92a":
         return pack_i8_weight_gfx936_w6(weight)
     if arch == "gfx938":
-        # return pack_fp8_weight_pair32(weight)
-        return pack_int8_weight_w6_ll(weight)
+        return pack_i8_weight_pair32(weight)
+        # return pack_int8_weight_w6_ll(weight)
     raise RuntimeError(
         f"marlin_i8_masked_weight does not support GPU arch {arch}; "
         "expected gfx936/gfx92a or gfx938"
