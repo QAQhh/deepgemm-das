@@ -38,7 +38,7 @@
         },
         "64": {
             "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 4
+            "PERSISTENT_MULTIPLIER": 3
         },
         "84": {
             "MODE": 1642,
@@ -49,8 +49,7 @@
             "PERSISTENT_MULTIPLIER": 5
         },
         "128": {
-            "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 5
+            "MODE": 2282
         },
         "256": {
             "MODE": 1644

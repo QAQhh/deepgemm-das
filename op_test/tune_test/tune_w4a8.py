@@ -32,9 +32,9 @@ DEFAULT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "tune_w4a8_cfg.yml")
 DEFAULT_CASES_PATH = "masked_cases.yml"
 CASES_KEYS = ("e_list", "shapes", "expected")
 CONFIG_DEFAULTS = {
-    "modes": [1161, 1162, 1322, 1642, 1644],
-    "persistent_modes": [1161, 1162, 1322, 1642],
-    "mode_default_mult": {1161: 2, 1162: 2, 1322: 2, 1642: 2},
+    "modes": [1161, 1162, 1321, 1322, 1642, 1644, 2282],
+    "persistent_modes": [1161, 1162, 1321, 1322, 1642],
+    "mode_default_mult": {1161: 2, 1162: 2, 1321: 2, 1322: 2, 1642: 2},
     "multipliers": [1, 2, 3, 4, 8],
     "cases": DEFAULT_CASES_PATH,
     "gpu": 3,

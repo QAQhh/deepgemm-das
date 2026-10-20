@@ -50,7 +50,7 @@
         },
         "128": {
             "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 7
+            "PERSISTENT_MULTIPLIER": 14
         },
         "256": {
             "MODE": 1644

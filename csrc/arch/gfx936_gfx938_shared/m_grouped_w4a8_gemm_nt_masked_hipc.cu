@@ -99,7 +99,8 @@ template<bool Is_store_A,
     typename Element, 
     typename ElementAccum = int32_t,
     int N_LOOP_NUM = 4,
-    bool ABC_ORDER = false>
+    bool ABC_ORDER = false,
+    bool LDS_ONLY_REUSE = false>
 __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
     const Element* input_ptr, 
     const Element* weight_ptr, 
@@ -146,7 +147,6 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
 
     const int stage_offset = warp_k_num * WARP_K;
     const int stage_offset_b = warp_k_num * (WARP_K / 2 ) * size_n;
-    const int lds_stage_offset = WARP_M * WARP_K;
 
     int g_row_A[WARP_M / MFMA_M];
     int g_row_B[WARP_N / MFMA_N];
@@ -178,42 +178,115 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
 
     }
 
+
+#if defined(__gfx938__)
+    constexpr bool matrix_a = (WARP_M == 64 || WARP_M == 128) && WARP_NUM == 4 &&
+        BLOCK_K == 64 && WARP_K == 64 && (N_LOOP_NUM == 2 || N_LOOP_NUM == 4);
+#else
+    constexpr bool matrix_a = false;
+#endif
+    constexpr bool cache_a_descriptor = matrix_a && WARP_M == 64 && WARP_N == 32 && N_LOOP_NUM == 2 && STAGE == 2;
+    using ADesc = unsigned __attribute__((ext_vector_type(4)));
+    ADesc a_descriptor[DIVIDE(WARP_M, 64)];
+    int a_lds_offset[DIVIDE(WARP_M, 64)];
+    if constexpr (cache_a_descriptor) {
+        #pragma unroll
+        for (int tile = 0; tile < WARP_M / 64; ++tile) {
+            const int first_row = bidx * BLOCK_M + tile * 64 + (warp_id & 1) * 32;
+            const int rows = std::max(0, std::min(32, valid_m_for_load - first_row));
+            const uint64_t address = reinterpret_cast<uint64_t>(input_ptr +
+                (expert_id * max_n_len_offset + std::min(first_row, valid_m_for_load - 1)) * size_k +
+                (warp_id / 2) * 64);
+            a_descriptor[tile] = ADesc{
+                static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<unsigned>(address))),
+                static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<unsigned>(address >> 32))),
+                static_cast<unsigned>(__builtin_amdgcn_readfirstlane(size_k)),
+                static_cast<unsigned>(__builtin_amdgcn_readfirstlane((32 - rows) << 8))};
+            a_lds_offset[tile] = __builtin_amdgcn_readfirstlane(static_cast<int>(
+                reinterpret_cast<uintptr_t>(A_lds) + tile * 4096 + (warp_id & 1) * 2048 +
+                (warp_id / 2) * WARP_M * 64));
+        }
+    }
+    auto load_a = [&](int next_k) {
+        if constexpr (cache_a_descriptor) {
+            #pragma unroll
+            for (int tile = 0; tile < WARP_M / 64; ++tile) {
+                ADesc descriptor = a_descriptor[tile];
+                const uint64_t address = (static_cast<uint64_t>(descriptor[1]) << 32 | descriptor[0]) + next_k;
+                descriptor[0] = static_cast<unsigned>(address);
+                descriptor[1] = static_cast<unsigned>(address >> 32);
+                asm volatile("s_nop 4\n\t"
+                             "matrix_load_64x32_b8 %0, %1, moffset:0 lds\n\t"
+                             : : "s"(descriptor), "s"(a_lds_offset[tile]) : "memory");
+            }
+        } else if constexpr (matrix_a) {
+            using U4 = unsigned __attribute__((ext_vector_type(4)));
+            #pragma unroll
+            for (int tile=0; tile<WARP_M/64; ++tile) {
+                const int first_row = bidx * BLOCK_M + tile * 64 + (warp_id & 1) * 32;
+                const int rows = std::max(0, std::min(32, valid_m_for_load - first_row));
+                U4 descriptor = {};
+                const uint64_t address = reinterpret_cast<uint64_t>(input_ptr +
+                    (expert_id * max_n_len_offset + std::min(first_row, valid_m_for_load - 1)) *
+                        size_k + next_k + (warp_id / 2) * 64);
+                descriptor[0] = static_cast<uint32_t>(address);
+                descriptor[1] = static_cast<uint32_t>(address >> 32);
+                descriptor[2] = size_k;
+                descriptor[3] = (32 - rows) << 8;
+                const U4 uniform = {
+                    static_cast<unsigned>(__builtin_amdgcn_readfirstlane(descriptor[0])),
+                    static_cast<unsigned>(__builtin_amdgcn_readfirstlane(descriptor[1])),
+                    static_cast<unsigned>(__builtin_amdgcn_readfirstlane(descriptor[2])),
+                    static_cast<unsigned>(__builtin_amdgcn_readfirstlane(descriptor[3]))};
+                const int offset = __builtin_amdgcn_readfirstlane(static_cast<int>(
+                    (uintptr_t)A_lds + tile * 4096 + (warp_id & 1) * 2048 + (warp_id / 2) * WARP_M * 64));
+                // VMEM completion is handled by the existing A/B pipeline waits.
+                asm volatile("s_nop 4\n\t"
+                             "matrix_load_64x32_b8 %0, %1, moffset:0 lds\n\t"
+                             : : "s"(uniform), "s"(offset) : "memory");
+            }
+
+        } else {
+            #pragma unroll
+            for (int stage = 0; stage < 2; ++stage) {
+                #pragma unroll
+                for (int mt = 0; mt < WARP_M / MFMA_M; ++mt) {
+                    inline_buffer_load_dword_lds(A_lds, g_input,
+                        (mt * 16 * WARP_K + A_index * 4 * WARP_K + stage * WARP_M * WARP_K) / 4,
+                        (next_k + warp_k_id * WARP_K + stage * stage_offset) / 4, g_row_A[mt] / 4);
+                }
+            }
+        }
+    };
+    constexpr bool prefetch_b_next = cache_a_descriptor;
+    union {
+        vec<int, 4> v;
+        uint32_t i[4];
+    } weight_reg_tmp[ WARP_N / 32][2][STAGE];
+    auto prefetch_first_b = [&](int next_k) {
+        #pragma unroll
+        for (int stage = 0; stage < 2; ++stage) {
+            #pragma unroll
+            for (int nt = 0; nt < WARP_N / 32; ++nt) {
+                #pragma unroll
+                for (int kt = 0; kt < WARP_K / READ_K; ++kt) {
+                    buffer_load_reg_dwordx4_w4a8(weight_ptr, weight_reg_tmp[nt][0][stage].v,
+                        warp_k_id * (WARP_K / 2) * size_n + next_k / 2 * size_n +
+                        stage * stage_offset_b + kt * 32 * size_n, g_row_B[nt]);
+                }
+            }
+        }
+    };
     int kloop = 0;
-    int k_start = warp_k_id * (WARP_K ) + kloop * (128);
-    
-    int i =0;
-
-    #pragma unroll
-    for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
-        #pragma unroll
-        for(int k_tile = 0; k_tile < WARP_K / READ_K; k_tile++){ 
-
-                inline_buffer_load_dword_lds( A_lds,  g_input, (m_tile * (16) * WARP_K + A_index * 4 * WARP_K ) / 4 +  (0) * (WARP_M / 16) * (16) * WARP_K / 4  ,  ( k_tile * READ_K + k_start) / 4 , (g_row_A[m_tile] )/4);
-            
-
-        }
-    }
-    
-
-    i = 1;
-
-    
-    k_start += stage_offset;
-
-    #pragma unroll
-    for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
-        #pragma unroll
-        for(int k_tile = 0; k_tile < WARP_K / READ_K; k_tile++){ 
-
-                inline_buffer_load_dword_lds(  A_lds,  g_input, (m_tile * (16) * WARP_K + A_index * 4 * WARP_K) / 4 +  (1) * (WARP_M / 16) * (16) * WARP_K / 4  ,  ( k_tile * READ_K + k_start) / 4, (g_row_A[m_tile] )/4);
-
-        }
-    }
+    int i = 0;
+    load_a(0);
+    if constexpr (prefetch_b_next) prefetch_first_b(0);
 
 auto compute_kloop = [&](auto prefetch_next_constant) {
     constexpr bool PREFETCH_NEXT = decltype(prefetch_next_constant)::value;
 
-    __builtin_hcu_sched_barrier(0);
+    if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
     // The first B wait also completes the older A loads before reading LDS.
     if constexpr (STAGE != 2) {
         vmcnt_wait(0);
@@ -241,10 +314,7 @@ auto compute_kloop = [&](auto prefetch_next_constant) {
     
 
     
-    union {
-        vec<int, 4> v;
-        uint32_t i[4];
-    } weight_reg_tmp[ WARP_N / 32][2][STAGE];
+
     
 
 if constexpr (STAGE == 2){
@@ -255,7 +325,9 @@ int i =0;
 int stage_b_flag =0;
 int n_loop =0;
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!prefetch_b_next) {
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 #pragma unroll
 for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
 
@@ -269,14 +341,16 @@ for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
 
 }
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
 i = 1;
 
 k_start_b += stage_offset_b;
 
       
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
 #pragma unroll
 for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
@@ -290,8 +364,10 @@ for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
         }
 
 }
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
+}
 vmcnt_wait(2 *( WARP_N / 32 ) );
 
 	    #pragma unroll
@@ -300,8 +376,9 @@ vmcnt_wait(2 *( WARP_N / 32 ) );
 	        for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
 	            #pragma unroll
             for(int k_tile = 0; k_tile < WARP_K / READ_K; k_tile++){ 
+                // MLS swizzles each pair of rows across the two 32-byte K halves.
                 int s_index = m_tile * (16) * 64 + + (i) * WARP_M / 16 * (16) * WARP_K;
-                A_reg[m_tile][i].int4_array[k_tile] = *( vec<Element, 16> *) (&A_lds[ s_index + row_id * 64 + col_id * 16      ]);
+                A_reg[m_tile][i].int4_array[k_tile] = *( vec<Element, 16> *) (&A_lds[ s_index + row_id * 64 + (col_id * 16 ^ (matrix_a ? ((row_id & 2) << 4) : 0)) ]);
 
             }
 	        } 
@@ -317,7 +394,8 @@ stage_b_flag ^= 1;
 cur_weight_ptr  +=   BLOCK_N * 32;
 int i =0;
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
 #pragma unroll
 for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
@@ -332,13 +410,15 @@ for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
         }
 
 }
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
 i = 1;
 
 k_start_b += stage_offset_b;
         
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 #pragma unroll
 for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
 
@@ -351,11 +431,13 @@ for(int n_tile = 0; n_tile < WARP_N / 32; n_tile++){
         }
 
 }
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
    
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 vmcnt_only_wait( 3* ( WARP_N / 32 ));
 
     
@@ -363,9 +445,11 @@ n_loop--;
 i = 0;
 stage_b_flag ^= 1;
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
     
 
@@ -391,7 +475,8 @@ __builtin_hcu_sched_barrier(0);
         }
     }
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
 #pragma unroll 
 for(int m_tile = 0; m_tile <  WARP_M / MFMA_M; m_tile++){
@@ -418,13 +503,15 @@ for(int m_tile = 0; m_tile <  WARP_M / MFMA_M; m_tile++){
     }
 }
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
 vmcnt_only_wait( 2* ( WARP_N / 32 ));
 
 i = 1;
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
     
 
@@ -452,7 +539,8 @@ __builtin_hcu_sched_barrier(0);
         }
     }
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
 #pragma unroll
 for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
@@ -480,7 +568,8 @@ for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
 }
 
     
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 stage_b_flag ^= 1;
 n_loop ++;
 
@@ -489,45 +578,19 @@ k_start_b = warp_k_id * (WARP_K / 2 ) * size_n  + kloop * (WARP_K * 2 / 2) * siz
 }
 
     n_loop--;
-    // Complete every wave's LDS reads before prefetch overwrites the A tile.
-    __syncthreads();
-    if constexpr (PREFETCH_NEXT) {
-
-        k_start = warp_k_id * (WARP_K ) + (kloop + 1) * (128);
-
-        i =0;
-
-        #pragma unroll
-        for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
-            #pragma unroll
-            for(int k_tile = 0; k_tile < WARP_K / READ_K; k_tile++){ 
-
-                    inline_buffer_load_dword_lds( A_lds,  g_input, (m_tile * (16) * WARP_K + A_index * 4 * WARP_K ) / 4 +  (0) * (WARP_M / 16) * (16) * WARP_K / 4  ,  ( k_tile * READ_K + k_start) / 4 , (g_row_A[m_tile] )/4);
-                    
-
-            }
-        }
-        
-
-        i = 1;
-
-        
-        k_start += stage_offset;
-
-        #pragma unroll
-        for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
-            #pragma unroll
-            for(int k_tile = 0; k_tile < WARP_K / READ_K; k_tile++){ 
-
-                    inline_buffer_load_dword_lds(  A_lds,  g_input, (m_tile * (16) * WARP_K + A_index * 4 * WARP_K) / 4 +  (1) * (WARP_M / 16) * (16) * WARP_K / 4  ,  ( k_tile * READ_K + k_start) / 4, (g_row_A[m_tile] )/4);
-
-            }
-        }
+    // Finish shared A reads while register-only B loads continue.
+    if constexpr (cache_a_descriptor && LDS_ONLY_REUSE) {
+        __builtin_hcu_sched_barrier(0);
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier\n\t" ::: "memory");
+        __builtin_hcu_sched_barrier(0);
+    } else {
+        __syncthreads();
     }
-    
-    
-
-    vmcnt_only_wait(  ( WARP_N / 32 ) + (2 * (WARP_M / MFMA_M) * (WARP_K / READ_K)) );
+    if constexpr (PREFETCH_NEXT) {
+        load_a((kloop + 1) * 128);
+        if constexpr (prefetch_b_next) prefetch_first_b((kloop + 1) * 128);
+    }
+    vmcnt_only_wait( (prefetch_b_next && PREFETCH_NEXT ? 2 : 0) + ( WARP_N / 32 ) + (matrix_a ? WARP_M / 64 : 2 * (WARP_M / MFMA_M) * (WARP_K / READ_K)) );
 
 if constexpr (!PREFETCH_NEXT) {
     vmcnt_wait(  ( WARP_N / 32 ) );
@@ -535,7 +598,8 @@ if constexpr (!PREFETCH_NEXT) {
 
 i = 0;
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
     
 
@@ -562,7 +626,8 @@ __builtin_hcu_sched_barrier(0);
         }
     }
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
 #pragma unroll
 for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
@@ -588,10 +653,11 @@ for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
     }
 }
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
     // Only register B operands are consumed here; LDS reuse is fenced above.
-    vmcnt_only_wait(2 * (WARP_M / MFMA_M) * (WARP_K / READ_K));
+    vmcnt_only_wait((prefetch_b_next && PREFETCH_NEXT ? 2 : 0) + (matrix_a ? WARP_M / 64 : 2 * (WARP_M / MFMA_M) * (WARP_K / READ_K)));
 
     if constexpr (!PREFETCH_NEXT) {
         vmcnt_wait(  0 );
@@ -600,7 +666,8 @@ __builtin_hcu_sched_barrier(0);
 
 i = 1;
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
     
 
@@ -630,7 +697,8 @@ __builtin_hcu_sched_barrier(0);
 
   
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
 #pragma unroll
 for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
@@ -655,9 +723,11 @@ for(int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++){
         }
     }
 }
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
-__builtin_hcu_sched_barrier(0);
+if constexpr (!(matrix_a && WARP_M == 128 && std::is_same_v<ElementAccum, bhalf_t>))
+        __builtin_hcu_sched_barrier(0);
 
     }
 else if constexpr (STAGE == 1){
@@ -689,7 +759,8 @@ template<
   int STAGES,
   int N_LOOP_NUM = 4,
   bool DIRECT_DWORDX4 = false,
-  bool PERSISTENT = false>
+  bool PERSISTENT = false,
+  bool LDS_ONLY_REUSE = false>
 __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_MASKED(
   const Element* __restrict__ input,
   const Element* __restrict__ qweight,
@@ -833,7 +904,9 @@ constexpr int store_size = WARP_M  / 4;
   auto g_weight_scale = weight_scale + weight_scale_offset;
     
   float b_scale_dwordx4[n_loop_num][8];
-  if constexpr (DIRECT_DWORDX4) {
+  constexpr bool defer_b_scale = DIRECT_DWORDX4 && !PERSISTENT &&
+                                 std::is_same_v<scalar_t, bhalf_t>;
+  auto load_b_scale = [&]() {
     #pragma unroll
     for(int n_loop=0;n_loop < n_loop_num;n_loop++){
       const int scale_base = weight_scale_offset + BLOCK_SIZE_N * n_loop +
@@ -843,6 +916,9 @@ constexpr int store_size = WARP_M  / 4;
         b_scale_dwordx4[n_loop][i] = weight_scale[scale_base + i];
       }
     }
+  };
+  if constexpr (DIRECT_DWORDX4 && !defer_b_scale) {
+    load_b_scale();
   }
 
    
@@ -855,9 +931,14 @@ constexpr int store_size = WARP_M  / 4;
       
 
       constexpr int SIZE_K = 0;
-      gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K, Element, scalar_t, N_LOOP_NUM, DIRECT_DWORDX4>
+      gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K, Element, scalar_t, N_LOOP_NUM, DIRECT_DWORDX4, LDS_ONLY_REUSE>
       (g_input, g_qweight, input_lds, qweight_lds, input_scale, g_weight_scale, size_m, valid_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, expert_id, block_in_expert);
     __builtin_hcu_sched_barrier(0);
+    if constexpr (defer_b_scale) {
+      // Keep the epilogue scales out of registers during the K loop.
+      asm volatile("" ::: "memory");
+      load_b_scale();
+    }
     
 
     
@@ -874,6 +955,18 @@ constexpr int store_size = WARP_M  / 4;
         const int tile_idx = min_tile_m * (WARP_N / mfma_n);
         #pragma unroll
         for(int reg_id =0; reg_id < 4 ; reg_id ++){
+#if defined(__gfx938__)
+          if constexpr (WARP_M == 128 && std::is_same_v<scalar_t, bhalf_t>) {
+            const float lo = static_cast<float>(C_reg[n_loop][tile_idx][reg_id]) *
+                             a_scale_value * b_scale_dwordx4[n_loop][reg_id * 2];
+            const float hi = static_cast<float>(C_reg[n_loop][tile_idx + 1][reg_id]) *
+                             a_scale_value * b_scale_dwordx4[n_loop][reg_id * 2 + 1];
+            auto pair = __builtin_hcu_cvt_pk_bf16_f32(lo, hi, false);
+            reinterpret_cast<uint32_t*>(&packed_store_value.data)[reg_id] =
+                *reinterpret_cast<uint32_t*>(&pair);
+          } else
+#endif
+          {
           #pragma unroll
           for (int pair_id = 0; pair_id < 2; pair_id++) {
             const int acc = C_reg[n_loop][tile_idx + pair_id][reg_id];
@@ -882,6 +975,7 @@ constexpr int store_size = WARP_M  / 4;
                                  b_scale_dwordx4[n_loop][reg_id * 2 + pair_id];
             packed_store_value.data[reg_id * 2 + pair_id] =
                 b32_to_b16<scalar_t>(scaled);
+          }
           }
         }
         const int n_index = BLOCK_SIZE_N * n_loop + warp_id * WARP_N + col_id * 8;
@@ -977,7 +1071,7 @@ constexpr int store_size = WARP_M  / 4;
   }
 }
 
-template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4, bool PERSISTENT = false>
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4, bool PERSISTENT = false, bool LDS_ONLY_REUSE = false>
 void launch_w4a8_hipc_masked_prefill_kernel(
     const GemmParams_w4a8<T,T_hidden>& params) {
     const int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
@@ -1012,7 +1106,7 @@ void launch_w4a8_hipc_masked_prefill_kernel(
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
 
     DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_MASKED<T_hidden,char, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
-    GROUP_N, GROUP_K, STAGES, N_LOOP_NUM, DIRECT_DWORDX4, PERSISTENT><<<gridDim, blockDim, shared_mem_size, stream>>>(
+    GROUP_N, GROUP_K, STAGES, N_LOOP_NUM, DIRECT_DWORDX4, PERSISTENT, LDS_ONLY_REUSE><<<gridDim, blockDim, shared_mem_size, stream>>>(
     params.ptr_A,
     params.ptr_B0,
     params.ptr_C,
@@ -1035,7 +1129,7 @@ namespace deepgemm {
 
 constexpr int kW4A8HipcBlockM = 64;
 
-template <int BLOCK_SIZE_M, int N_LOOP_NUM, typename scalar_t>
+template <int BLOCK_SIZE_M, int N_LOOP_NUM, typename scalar_t, bool LDS_ONLY_REUSE = false>
 void launch_w4a8_hipc_masked_persistent(
     const torch::Tensor& input,
     const torch::Tensor& b_qweight,
@@ -1069,7 +1163,7 @@ void launch_w4a8_hipc_masked_persistent(
       persistent_multiplier);
   launch_w4a8_hipc_masked_prefill_kernel<
       BLOCK_SIZE_M, 128, 64, BLOCK_SIZE_M, 32, 64, 2,
-      char, scalar_t, N_LOOP_NUM, true, true>(
+      char, scalar_t, N_LOOP_NUM, true, true, LDS_ONLY_REUSE>(
           persistent_params);
 }
 
@@ -1110,6 +1204,11 @@ void launch_w4a8_hipc_masked_prefill(
   if (mode == 1002 || mode == 1644) {
     launch_w4a8_hipc_masked_prefill_kernel<
         64, 128, 64, 64, 32, 64, 2, char, scalar_t, 4, true, false>(params);
+  } else if (mode == 2282) {
+    // A 128-row tile reuses each packed B tile across twice as many rows.
+    params.blocks_per_expert = DIVIDE(size_m, 128);
+    launch_w4a8_hipc_masked_prefill_kernel<
+        128, 128, 64, 128, 32, 64, 2, char, scalar_t, 2, true, false>(params);
   } else if (mode == 1003 || mode == 1161) {
     launch_w4a8_hipc_masked_persistent<16, 1, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
@@ -1139,6 +1238,14 @@ void launch_w4a8_hipc_masked_prefill(
         input, b_qweight, output, a_scale, b_scale, masked_m,
         experts, size_m, size_n, size_k, persistent_multiplier);
   } else if (mode == 1062 || mode == 1642) {
+    if constexpr (std::is_same_v<scalar_t, bhalf_t>) {
+      if (size_n == 6144 && size_k == 2048) {
+        launch_w4a8_hipc_masked_persistent<64, 2, scalar_t, true>(
+            input, b_qweight, output, a_scale, b_scale, masked_m,
+            experts, size_m, size_n, size_k, persistent_multiplier);
+        return;
+      }
+    }
     launch_w4a8_hipc_masked_persistent<64, 2, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
         experts, size_m, size_n, size_k, persistent_multiplier);
@@ -1192,7 +1299,7 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
           mode == 1061 || mode == 1062 ||
           mode == 1161 || mode == 1162 || mode == 1164 ||
           mode == 1321 || mode == 1322 || mode == 1324 ||
-          mode == 1641 || mode == 1642 || mode == 1644,
+          mode == 1641 || mode == 1642 || mode == 1644 || mode == 2282,
       mode, " mode error.");
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda() &&
                   a_scale.is_cuda() && b_scale.is_cuda() && masked_m.is_cuda(),
