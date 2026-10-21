@@ -9,14 +9,14 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace m_grouped_int8_gemm_nt_masked_pair32_bm128_bn256_bk64 {
+namespace m_grouped_int8_gemm_nt_masked_pair32_bm256_bn256_bk128 {
 
 using int8x8 = int8_t __attribute__((ext_vector_type(8)));
 using int32x4 = int32_t __attribute__((ext_vector_type(4)));
 using uint32x4 = uint32_t __attribute__((ext_vector_type(4)));
 using bf16x8 = uint16_t __attribute__((ext_vector_type(8)));
 
-constexpr int kBlockM = 128;
+constexpr int kBlockM = 256;
 constexpr int kBlockN = 256;
 constexpr int kBlockK = 128;
 constexpr int kProducerWaves = 0;
@@ -26,10 +26,11 @@ constexpr int kWaveSize = 64;
 constexpr int kThreads = (kProducerWaves + kConsumerWaves) * kWaveSize;
 constexpr int kProducerRows = kBlockM / kALoaderWaves;
 constexpr int kMSubtiles = kBlockM / 16;
+constexpr int kMWindowSubtiles = 8;
 constexpr int kAStageBytes = kBlockM * kBlockK;
 constexpr int kASlabBytes = kProducerRows * kBlockK;
 constexpr int kSharedBytes = 2 * kAStageBytes;
-static_assert(kBlockM == 128);
+static_assert(kBlockM == 256);
 
 static_assert(kALoaderWaves <= kConsumerWaves);
 static_assert(kSharedBytes <= 65536);
@@ -113,7 +114,7 @@ __device__ __forceinline__ void load_a_stage(
 
 template <int StageOffset>
 __device__ __forceinline__ void read_a_half(
-    uint32_t base, Int8Fragment (&fragments)[kMSubtiles]) {
+    uint32_t base, Int8Fragment (&fragments)[kMWindowSubtiles]) {
   asm volatile(
       "ds_read_b128 %0, %8 offset:%c9\n\t"
       "ds_read_b128 %1, %8 offset:%c10\n\t"
@@ -155,10 +156,10 @@ __device__ __forceinline__ void load_b_packet(
   }
 }
 
-template <int Begin = 0, int End = kMSubtiles>
+template <int Begin, int End, int WindowBegin = 0>
 __device__ __forceinline__ void accumulate_half(
     int32x4 (&accumulators)[kMSubtiles][2],
-    const Int8Fragment (&a_fragments)[kMSubtiles],
+    const Int8Fragment (&a_fragments)[kMWindowSubtiles],
     const BPacket& packet, int half, int valid_rows) {
   asm volatile("" : "+s"(valid_rows) : : "memory");
 #pragma unroll
@@ -171,10 +172,10 @@ __device__ __forceinline__ void accumulate_half(
       for (int pair = 0; pair < 2; ++pair) {
         const Int8Fragment& weight = packet.fragment[half * 2 + pair];
         accumulators[subtile][pair] = __builtin_hcu_mmac_i32_16x16x32_i8(
-            a_fragments[subtile].i8[0], weight.i8[0],
+            a_fragments[subtile - WindowBegin].i8[0], weight.i8[0],
             accumulators[subtile][pair]);
         accumulators[subtile][pair] = __builtin_hcu_mmac_i32_16x16x32_i8(
-            a_fragments[subtile].i8[1], weight.i8[1],
+            a_fragments[subtile - WindowBegin].i8[1], weight.i8[1],
             accumulators[subtile][pair]);
       }
     }
@@ -199,7 +200,7 @@ __device__ __forceinline__ void consumer_body(
   const int stage_count = params.size_k / kBlockK;
   const int valid_rows = min(kBlockM, valid_m - row_base);
   int32x4 accumulators[kMSubtiles][2] = {};
-  Int8Fragment a_fragments[kMSubtiles];
+  Int8Fragment a_fragments[kMWindowSubtiles];
   BPacket b_packets[2];
   const uint32x4 weight_resource = buffer_resource(
       params.weights + static_cast<int64_t>(expert) * params.size_n * params.size_k,
@@ -235,6 +236,11 @@ __device__ __forceinline__ void consumer_body(
     accumulate_half<0, 4>(accumulators, a_fragments, b_packets[Current], 0, valid_rows);
     wait_lds();
     accumulate_half<4, 8>(accumulators, a_fragments, b_packets[Current], 0, valid_rows);
+    read_a_half<Current * kAStageBytes>(a_base_first + 128 * kBlockK, a_fragments);
+    wait_lds_pending<4>();
+    accumulate_half<8, 12, 8>(accumulators, a_fragments, b_packets[Current], 0, valid_rows);
+    wait_lds();
+    accumulate_half<12, 16, 8>(accumulators, a_fragments, b_packets[Current], 0, valid_rows);
     read_a_half<Current * kAStageBytes>(a_base_second, a_fragments);
     if (stage_id + 1 < stage_count) {
       load_b_packet(b_packets[Next], weight_resource, stage_id + 1,
@@ -244,6 +250,11 @@ __device__ __forceinline__ void consumer_body(
     accumulate_half<0, 4>(accumulators, a_fragments, b_packets[Current], 1, valid_rows);
     wait_lds();
     accumulate_half<4, 8>(accumulators, a_fragments, b_packets[Current], 1, valid_rows);
+    read_a_half<Current * kAStageBytes>(a_base_second + 128 * kBlockK, a_fragments);
+    wait_lds_pending<4>();
+    accumulate_half<8, 12, 8>(accumulators, a_fragments, b_packets[Current], 1, valid_rows);
+    wait_lds();
+    accumulate_half<12, 16, 8>(accumulators, a_fragments, b_packets[Current], 1, valid_rows);
     wait_global();
     block_barrier();
   };
@@ -302,7 +313,7 @@ __device__ __forceinline__ void consumer_body(
 }
 
 __global__ __launch_bounds__(kThreads, 1)
-void w8a8_int8_masked_cooperative_bm128_persistent(Params params) {
+void w8a8_int8_masked_cooperative_bm256_persistent(Params params) {
   extern __shared__ int8_t shared[];
   const int wave_id = __builtin_amdgcn_readfirstlane(threadIdx.x / kWaveSize);
   const int lane_id = threadIdx.x & (kWaveSize - 1);
@@ -346,11 +357,11 @@ pybind11::dict resources() {
   hipFuncAttributes attributes{};
   C10_HIP_CHECK(hipFuncGetAttributes(
       &attributes,
-      reinterpret_cast<const void*>(w8a8_int8_masked_cooperative_bm128_persistent)));
+      reinterpret_cast<const void*>(w8a8_int8_masked_cooperative_bm256_persistent)));
   int resident_blocks = 0;
   C10_HIP_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor(
       &resident_blocks,
-      w8a8_int8_masked_cooperative_bm128_persistent,
+      w8a8_int8_masked_cooperative_bm256_persistent,
       kThreads, kSharedBytes));
   pybind11::dict result;
   result["arch"] = properties.gcnArchName;
@@ -377,7 +388,7 @@ pybind11::dict resources() {
 void launch(torch::Tensor inputs, torch::Tensor packed_b,
             torch::Tensor a_scale, torch::Tensor b_scale,
             torch::Tensor masked_m, torch::Tensor output,
-            int64_t blocks_per_cu = 2, int64_t grid_blocks = 0) {
+            int64_t blocks_per_cu = 1, int64_t grid_blocks = 0) {
   TORCH_CHECK(inputs.is_cuda(), "inputs must be inputs HIP tensor");
   const c10::hip::HIPGuardMasqueradingAsCUDA guard(inputs.device());
   for (const auto& tensor : {inputs, packed_b, a_scale, b_scale, masked_m, output}) {
@@ -396,7 +407,7 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
   TORCH_CHECK(b_scale.dim() == 2 || (b_scale.dim() == 3 && b_scale.size(-1) == 1), "b_scale must be [E,N] or [E,N,1]");
   TORCH_CHECK(output.dim() == 3, "output must be [E,M,N]");
   TORCH_CHECK(masked_m.dim() == 1, "masked_m must be [E]");
-  const int64_t experts = inputs.size(0);
+  const int64_t experts = inputs.size(0); 
   const int64_t size_m = inputs.size(1);
   const int64_t size_k = inputs.size(2);
   const int64_t size_n = output.size(2);
@@ -421,10 +432,8 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
   C10_HIP_CHECK(hipGetDevice(&device));
   hipDeviceProp_t properties{};
   C10_HIP_CHECK(hipGetDeviceProperties(&properties, device));
-  TORCH_CHECK(std::string(properties.gcnArchName).find("gfx936") == 0,
-              "this cooperative kernel is compiled for gfx936");
   if (blocks_per_cu == 0) {
-    blocks_per_cu = 2;
+    blocks_per_cu = 1;
   }
   TORCH_CHECK(blocks_per_cu > 0 &&
                   blocks_per_cu <= INT_MAX / properties.multiProcessorCount,
@@ -445,10 +454,8 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
   const dim3 grid(grid_blocks);
   const dim3 block(kThreads);
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
-  hipLaunchKernelGGL(w8a8_int8_masked_cooperative_bm128_persistent,
+  hipLaunchKernelGGL(w8a8_int8_masked_cooperative_bm256_persistent,
                      grid, block, kSharedBytes, stream, params);
-  C10_HIP_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-
-
-}  // namespace m_grouped_int8_gemm_nt_masked_pair32_bm128_bn256_bk64
+}  // namespace m_grouped_int8_gemm_nt_masked_pair32_bm256_bn128_bk64
