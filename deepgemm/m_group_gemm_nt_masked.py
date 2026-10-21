@@ -275,9 +275,9 @@ def m_grouped_i8_gemm_nt_masked(
     if arch == "gfx936":
         shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
         if shuffle_unique == 0:
-            # return m_grouped_int8_gemm_nt_masked_pair32(
-            #     a, b, d, masked_m, expected_m_per_group, config
-            # )
+            return m_grouped_int8_gemm_nt_masked_pair32(
+                a, b, d, masked_m, expected_m_per_group, config
+            )
             return _i8_masked_layout_asm_impl(
                 a, b, d, masked_m, expected_m_per_group, config
             )

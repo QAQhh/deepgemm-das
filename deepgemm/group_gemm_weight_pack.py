@@ -523,7 +523,7 @@ def marlin_i8_masked_weight(
     if arch == "gfx936":
         if shuffle_unique == 1:
             return pack_i8_weight_gfx936_w6(weight)
-        # return pack_i8_weight_pair32(weight)
+        return pack_i8_weight_pair32(weight)
         return pack_i8_weight_gfx936_asm(weight)
     if arch == "gfx92a":
         return pack_i8_weight_gfx936_w6(weight)
