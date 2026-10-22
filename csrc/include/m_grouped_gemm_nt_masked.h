@@ -2,6 +2,8 @@
 
 #include <torch/extension.h>
 
+#include <tuple>
+
 namespace deepgemm {
 
 torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked(
@@ -13,7 +15,7 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked(
     torch::Tensor masked_m, 
     int expected_m_per_group, 
     int mode);
-torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
+std::tuple<int64_t, int64_t> m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
     torch::Tensor input,
     torch::Tensor b_qweight,
     torch::Tensor output,
@@ -22,7 +24,9 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
     torch::Tensor masked_m,
     int expected_m_per_group,
     int mode,
-    int persistent_multiplier = 0);
+    int persistent_multiplier = 0,
+    bool enable_overlap = false,
+    const c10::optional<torch::Tensor>& signal = c10::nullopt);
 torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
     torch::Tensor input, 
     torch::Tensor b_qweight, 

@@ -6,6 +6,9 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <hip/hip_hcc.h>
 #include <cstdlib>
+#include <numeric>
+#include <tuple>
+#include <utility>
 #include <type_traits>
 #include <vector>
 
@@ -42,7 +45,9 @@ struct GemmParams_w4a8 {
                uint32_t stride_bsn, 
                uint32_t stride_bsk,
                uint32_t blocks_per_expert,
-               int persistent_multiplier = 0
+               int persistent_multiplier = 0,
+               bool enable_overlap = false,
+               int32_t* signal = nullptr
             )
         : ptr_A(ptr_A),
           ptr_B0(ptr_B0),
@@ -60,7 +65,9 @@ struct GemmParams_w4a8 {
           stride_bsn(stride_bsn),
           stride_bsk(stride_bsk),
           blocks_per_expert(blocks_per_expert),
-          persistent_multiplier(persistent_multiplier)
+          persistent_multiplier(persistent_multiplier),
+          enable_overlap(enable_overlap),
+          signal(signal)
          {}
 
     const T* ptr_A;
@@ -80,6 +87,8 @@ struct GemmParams_w4a8 {
     uint32_t stride_bsk;
     uint32_t blocks_per_expert;
     int persistent_multiplier;
+    bool enable_overlap;
+    int32_t* signal;
 };
 
 template<bool Is_store_A, 
@@ -777,7 +786,9 @@ __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_
   uint32_t stride_bsn, 
   uint32_t stride_bsk,
   uint32_t experts,
-  uint32_t blocks_per_expert
+  uint32_t blocks_per_expert,
+  bool enable_overlap,
+  int32_t* signal
 ) {
 
   int bidy = 0;
@@ -790,6 +801,10 @@ __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_
   int scan_expert = 0;
   int scan_last_expert_end = 0;
   bool static_done = false;
+  // signal 槽位按 64 行粒度组织（E * ceil(M/64)）；block_m<64 时
+  // 一个槽位聚合 64/block_m 个 m tile 的完成计数。
+  const int m_bands_per_expert = DIVIDE(size_m, 64);
+  constexpr int kTilesPerBand = 64 / BLOCK_SIZE_M;
 
   while (true) {
     if constexpr (PERSISTENT) {
@@ -1068,6 +1083,28 @@ constexpr int store_size = WARP_M  / 4;
         }
       }
     }
+
+    if (enable_overlap) {
+      vmcnt_only_wait(0);
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        constexpr int kNLoopBlockN = BLOCK_SIZE_N * N_LOOP_NUM;
+        int* slot = signal + expert_id * m_bands_per_expert
+                            + block_in_expert / kTilesPerBand;
+        // 该 64 行带内实际存在的 tile 数：除末带外恒为 kTilesPerBand。
+        const int expert_tiles = DIVIDE(valid_m, BLOCK_SIZE_M);
+        const int band_id = block_in_expert / kTilesPerBand;
+        const int band_tiles = (expert_tiles - band_id * kTilesPerBand) < kTilesPerBand
+                                   ? (expert_tiles - band_id * kTilesPerBand)
+                                   : kTilesPerBand;
+        const int old = atomicAdd(slot, 1);
+        if (old + 1 == band_tiles * DIVIDE(size_n, kNLoopBlockN)) {
+          // 末带不满 64 行（valid_m 非 64 倍数）时补齐差额，使每个活跃槽位
+          // 的终值统一为 (64/block_m) * ceil_div(N, block_n)。
+          atomicAdd(slot, (kTilesPerBand - band_tiles) * DIVIDE(size_n, kNLoopBlockN));
+        }
+      }
+    }
   }
 }
 
@@ -1122,7 +1159,9 @@ void launch_w4a8_hipc_masked_prefill_kernel(
     params.stride_bsn,
     params.stride_bsk,
     params.experts,
-    params.blocks_per_expert);
+    params.blocks_per_expert,
+    params.enable_overlap,
+    params.signal);
 }
 
 namespace deepgemm {
@@ -1141,7 +1180,9 @@ void launch_w4a8_hipc_masked_persistent(
     int size_m,
     int size_n,
     int size_k,
-    int persistent_multiplier) {
+    int persistent_multiplier,
+    bool enable_overlap,
+    int32_t* signal) {
   const int persistent_blocks_per_expert = DIVIDE(size_m, BLOCK_SIZE_M);
   GemmParams_w4a8<char, scalar_t> persistent_params(
       reinterpret_cast<const char*>(input.data_ptr<int8_t>()),
@@ -1160,7 +1201,9 @@ void launch_w4a8_hipc_masked_persistent(
       b_scale.stride(1),
       b_scale.stride(2),
       persistent_blocks_per_expert,
-      persistent_multiplier);
+      persistent_multiplier,
+      enable_overlap,
+      signal);
   launch_w4a8_hipc_masked_prefill_kernel<
       BLOCK_SIZE_M, 128, 64, BLOCK_SIZE_M, 32, 64, 2,
       char, scalar_t, N_LOOP_NUM, true, true, LDS_ONLY_REUSE>(
@@ -1168,7 +1211,7 @@ void launch_w4a8_hipc_masked_persistent(
 }
 
 template <typename scalar_t>
-void launch_w4a8_hipc_masked_prefill(
+std::pair<int, int> launch_w4a8_hipc_masked_prefill(
     const torch::Tensor& input,
     const torch::Tensor& b_qweight,
     torch::Tensor& output,
@@ -1177,7 +1220,9 @@ void launch_w4a8_hipc_masked_prefill(
     const torch::Tensor& masked_m,
     int direct_blocks_per_expert,
     int mode,
-    int persistent_multiplier) {
+    int persistent_multiplier,
+    bool enable_overlap,
+    int32_t* signal) {
   const int experts = input.size(0);
   const int size_m = input.size(1);
   const int size_k = input.size(2);
@@ -1199,62 +1244,85 @@ void launch_w4a8_hipc_masked_prefill(
       b_scale.stride(0),
       b_scale.stride(1),
       b_scale.stride(2),
-      direct_blocks_per_expert);
+      direct_blocks_per_expert,
+      0,
+      enable_overlap,
+      signal);
 
+  // 如果block_m小于64
+  // 返回{64, (64/block_m) * (size_n / (block_n * n_loop_num))}
+  // 每次完成一个`(block_m, block_n×nloop)` tile 的写回显存时，
+  // 对signal[e*ceil_div(M/64)+m64]原子加一
+  // valid_m 不满 64 行时（末带实际 tile 数少于 64/block_m），内核在末带
+  // 数据写完时补齐差额
+  // 如果block_m大于等于64
+  // 返回{block_m, size_n / (block_n * n_loop_num)}
+  // 每次完成一个`(block_m, block_n×nloop)` tile 的写回显存时，
+  // 对signal[e*ceil_div(M/block_m)+m]原子加一
   if (mode == 1002 || mode == 1644) {
     launch_w4a8_hipc_masked_prefill_kernel<
         64, 128, 64, 64, 32, 64, 2, char, scalar_t, 4, true, false>(params);
+    return {64, DIVIDE(size_n, 128 * 4)};
   } else if (mode == 2282) {
     // A 128-row tile reuses each packed B tile across twice as many rows.
     params.blocks_per_expert = DIVIDE(size_m, 128);
     launch_w4a8_hipc_masked_prefill_kernel<
         128, 128, 64, 128, 32, 64, 2, char, scalar_t, 2, true, false>(params);
+    return {64, DIVIDE(size_n, 128 * 2)};
   } else if (mode == 1003 || mode == 1161) {
     launch_w4a8_hipc_masked_persistent<16, 1, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k, persistent_multiplier);
+        experts, size_m, size_n, size_k, persistent_multiplier,
+        enable_overlap, signal);
+    return {64, 4 * DIVIDE(size_n, 128 * 1)};
   } else if (mode == 1016 || mode == 1162) {
     launch_w4a8_hipc_masked_persistent<16, 2, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k, persistent_multiplier);
+        experts, size_m, size_n, size_k, persistent_multiplier,
+        enable_overlap, signal);
+    return {64, 4 * DIVIDE(size_n, 128 * 2)};
   } else if (mode == 1017 || mode == 1164) {
     launch_w4a8_hipc_masked_persistent<16, 4, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k, persistent_multiplier);
+        experts, size_m, size_n, size_k, persistent_multiplier,
+        enable_overlap, signal);
+    return {64, 4 * DIVIDE(size_n, 128 * 4)};
   } else if (mode == 1031 || mode == 1321) {
     launch_w4a8_hipc_masked_persistent<32, 1, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k, persistent_multiplier);
+        experts, size_m, size_n, size_k, persistent_multiplier,
+        enable_overlap, signal);
+    return {64, 2 * DIVIDE(size_n, 128 * 1)};
   } else if (mode == 1032 || mode == 1322) {
     launch_w4a8_hipc_masked_persistent<32, 2, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k, persistent_multiplier);
+        experts, size_m, size_n, size_k, persistent_multiplier,
+        enable_overlap, signal);
+    return {64, 2 * DIVIDE(size_n, 128 * 2)};
   } else if (mode == 1034 || mode == 1324) {
     launch_w4a8_hipc_masked_persistent<32, 4, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k, persistent_multiplier);
+        experts, size_m, size_n, size_k, persistent_multiplier,
+        enable_overlap, signal);
+    return {64, 2 * DIVIDE(size_n, 128 * 4)};
   } else if (mode == 1061 || mode == 1641) {
     launch_w4a8_hipc_masked_persistent<64, 1, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k, persistent_multiplier);
+        experts, size_m, size_n, size_k, persistent_multiplier,
+        enable_overlap, signal);
+    return {64, DIVIDE(size_n, 128 * 1)};
   } else if (mode == 1062 || mode == 1642) {
-    if constexpr (std::is_same_v<scalar_t, bhalf_t>) {
-      if (size_n == 6144 && size_k == 2048) {
-        launch_w4a8_hipc_masked_persistent<64, 2, scalar_t, true>(
-            input, b_qweight, output, a_scale, b_scale, masked_m,
-            experts, size_m, size_n, size_k, persistent_multiplier);
-        return;
-      }
-    }
     launch_w4a8_hipc_masked_persistent<64, 2, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        experts, size_m, size_n, size_k, persistent_multiplier);
+        experts, size_m, size_n, size_k, persistent_multiplier,
+        enable_overlap, signal);
+    return {64, DIVIDE(size_n, 128 * 2)};
   } else {
     TORCH_CHECK(false, mode, " mode error.");
   }
 }
 
-void launch_m_grouped_w4a8_hipc_masked_fastpath(
+std::pair<int, int> launch_m_grouped_w4a8_hipc_masked_fastpath(
     torch::Tensor input,
     torch::Tensor b_qweight,
     torch::Tensor output,
@@ -1262,25 +1330,29 @@ void launch_m_grouped_w4a8_hipc_masked_fastpath(
     torch::Tensor b_scale,
     torch::Tensor masked_m,
     int mode,
-    int persistent_multiplier) {
+    int persistent_multiplier,
+    bool enable_overlap,
+    int32_t* signal) {
   const int size_m = input.size(1);
   const int blocks_per_expert = DIVIDE(size_m, kW4A8HipcBlockM);
 
+  std::pair<int, int> batch_m_and_done_threshold;
   if (output.scalar_type() == at::ScalarType::BFloat16) {
-    launch_w4a8_hipc_masked_prefill<bhalf_t>(
+    batch_m_and_done_threshold = launch_w4a8_hipc_masked_prefill<bhalf_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        blocks_per_expert, mode, persistent_multiplier);
+        blocks_per_expert, mode, persistent_multiplier, enable_overlap, signal);
   } else if (output.scalar_type() == at::ScalarType::Half) {
-    launch_w4a8_hipc_masked_prefill<half_t>(
+    batch_m_and_done_threshold = launch_w4a8_hipc_masked_prefill<half_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
-        blocks_per_expert, mode, persistent_multiplier);
+        blocks_per_expert, mode, persistent_multiplier, enable_overlap, signal);
   } else {
     TORCH_CHECK(false, "HIPC W4A8 fastpath supports fp16/bf16 output only");
   }
   DG_HIP_CHECK(hipGetLastError());
+  return batch_m_and_done_threshold;
 }
 
-torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
+std::tuple<int64_t, int64_t> m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
   torch::Tensor input,
   torch::Tensor b_qweight,
   torch::Tensor output,
@@ -1289,7 +1361,9 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
   torch::Tensor masked_m,
   int expected_m_per_group,
   int mode,
-  int persistent_multiplier) {
+  int persistent_multiplier,
+  bool enable_overlap,
+  const c10::optional<torch::Tensor>& signal) {
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
 
@@ -1301,6 +1375,21 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
           mode == 1321 || mode == 1322 || mode == 1324 ||
           mode == 1641 || mode == 1642 || mode == 1644 || mode == 2282,
       mode, " mode error.");
+
+  int32_t* signal_ptr = nullptr;
+  if (enable_overlap) {
+    // signal 槽位按 64 行粒度组织：signal[e * ceil(M/64) + m64]。
+    // block_m<64 的内核将 64/block_m 个 m tile 聚合进同一槽位，
+    // 槽位终值统一为 (64/block_m) * ceil_div(N, block_n)。
+    TORCH_CHECK(signal.has_value() && signal->defined() && signal->is_cuda() &&
+                    signal->scalar_type() == at::kInt && signal->is_contiguous(),
+                "signal must be a contiguous CUDA int32 tensor");
+    TORCH_CHECK(signal->numel() >=
+                    static_cast<int64_t>(input.size(0)) *
+                        ((input.size(1) + 63) / 64),
+                "signal must have at least E * ceil(M/64) elements");
+    signal_ptr = signal->data_ptr<int32_t>();
+  }
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda() &&
                   a_scale.is_cuda() && b_scale.is_cuda() && masked_m.is_cuda(),
               "m_grouped_marlin_w4a8_gemm_nt_masked_hipc expects CUDA tensors");
@@ -1331,11 +1420,13 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
                   a_scale.is_contiguous() && b_scale.is_contiguous() && masked_m.is_contiguous(),
               "all tensors must be contiguous");
 
-  launch_m_grouped_w4a8_hipc_masked_fastpath(
+  const auto batch_m_and_done_threshold = launch_m_grouped_w4a8_hipc_masked_fastpath(
       input, b_qweight, output, a_scale, b_scale, masked_m,
-      mode, persistent_multiplier);
+      mode, persistent_multiplier, enable_overlap, signal_ptr);
   DG_HIP_CHECK(hipGetLastError());
-  return output;
+  return std::make_tuple(
+      batch_m_and_done_threshold.first,
+      batch_m_and_done_threshold.second);
 }
 
 
