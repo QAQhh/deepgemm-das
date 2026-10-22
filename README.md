@@ -5,87 +5,40 @@ DeepGEMM是一个专为简洁高效的通用矩阵相乘（GEMM）而设计的�
 ## 安装
 环境依赖：
     pytorch2.0以上
-    dtk24.04\dtk25.04\dtk26.04 
-
+    dtk24.04\dtk25.04\dtk26.04 \dtk26.10
 
 安装脚本：
+
+```python
     python3 setup.py bdist_wheel
+```
 
 ## 算子介绍
 ### 核心算子
 
 说明：下表列出推荐使用的 Python 对外接口。`deepgemm.op.*` 中保留了部分底层接口，主要用于兼容、ASM/HIP 路径对比和内部调试；框架侧集成建议优先调用下表接口。
 
-INT8/FP8 group GEMM 的权重布局按算子路径区分：masked marlin 路径使用 marlin/marlin2 layout；contiguous 和 low-latency 路径推荐使用 W6 packed layout。
+#### Groupd GEMM算子
 
-<table>
-    <th>算子接口</th><th>算子介绍</th><th>架构路径</th>
-    <tr>
-        <td>m_grouped_w4a8_gemm_nt_masked</td>
-        <td>input 为 int8，weight 为 int4，输出 bf16，masked group GEMM，weight 使用 marlin/marlin2 layout</td>
-        <td>gfx936 / gfx938</td>
-    </tr>
-    <tr>
-        <td>m_grouped_w4a8_gemm_nt_masked_hipc</td>
-        <td>input 为 int8，weight 为 int4，输出 bf16，masked group GEMM，weight 需要先使用 pack_w4a8_moe_hipc_weight 转成 HIPC 专用 layout</td>
-        <td>gfx936 / gfx938 HIPC 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_w8a8_gemm_nt_masked</td>
-        <td>input 为 int8，weight 为 int8，输出 bf16，masked group GEMM，weight 使用 marlin layout</td>
-        <td>gfx938 marlin 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_w8a8_gemm_nt_masked_gfx936</td>
-        <td>input 为 int8，weight 为 int8，输出 bf16，masked group GEMM，weight 使用 W6 packed layout，由 pack_w8a8_gfx936_weight_to_w6 生成</td>
-        <td>gfx936 HIPC 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_bf16_gemm_nt_masked</td>
-        <td>input 为 bf16，weight 为 bf16，输出 bf16，masked group GEMM，不涉及量化权重重排</td>
-        <td>gfx936 / gfx938</td>
-    </tr>
-    <tr>
-        <td>m_grouped_fp8_gemm_nt_masked_ll</td>
-        <td>input 为 fp8，weight 为 fp8，输出 bf16，low-latency masked group GEMM，weight 使用 W6 packed layout</td>
-        <td>gfx938 low-latency 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_fp8_gemm_nt_masked_ll_tensor_wise</td>
-        <td>FP8 low-latency masked group GEMM，tensor-wise scale 版本，weight 使用 W6 packed layout</td>
-        <td>gfx938 low-latency 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_i8_gemm_nt_contiguous</td>
-        <td>input 为 int8，weight 为 int8，输出 bf16，contiguous group GEMM；weight 使用 pack_i8_contiguous_weight 预处理，shuffle_unique=1 默认走 shuffle-unique/HIPC 路径，shuffle_unique=0 在 gfx936/gfx92a 上走 ASM 路径；gfx938 不区分 0/1</td>
-        <td>gfx936 / gfx92a / gfx938 contiguous 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_w4a8_gemm_nt_contiguous_hipc</td>
-        <td>input 为 int8，weight 为 int4，输出 bf16/fp16，contiguous group GEMM；weight 需要先使用 pack_w4a8_moe_hipc_weight 转成 HIPC 专用 layout，m_indices 使用 -1 标记 padding 行</td>
-        <td>gfx936 / gfx938 HIPC contiguous 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_fp8_gemm_nt_contiguous</td>
-        <td>input 为 fp8，weight 为 fp8，输出 bf16，contiguous group GEMM，weight 使用 W6 packed layout</td>
-        <td>gfx938 contiguous 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_fp8_gemm_nt_contiguous_tensor_wise</td>
-        <td>FP8 contiguous group GEMM，tensor-wise scale 版本，weight 使用 W6 packed layout</td>
-        <td>gfx938 contiguous 路径</td>
-    </tr>
-    <tr>
-        <td>fp8_gemm</td>
-        <td>普通 FP8 GEMM，NT layout，输出 bf16</td>
-        <td>gfx938 hipBLASLt 路径</td>
-    </tr>
-    <tr>
-        <td>einsum / fp8_einsum</td>
-        <td>常用 einsum 表达式封装；BF16 走 einsum/bmm 路径，FP8 走 fp8_gemm 路径</td>
-        <td>gfx938 路径</td>
-    </tr>
-</table>
+| 算子接口                                 | 权重重排函数接口               | 算子介绍                                                     | 架构支持             |
+| ---------------------------------------- | ------------------------------ | ------------------------------------------------------------ | -------------------- |
+| `m_grouped_w4a8_gemm_nt_contiguous_hipc` | `pack_w4a8_moe_hipc_weight`    | input 为 int8，weight 为 int4，output 为 bf16/fp16，详见[API文档](./doc/deepgemm API 接口文档.md##m_grouped_w4a8_gemm_nt_contiguous_hipc) | gfx936/gfx938/gfx92a |
+| `m_grouped_w4a8_gemm_nt_masked_hipc`     | `pack_w4a8_moe_hipc_weight`    | input 为 int8，weight 为 int4，output 为 bf16/fp16，详见[API文档](./doc/deepgemm API 接口文档.md##m_grouped_w4a8_gemm_nt_masked_hipc) | gfx936/gfx938/gfx92a |
+| `m_grouped_i8_gemm_nt_contiguous`        | `marlin_i8_contiguous_weight`  | input 为 int8，weight 为 int4，output 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_i8_gemm_nt_contiguous`) | gfx936/gfx938/gfx92a |
+| `m_grouped_i8_gemm_nt_masked`            | `marlin_i8_masked_weight`      | input 为 int8，weight 为 int4，output 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_i8_gemm_nt_masked`) | gfx936/gfx938/gfx92a |
+| `m_grouped_fp8_gemm_nt_contiguous`       | `marlin_fp8_contiguous_weight` | input 为 int8，weight 为 int4，output 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_fp8_gemm_nt_contiguous`) | gfx938/gfx92a        |
+| `m_grouped_fp8_gemm_nt_masked`           | `marlin_fp8_masked_weight`     | input 为 fp8，weight 为 fp8，output 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_fp8_gemm_nt_masked`) | gfx938/gfx92a        |
+| `m_grouped_bf16_gemm_nt_contiguous`      | `pack_bf16_contiguous_weight`  | input 为 bf16，weight 为 bf16，output 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_bf16_gemm_nt_contiguous`) | gfx936/gfx938/gfx92a |
+| `m_grouped_bf16_gemm_nt_masked`          | `pack_bf16_masked_weight`      | input 为 bf16，weight 为 bf16，ouput 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_bf16_gemm_nt_masked`) | gfx936/gfx938/gfx92a |
+
+#### 非Grouped GEMM算子
+
+| 算子接口            | 算子描述                            |        |
+| ------------------- | ----------------------------------- | ------ |
+| fp8_gemm            | 普通 FP8 GEMM，NT layout，输出 bf16 | gfx938 |
+| einsum / fp8_einsum | 常用 einsum 表达式封装；            | gfx938 |
+
+
 
 历史底层接口说明：`deepgemm.op.*` 下部分旧接口仍保留，例如旧的 contiguous ASM 对比路径。这些接口可能使用不同的权重 layout，主要服务于历史兼容和测试验证；不建议框架侧直接依赖。
 
