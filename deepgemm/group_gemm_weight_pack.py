@@ -576,13 +576,6 @@ def marlin_fp8_contiguous_weight(
        return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
     raise RuntimeError(f"marlin_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx92a/gfx938/gfx946")
 
-
-pack_i8_contiguous_weight = marlin_i8_contiguous_weight
-pack_i8_masked_weight = marlin_i8_masked_weight
-pack_fp8_contiguous_weight = marlin_fp8_contiguous_weight
-pack_fp8_masked_weight = marlin_fp8_masked_weight
-
-
 pack_w8a8_gfx936_weight_to_w6 = pack_i8_weight_gfx936_w6
 pack_int8_weight_enk_to_w6_gfx936_pack_permute = pack_i8_weight_gfx936_w6
 
@@ -763,3 +756,11 @@ def pack_w4a8_moe_hipc_weight(packed_k_contiguous: torch.Tensor) -> torch.Tensor
     is rewritten to the HIPC N32 layout consumed by the kernel.
     """
     return pack_w4a8_moe_hipc_weight_inplace(packed_k_contiguous)
+
+
+pack_i8_contiguous_weight = marlin_i8_contiguous_weight
+pack_i8_masked_weight = marlin_i8_masked_weight
+pack_fp8_contiguous_weight = marlin_fp8_contiguous_weight
+pack_fp8_masked_weight = marlin_fp8_masked_weight
+pack_w4a8_contiguous_weight = pack_w4a8_moe_hipc_weight
+pack_w4a8_masked_weight = pack_w4a8_moe_hipc_weight

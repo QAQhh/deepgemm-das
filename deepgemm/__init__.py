@@ -45,6 +45,12 @@ from .group_gemm_weight_pack import (
     pack_w4a8_moe_hipc_weight_inplace,
     view_w4a8_moe_hipc_weight_n32_layout,
     pack_bf16_masked_weight,
+    pack_w4a8_contiguous_weight,
+    pack_w4a8_masked_weight,
+    pack_i8_contiguous_weight,
+    pack_i8_masked_weight,
+    pack_fp8_contiguous_weight,
+    pack_fp8_masked_weight,
 )
 from .moe_marlin_prefill import (
     assert_moe_prefill_down_fp8_shapes,

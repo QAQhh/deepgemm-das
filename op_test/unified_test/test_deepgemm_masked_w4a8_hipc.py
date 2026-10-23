@@ -74,7 +74,6 @@ def run_case(name, experts, size_m, size_n, size_k, active_m, seed):
     kernel_w_scale = w_scale / 16.0
     m_grouped_w4a8_gemm_nt_masked_hipc(
         (q_a, a_scale),
-        (packed_weight, k_w_scale),
         (packed_weight, kernel_w_scale),
         output,
         masked_m,
