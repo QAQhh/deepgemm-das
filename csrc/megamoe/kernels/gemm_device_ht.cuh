@@ -776,7 +776,8 @@ __device__ void gemm_ht_tile_bm128_bk64(
 template <int32_t N, int K,
           int BLOCK_M = 128, int BLOCK_N = 256, int BLOCK_K = 64,
           int NUM_WARPS = 8, bool kIsInt8 = false,
-          bool kAllWaveBarrier = false, int kAStagesArg = 3>
+          bool kAllWaveBarrier = false, int kAStagesArg = 3,
+          int kNumProducerWarps = 0>
 __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -844,6 +845,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // half-iteration that just elapsed (0 or 2 per k-tile); the
     // allowance keeps exactly that half's loads (A + B fragments) in
     // flight.
+    constexpr int kProdWarpsS = kNumProducerWarps;
     auto stage_sync = [&](int n_a_issued) {
         const int my_wid = (threadIdx.x - math_warp_offset) / kWarpSize;
         const bool full_a =
@@ -851,10 +853,15 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             (kALoadsPerWarp == 1 ||
              my_wid * kMmacRows + NUM_WARPS * kMmacRows < BLOCK_M);
         if constexpr (kAllWaveBarrier) {
-            if (full_a && n_a_issued)
-                wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kNFragments>();
-            else
+            if constexpr (kProdWarpsS > 0) {
+                // Producers own the A matrix_loads; consumers only carry B
+                // buffer_loads across the stage barrier.
                 wait_vmcnt_all_barrier_ht<kNFragments>();
+            } else if (full_a && n_a_issued) {
+                wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kNFragments>();
+            } else {
+                wait_vmcnt_all_barrier_ht<kNFragments>();
+            }
         } else {
             if (full_a && n_a_issued)
                 wait_vmcnt_subset_barrier_ht<kALoadsPerWarp + kNFragments>(
@@ -891,6 +898,98 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // A LDS addresses
     constexpr int kNumALoadsPerWarp = (kMSubtiles + NUM_WARPS - 1) / NUM_WARPS;
     const int a_lds_base_addr = static_cast<int>(reinterpret_cast<size_t>(a_lds));
+
+    // ------------------------------------------------------------------
+    // Warp-specialized producer path (wasp-style): when the caller routes
+    // the non-math warps in (kNumProducerWarps > 0, all-wave barrier only),
+    // warps [NUM_WARPS, NUM_WARPS+kProd) own every A matrix_load while the
+    // math warps keep only ds_read A + B regs + MFMA.  Producers run the
+    // identical all-wave s_barrier cadence the old mirror path used: one
+    // stage barrier per half-iteration plus the epilogue drains and the
+    // post-loop all-wave barriers; each producer issues its subtile pair
+    // right after the barrier that frees the target stage.
+    // ------------------------------------------------------------------
+    constexpr int kProdWarps = kNumProducerWarps;
+    constexpr int kLoadWarps =
+        (kProdWarps < kMSubtiles ? kProdWarps : kMSubtiles);
+    constexpr int kSubPerProd =
+        (kLoadWarps > 0) ? (kMSubtiles / kLoadWarps) : 0;
+    if constexpr (kAllWaveBarrier && kProdWarps > 0) {
+        if (warp_id >= NUM_WARPS) {
+            const int prod = warp_id - NUM_WARPS;         // 0..kProdWarps-1
+            const bool is_loader = (prod < kLoadWarps);
+            const int p_row0 = prod * kSubPerProd * kMmacRows;
+            const char* p_a0 = matrixA +
+                static_cast<int64_t>(m_block_start + p_row0) * K;
+            const char* p_a1 = matrixA +
+                static_cast<int64_t>(m_block_start + p_row0 + kMmacRows) * K;
+            const int p_lds0 = p_row0 * BLOCK_K;
+            const int p_lds1 = p_lds0 + kMmacRows * BLOCK_K;
+
+#define PROD_LOAD_A_HT(KT)                                                  \
+            do {                                                            \
+                if (is_loader) {                                            \
+                    const int sb_ = a_lds_base_addr +                       \
+                        (((KT) % kAStages) * kAStageBytes);                 \
+                    const char* pa_ =                                       \
+                        p_a0 + static_cast<int64_t>((KT)) * BLOCK_K;        \
+                    vec4_u32 ps0_ = make_matrix_resource_ht(pa_, K);        \
+                    MATRIX_LOAD_64X16_B8_T_LDS_HT(sb_ + p_lds0, ps0_);      \
+                    if constexpr (kSubPerProd > 1) {                        \
+                        const char* pb_ =                                   \
+                            p_a1 + static_cast<int64_t>((KT)) * BLOCK_K;    \
+                        vec4_u32 ps1_ = make_matrix_resource_ht(pb_, K);    \
+                        MATRIX_LOAD_64X16_B8_T_LDS_HT(sb_ + p_lds1, ps1_);  \
+                    }                                                       \
+                }                                                           \
+            } while (0)
+
+            auto prod_sync = [&]() {
+                asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier\n\t"
+                             :: "n"(kSubPerProd) : "memory");
+            };
+            auto prod_drain = [&]() {
+                asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n\t"
+                             ::: "memory");
+            };
+
+            PROD_LOAD_A_HT(0);
+            if (k_tiles > 1) {
+                PROD_LOAD_A_HT(1);
+            }
+            int kt = 0;
+            for (; kt + 2 < k_tiles; kt += 2) {
+                // alpha barrier: consumer computes kt (A(kt) must be
+                // landed -- vmcnt leaves only the newest stage in flight)
+                prod_sync();
+                PROD_LOAD_A_HT(kt + 2);
+                // beta barrier: consumer computes kt+1
+                prod_sync();
+                if (kt + 3 < k_tiles) {
+                    PROD_LOAD_A_HT(kt + 3);
+                }
+            }
+            const int rem = k_tiles - kt;
+            if (rem == 2) {
+                prod_sync();
+                prod_drain();
+            } else if (rem == 1) {
+                prod_drain();
+            }
+            // Post-loop all-wave barriers in the consumer epilogue: the
+            // a_lds-overlay drain (NUM_WARPS > kMSubtiles || kAStages > 3)
+            // plus the row-amax reduction barrier.
+            constexpr int kPostBars =
+                ((NUM_WARPS > kMSubtiles || kAStages > 3) ? 1 : 0) + 1;
+            #pragma unroll
+            for (int i = 0; i < kPostBars; ++i) {
+                asm volatile("s_barrier\n\t" ::: "memory");
+            }
+            return;
+        }
+    }
+#undef PROD_LOAD_A_HT
+
     const int a_load_m0 = warp_id * kMmacRows;
     const int a_load_m1 = a_load_m0 + NUM_WARPS * kMmacRows;
     const int a_lds_write_bytes0 = a_load_m0 * BLOCK_K;
@@ -1020,11 +1119,16 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // =========================================================================
     // Prologue: tiles 0/1 -> stages 0/1 (depth-2 prefetch), B0/B1 -> regs
     // =========================================================================
+    constexpr bool kHasProds = (kAllWaveBarrier && kProdWarpsS > 0);
     {
-        LOAD_A_TILE_PAIR_HT(a_lds_base_addr, 0);
+        if constexpr (!kHasProds) {
+            LOAD_A_TILE_PAIR_HT(a_lds_base_addr, 0);
+        }
         LOAD_B_TILE_HT(0, B_EVEN_AT_HT);
         if (k_tiles > 1) {
-            LOAD_A_TILE_PAIR_HT(a_lds_base_addr + kAStageBytes, BLOCK_K);
+            if constexpr (!kHasProds) {
+                LOAD_A_TILE_PAIR_HT(a_lds_base_addr + kAStageBytes, BLOCK_K);
+            }
             LOAD_B_TILE_HT(1, B_ODD_AT_HT);
         }
     }
@@ -1036,14 +1140,17 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // ordered for both 3- and 4-stage layouts).  B(k+2) goes into the
     // just-consumed register slot after compute.  vmcnt(N) at the barrier
     // keeps the half's own loads in flight (s_barrier alone does not
-    // drain the counters).
+    // drain the counters).  With producers (kHasProds) the A matrix_loads
+    // are issued by the producer warps at the same barrier cadence.
     // =========================================================================
     int k_tile = 0;
     for (; k_tile + 2 < k_tiles; k_tile += 2) {
         stage_sync(1);
-        LOAD_A_TILE_PAIR_HT(
-            a_lds_base_addr + (((k_tile + 2) % kAStages) * kAStageBytes),
-            (k_tile + 2) * BLOCK_K);
+        if constexpr (!kHasProds) {
+            LOAD_A_TILE_PAIR_HT(
+                a_lds_base_addr + (((k_tile + 2) % kAStages) * kAStageBytes),
+                (k_tile + 2) * BLOCK_K);
+        }
         COMPUTE_TILE_HT(k_tile, B_EVEN_AT_HT);
         LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
 
@@ -1051,10 +1158,12 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         // too -- the vmcnt wait forces B(k+1) stragglers and A(k+2) to
         // land (dropping it cost ~0.3ms @16384 in testing).
         stage_sync(1);
-        if (k_tile + 3 < k_tiles) {
-            LOAD_A_TILE_PAIR_HT(
-                a_lds_base_addr + (((k_tile + 3) % kAStages) * kAStageBytes),
-                (k_tile + 3) * BLOCK_K);
+        if constexpr (!kHasProds) {
+            if (k_tile + 3 < k_tiles) {
+                LOAD_A_TILE_PAIR_HT(
+                    a_lds_base_addr + (((k_tile + 3) % kAStages) * kAStageBytes),
+                    (k_tile + 3) * BLOCK_K);
+            }
         }
         COMPUTE_TILE_HT(k_tile + 1, B_ODD_AT_HT);
         if (k_tile + 3 < k_tiles) {
@@ -2084,7 +2193,8 @@ __device__ void gemm_ht_tile_bm64_bk128_silu_quant(
 template <int32_t N, int K, int32_t GROUP_SIZE,
           int BLOCK_M = 128, int BLOCK_N = 256, int BLOCK_K = 64,
           int NUM_WARPS = 8, bool kIsInt8 = false,
-          bool kAllWaveBarrier = false, int kAStagesArg = 3>
+          bool kAllWaveBarrier = false, int kAStagesArg = 3,
+          int kNumProducerWarps = 0>
 __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -2146,6 +2256,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // half-iteration that just elapsed (0 or 2 per k-tile); the
     // allowance keeps exactly that half's loads (A + B fragments) in
     // flight.
+    constexpr int kProdWarpsG = kNumProducerWarps;
     auto stage_sync = [&](int n_a_issued) {
         const int my_wid = (threadIdx.x - math_warp_offset) / kWarpSize;
         const bool full_a =
@@ -2153,10 +2264,13 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             (kALoadsPerWarp == 1 ||
              my_wid * kMmacRows + NUM_WARPS * kMmacRows < BLOCK_M);
         if constexpr (kAllWaveBarrier) {
-            if (full_a && n_a_issued)
-                wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kNFragments>();
-            else
+            if constexpr (kProdWarpsG > 0) {
                 wait_vmcnt_all_barrier_ht<kNFragments>();
+            } else if (full_a && n_a_issued) {
+                wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kNFragments>();
+            } else {
+                wait_vmcnt_all_barrier_ht<kNFragments>();
+            }
         } else {
             if (full_a && n_a_issued)
                 wait_vmcnt_subset_barrier_ht<kALoadsPerWarp + kNFragments>(
@@ -2188,6 +2302,81 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
 
     constexpr int kNumALoadsPerWarp = (kMSubtiles + NUM_WARPS - 1) / NUM_WARPS;
     const int a_lds_base_addr = static_cast<int>(reinterpret_cast<size_t>(a_lds));
+
+    // ------------------------------------------------------------------
+    // Producer path (wasp-style): warps [NUM_WARPS, NUM_WARPS+kProd) own
+    // every A matrix_load and mirror the consumer's all-wave s_barrier
+    // cadence.  Groupwise has no post-loop all-wave barrier, so producers
+    // finish right after the last stage drain.
+    // ------------------------------------------------------------------
+    constexpr int kLoadWarps =
+        (kProdWarpsG < kMSubtiles ? kProdWarpsG : kMSubtiles);
+    constexpr int kSubPerProd =
+        (kLoadWarps > 0) ? (kMSubtiles / kLoadWarps) : 0;
+    if constexpr (kAllWaveBarrier && kProdWarpsG > 0) {
+        if (warp_id >= NUM_WARPS) {
+            const int prod = warp_id - NUM_WARPS;
+            const bool is_loader = (prod < kLoadWarps);
+            const int p_row0 = prod * kSubPerProd * kMmacRows;
+            const char* p_a0 = matrixA +
+                static_cast<int64_t>(m_block_start + p_row0) * K;
+            const char* p_a1 = matrixA +
+                static_cast<int64_t>(m_block_start + p_row0 + kMmacRows) * K;
+            const int p_lds0 = p_row0 * BLOCK_K;
+            const int p_lds1 = p_lds0 + kMmacRows * BLOCK_K;
+
+#define PROD_LOAD_A_HT(KT)                                                  \
+            do {                                                            \
+                if (is_loader) {                                            \
+                    const int sb_ = a_lds_base_addr +                       \
+                        (((KT) % kAStages) * kAStageBytes);                 \
+                    const char* pa_ =                                       \
+                        p_a0 + static_cast<int64_t>((KT)) * BLOCK_K;        \
+                    vec4_u32 ps0_ = make_matrix_resource_ht(pa_, K);        \
+                    MATRIX_LOAD_64X16_B8_T_LDS_HT(sb_ + p_lds0, ps0_);      \
+                    if constexpr (kSubPerProd > 1) {                        \
+                        const char* pb_ =                                   \
+                            p_a1 + static_cast<int64_t>((KT)) * BLOCK_K;    \
+                        vec4_u32 ps1_ = make_matrix_resource_ht(pb_, K);    \
+                        MATRIX_LOAD_64X16_B8_T_LDS_HT(sb_ + p_lds1, ps1_);  \
+                    }                                                       \
+                }                                                           \
+            } while (0)
+
+            auto prod_sync = [&]() {
+                asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier\n\t"
+                             :: "n"(kSubPerProd) : "memory");
+            };
+            auto prod_drain = [&]() {
+                asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n\t"
+                             ::: "memory");
+            };
+
+            PROD_LOAD_A_HT(0);
+            if (k_tiles > 1) {
+                PROD_LOAD_A_HT(1);
+            }
+            int kt = 0;
+            for (; kt + 2 < k_tiles; kt += 2) {
+                prod_sync();
+                PROD_LOAD_A_HT(kt + 2);
+                prod_sync();
+                if (kt + 3 < k_tiles) {
+                    PROD_LOAD_A_HT(kt + 3);
+                }
+            }
+            const int rem = k_tiles - kt;
+            if (rem == 2) {
+                prod_sync();
+                prod_drain();
+            } else if (rem == 1) {
+                prod_drain();
+            }
+            return;
+        }
+    }
+#undef PROD_LOAD_A_HT
+
     const int a_load_m0 = warp_id * kMmacRows;
     const int a_load_m1 = a_load_m0 + NUM_WARPS * kMmacRows;
     const int a_lds_write_bytes0 = a_load_m0 * BLOCK_K;
@@ -2347,11 +2536,16 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // =========================================================================
     // Prologue: tiles 0/1 -> stages 0/1 (depth-2 prefetch), B0/B1 -> set A
     // =========================================================================
+    constexpr bool kHasProds = (kAllWaveBarrier && kProdWarpsG > 0);
     {
-        LOAD_A_TILE_PAIR_HT(a_lds_base_addr, 0);
+        if constexpr (!kHasProds) {
+            LOAD_A_TILE_PAIR_HT(a_lds_base_addr, 0);
+        }
         LOAD_B_TILE_HT(0, B_EVEN_AT_HT);
         if (k_tiles > 1) {
-            LOAD_A_TILE_PAIR_HT(a_lds_base_addr + kAStageBytes, BLOCK_K);
+            if constexpr (!kHasProds) {
+                LOAD_A_TILE_PAIR_HT(a_lds_base_addr + kAStageBytes, BLOCK_K);
+            }
             LOAD_B_TILE_HT(1, B_ODD_AT_HT);
         }
     }
@@ -2361,14 +2555,17 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // half-iteration.  Baseline ordering: A(k+2) in the alpha half,
     // A(k+3) after the beta barrier.  A GROUP boundary can only land on an
     // even tile (K_IN_ITERS is even), so only the B_EVEN compute carries
-    // the rescale.
+    // the rescale.  With producers the A matrix_loads come from the
+    // producer warps at the same barrier cadence.
     // =========================================================================
     int k_tile = 0;
     for (; k_tile + 2 < k_tiles; k_tile += 2) {
         stage_sync(1);
-        LOAD_A_TILE_PAIR_HT(
-            a_lds_base_addr + (((k_tile + 2) % kAStages) * kAStageBytes),
-            (k_tile + 2) * BLOCK_K);
+        if constexpr (!kHasProds) {
+            LOAD_A_TILE_PAIR_HT(
+                a_lds_base_addr + (((k_tile + 2) % kAStages) * kAStageBytes),
+                (k_tile + 2) * BLOCK_K);
+        }
 
         const bool gw_boundary =
             (k_tile > 0 && (k_tile % K_IN_ITERS) == 0);
@@ -2384,10 +2581,12 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         LOAD_B_TILE_HT(k_tile + 2, B_EVEN_AT_HT);
 
         stage_sync(1);
-        if (k_tile + 3 < k_tiles) {
-            LOAD_A_TILE_PAIR_HT(
-                a_lds_base_addr + (((k_tile + 3) % kAStages) * kAStageBytes),
-                (k_tile + 3) * BLOCK_K);
+        if constexpr (!kHasProds) {
+            if (k_tile + 3 < k_tiles) {
+                LOAD_A_TILE_PAIR_HT(
+                    a_lds_base_addr + (((k_tile + 3) % kAStages) * kAStageBytes),
+                    (k_tile + 3) * BLOCK_K);
+            }
         }
         COMPUTE_TILE_GW_HT(k_tile + 1, B_ODD_AT_HT, false);
         if (k_tile + 3 < k_tiles) {

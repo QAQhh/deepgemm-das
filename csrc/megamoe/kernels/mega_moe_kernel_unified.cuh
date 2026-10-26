@@ -1068,7 +1068,31 @@ void mega_moe_fp8_kernel_unified(
                 }
 #endif
 
-                if (epilogue_warp_idx < kNumMathWarps) {
+                // BK64-family calls route ALL warps through the GEMM: warps
+                // >= kNumMathWarps take the internal producer path (A
+                // matrix_loads + barrier mirror) when extra warps exist.
+                constexpr bool kB64FamL1 =
+                    !(BLOCK_M == 256) && !(BLOCK_M == 64 && BLOCK_K == 128);
+                constexpr bool kB64PcL1 =
+                    kB64FamL1 && (kNumTotalWarps > kNumMathWarps);
+                if constexpr (kB64PcL1) {
+                    constexpr int kL1Groups = kIntermediateHidden / kHTGroupSize;
+                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                             BLOCK_M, BLOCK_N, BLOCK_K,
+                             kNumMathWarps, kIsInt8, true, kAStagesHT,
+                             kNumTotalWarps - kNumMathWarps>(
+                        matrixA, l1_weights, expert_b_base_l1,
+                        matrixA_scale, matrixB_scale,
+                        0, n_blk, valid_m,
+                        scheduler.get_num_tokens(expert_idx),
+                        math_warp_offset,
+                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                        slices.l2_sf_buffer.get_data_buffer<float>(0),
+                        m_idx, kL1Groups, kIntermediateHidden,
+                        smem_math_amax, a_lds_ht,
+                        &smem_bar_count, &smem_bar_sense,
+                        activation_clamp, fast_math);
+                } else if (epilogue_warp_idx < kNumMathWarps) {
                     constexpr int kL1Groups = kIntermediateHidden / kHTGroupSize;
                     if constexpr (BLOCK_M == 256) {
                         // Dedicated BM256 path: 8 math warps, each covering
@@ -1105,7 +1129,8 @@ void mega_moe_fp8_kernel_unified(
                             &smem_bar_count, &smem_bar_sense,
                             activation_clamp, fast_math);
                     } else {
-                        // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
+                        // BK64 family without spare warps (NTW==NMATH):
+                        // math warps keep the self-issued A loads.
                         gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                  BLOCK_M, BLOCK_N, BLOCK_K,
                                  kNumMathWarps, kIsInt8, true, kAStagesHT>(
@@ -1418,7 +1443,27 @@ void mega_moe_fp8_kernel_unified(
                 }
 #endif
 
-                if (epilogue_warp_idx < kNumMathWarps) {
+                // Same producer routing as L1: BK64-family calls take ALL
+                // warps; warps >= kNumMathWarps become A-load producers.
+                constexpr bool kB64FamL2 =
+                    !(BLOCK_M == 256) && !(BLOCK_M == 64 && BLOCK_K == 128);
+                constexpr bool kB64PcL2 =
+                    kB64FamL2 && (kNumTotalWarps > kNumMathWarps);
+                if constexpr (kB64PcL2) {
+                    gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
+                             kHTGroupSize, BLOCK_M, BLOCK_N, BLOCK_K,
+                             kNumMathWarps, kIsInt8, true, kAStagesHT,
+                             kNumTotalWarps - kNumMathWarps>(
+                        matrixA, l2_weights, expert_b_base_l2,
+                        matrixA_scale, matrixB_scale,
+                        0, n_blk, valid_m, l2_output,
+                        l2_scheduler.get_num_tokens(expert_idx),
+                        math_warp_offset,
+                        L2_SHAPE_N,
+                        smem_l2_scale,
+                        a_lds_ht,
+                        &smem_bar_count, &smem_bar_sense);
+                } else if (epilogue_warp_idx < kNumMathWarps) {
                     if constexpr (BLOCK_M == 256) {
                         // Dedicated BM256 path: compact [256x256] tile output,
                         // boundary ratios read straight from l2_sf in GMEM.
