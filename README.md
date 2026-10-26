@@ -22,21 +22,21 @@ DeepGEMM是一个专为简洁高效的通用矩阵相乘（GEMM）而设计的�
 
 | 算子接口                                 | 权重重排函数接口               | 算子介绍                                                     | 架构支持             |
 | ---------------------------------------- | ------------------------------ | ------------------------------------------------------------ | -------------------- |
-| `m_grouped_w4a8_gemm_nt_contiguous_hipc` | `pack_w4a8_moe_hipc_weight`    | input 为 int8，weight 为 int4，output 为 bf16/fp16，详见[API文档](./doc/deepgemm API 接口文档.md##m_grouped_w4a8_gemm_nt_contiguous_hipc) | gfx936/gfx938/gfx92a |
-| `m_grouped_w4a8_gemm_nt_masked_hipc`     | `pack_w4a8_moe_hipc_weight`    | input 为 int8，weight 为 int4，output 为 bf16/fp16，详见[API文档](./doc/deepgemm API 接口文档.md##m_grouped_w4a8_gemm_nt_masked_hipc) | gfx936/gfx938/gfx92a |
-| `m_grouped_i8_gemm_nt_contiguous`        | `marlin_i8_contiguous_weight`  | input 为 int8，weight 为 int4，output 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_i8_gemm_nt_contiguous`) | gfx936/gfx938/gfx92a |
-| `m_grouped_i8_gemm_nt_masked`            | `marlin_i8_masked_weight`      | input 为 int8，weight 为 int4，output 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_i8_gemm_nt_masked`) | gfx936/gfx938/gfx92a |
-| `m_grouped_fp8_gemm_nt_contiguous`       | `marlin_fp8_contiguous_weight` | input 为 int8，weight 为 int4，output 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_fp8_gemm_nt_contiguous`) | gfx938/gfx92a        |
-| `m_grouped_fp8_gemm_nt_masked`           | `marlin_fp8_masked_weight`     | input 为 fp8，weight 为 fp8，output 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_fp8_gemm_nt_masked`) | gfx938/gfx92a        |
-| `m_grouped_bf16_gemm_nt_contiguous`      | `pack_bf16_contiguous_weight`  | input 为 bf16，weight 为 bf16，output 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_bf16_gemm_nt_contiguous`) | gfx936/gfx938/gfx92a |
-| `m_grouped_bf16_gemm_nt_masked`          | `pack_bf16_masked_weight`      | input 为 bf16，weight 为 bf16，ouput 为 bf16，详见[API文档](./doc/deepgemm API 接口文档.md##`m_grouped_bf16_gemm_nt_masked`) | gfx936/gfx938/gfx92a |
+| `m_grouped_w4a8_gemm_nt_contiguous_hipc` | `pack_w4a8_moe_hipc_weight`    | 详见[API文档](./doc/deepgemm API 接口文档.md#m_grouped_w4a8_gemm_nt_contiguous_hipc) | gfx936/gfx938/gfx92a |
+| `m_grouped_w4a8_gemm_nt_masked_hipc`     | `pack_w4a8_moe_hipc_weight`    | 详见[API文档](./doc/deepgemm API 接口文档.md#m_grouped_w4a8_gemm_nt_masked_hipc) | gfx936/gfx938/gfx92a |
+| `m_grouped_i8_gemm_nt_contiguous`        | `marlin_i8_contiguous_weight`  | 详见[API文档](./doc/deepgemm API 接口文档.md#m_grouped_i8_gemm_nt_contiguous) | gfx936/gfx938/gfx92a |
+| `m_grouped_i8_gemm_nt_masked`            | `marlin_i8_masked_weight`      | 详见[API文档](./doc/deepgemm API 接口文档.md#m_grouped_i8_gemm_nt_masked) | gfx936/gfx938/gfx92a |
+| `m_grouped_fp8_gemm_nt_contiguous`       | `marlin_fp8_contiguous_weight` | 详见[API文档](./doc/deepgemm API 接口文档.md#m_grouped_fp8_gemm_nt_contiguous) | gfx938/gfx92a        |
+| `m_grouped_fp8_gemm_nt_masked`           | `marlin_fp8_masked_weight`     | 详见[API文档](./doc/deepgemm API 接口文档.md#m_grouped_fp8_gemm_nt_masked) | gfx938/gfx92a        |
+| `m_grouped_bf16_gemm_nt_contiguous`      | `pack_bf16_contiguous_weight`  | 详见[API文档](./doc/deepgemm API 接口文档.md#m_grouped_bf16_gemm_nt_contiguous) | gfx936/gfx938/gfx92a |
+| `m_grouped_bf16_gemm_nt_masked`          | `pack_bf16_masked_weight`      | 详见[API文档](./doc/deepgemm API 接口文档.md#m_grouped_bf16_gemm_nt_masked) | gfx936/gfx938/gfx92a |
 
 #### 非Grouped GEMM算子
 
-| 算子接口            | 算子描述                            |        |
-| ------------------- | ----------------------------------- | ------ |
-| fp8_gemm            | 普通 FP8 GEMM，NT layout，输出 bf16 | gfx938 |
-| einsum / fp8_einsum | 常用 einsum 表达式封装；            | gfx938 |
+| 算子接口            | 算子描述                            | 架构支持 |
+| ------------------- | ----------------------------------- | -------- |
+| fp8_gemm            | 普通 FP8 GEMM，NT layout，输出 bf16 | gfx938   |
+| einsum / fp8_einsum | 常用 einsum 表达式封装              | gfx938   |
 
 
 
@@ -73,7 +73,7 @@ DeepGEMM是一个专为简洁高效的通用矩阵相乘（GEMM）而设计的�
 ASM 接口使用原有 marlin2 权重 layout。框架侧如果已经在使用 `m_grouped_w4a8_gemm_nt_masked`，调用方式无需改变：
 
     from deepgemm import m_grouped_w4a8_gemm_nt_masked
-
+    
     m_grouped_w4a8_gemm_nt_masked(
         (a_q, a_scale),
         (weight_marlin2, w_scale),
@@ -101,7 +101,7 @@ HIPC 接口要求 weight 使用 HIPC 专用 layout。框架通常传入的是普
 调用 HIPC 算子前，需要先调用：
 
     from deepgemm import pack_w4a8_moe_hipc_weight
-
+    
     hipc_weight = pack_w4a8_moe_hipc_weight(packed_weight)
 
 `pack_w4a8_moe_hipc_weight` 内部会完成完整的 HIPC weight layout 转换：
@@ -118,7 +118,7 @@ HIPC 接口要求 weight 使用 HIPC 专用 layout。框架通常传入的是普
         m_grouped_w4a8_gemm_nt_masked_hipc,
         pack_w4a8_moe_hipc_weight,
     )
-
+    
     # a_q:        [E, M, K], int8
     # a_scale:    [E, M, 1], float32
     # weight_raw: [E, N, K / 2], int8, normal K-contiguous int4 packed weight
@@ -187,7 +187,7 @@ HIPC contiguous 接口要求 weight 使用 HIPC 专用 layout。框架通常传�
 调用 contiguous HIPC 算子前，需要先调用：
 
     from deepgemm import pack_w4a8_moe_hipc_weight
-
+    
     weight_hipc = pack_w4a8_moe_hipc_weight(packed_weight)
 
 `pack_w4a8_moe_hipc_weight` 内部会完成完整的 HIPC weight layout 转换：
@@ -204,7 +204,7 @@ HIPC contiguous 接口要求 weight 使用 HIPC 专用 layout。框架通常传�
         m_grouped_w4a8_gemm_nt_contiguous_hipc,
         pack_w4a8_moe_hipc_weight,
     )
-
+    
     # a_q:        [M, K], int8
     # a_scale:    [M] or [M, 1], float32
     # weight_raw: [E, N, K / 2], int8, normal K-contiguous int4 packed weight
@@ -212,7 +212,7 @@ HIPC contiguous 接口要求 weight 使用 HIPC 专用 layout。框架通常传�
     # out:        [M, N], bf16/fp16
     # m_indices:  [M], int32, padding row uses -1
     # config:     optional, e.g. {"MODE": 1002}
-
+    
     weight_hipc = pack_w4a8_moe_hipc_weight(weight_raw)
     m_grouped_w4a8_gemm_nt_contiguous_hipc(
         (a_q, a_scale),
