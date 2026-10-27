@@ -755,6 +755,68 @@ def torch_version_over110():
     version=torch.__version__.split('.')
     return int(version[0])*100+int(version[1])>110
 
+def _get_megamoe_extension():
+    """HCU gfx938 MegaMoE (deepgemm.mega._C) — AOT unified LL/HT kernel.
+
+    Build-selection env vars (all optional):
+      DG_MEGA_BUILD_LL=0 / DG_MEGA_SKIP_LL=1        skip low-latency kernel
+      DG_MEGA_BUILD_HT=0 / DG_MEGA_SKIP_HT=1        skip high-throughput kernel
+      DG_MEGA_BUILD_INT8=1                           build INT8 instantiations
+                                                   (default: skipped)
+      DG_MEGA_SKIP_INT8=1                            force-skip INT8 (default)
+      SAVE_TEMPS=0                                   disable --save-temps
+      DG_MEGAMOE_DBUG=1 (+DG_DBUG_LEVEL=1|2)         device-side diagnostics
+      DG_MEGA_PROF=1 / DG_MEGA_PROF_BUILD=1          per-block phase profiling
+      DG_MEGA_HANG_PRINT=1                           hang-site diagnostics
+      DG_MEGA_GW_NORESCALE=1 / DG_MEGA_L1_NOQUANT=1  wrong-result experiments
+    """
+    mega_cxx = ['-O3', '-w']
+    mega_nvcc = ['-O3', '-w', '-ffast-math', '-mllvm', '-support-768-vgprs=true',
+                 '-DHIP_ENABLE_WARP_SYNC_BUILTINS']
+    if torch_version_over110():
+        mega_nvcc.append('-DTORCH_VERSION_OVER_110')
+    if os.environ.get('SAVE_TEMPS', '1') == '1':
+        mega_nvcc.append('--save-temps')
+    if os.environ.get('DG_MEGAMOE_DBUG', '0') == '1':
+        for flags in (mega_cxx, mega_nvcc):
+            flags.append('-DDG_MEGAMOE_DBUG=1')
+            flags.append('-DDG_DBUG_LEVEL=' + os.environ.get('DG_DBUG_LEVEL', '2'))
+        print('[setup] DG_MEGAMOE_DBUG=1 — MegaMoE device diagnostics enabled')
+    if os.environ.get('DG_MEGA_BUILD_LL', '1') == '0' or \
+            os.environ.get('DG_MEGA_SKIP_LL', '0') == '1':
+        mega_nvcc.append('-DDG_MEGA_SKIP_LL=1')
+        print('[setup] MegaMoE low-latency kernel skipped')
+    if os.environ.get('DG_MEGA_BUILD_HT', '1') == '0' or \
+            os.environ.get('DG_MEGA_SKIP_HT', '0') == '1':
+        mega_nvcc.append('-DDG_MEGA_SKIP_HT=1')
+        print('[setup] MegaMoE high-throughput kernel skipped')
+    if os.environ.get('DG_MEGA_BUILD_INT8', '0') != '1' or \
+            os.environ.get('DG_MEGA_SKIP_INT8', '0') == '1':
+        mega_nvcc.append('-DDG_MEGA_SKIP_INT8=1')
+    if os.environ.get('DG_MEGA_PROF', '0') == '1' or \
+            os.environ.get('DG_MEGA_PROF_BUILD', '0') == '1':
+        mega_cxx.append('-DDG_MEGA_PROF=1')
+        mega_nvcc.append('-DDG_MEGA_PROF=1')
+        print('[setup] MegaMoE per-block phase profiling compiled in')
+    for flag in ['DG_MEGA_HANG_PRINT', 'DG_MEGA_GW_NORESCALE',
+                 'DG_MEGA_L1_NOQUANT', 'DG_MEGA_GW_SWAPMG',
+                 'DG_MEGA_GWDUMP', 'DG_MEGA_HT_MG', 'DG_MEGA_HT_MG2',
+                 'DG_MEGA_DUMP_SILU']:
+        if os.environ.get(flag, '0') == '1':
+            mega_nvcc.append(f'-D{flag}=1')
+            print(f'[setup] MegaMoE diagnostic flag {flag}=1')
+
+    root = os.path.dirname(os.path.abspath(__file__))
+    return CUDAExtension(
+        name='deepgemm.mega._C',
+        sources=[os.path.join('csrc', 'megamoe', 'mega_moe.cu')],
+        include_dirs=[
+            os.path.join(root, 'csrc', 'megamoe'),
+            os.path.join(root, 'csrc', 'megamoe', 'kernels'),
+        ],
+        extra_compile_args={'cxx': mega_cxx, 'nvcc': mega_nvcc},
+    )
+
 def get_extensions():
     extensions = []
     include_dirs = []
@@ -839,6 +901,16 @@ def get_extensions():
         extra_link_args=extra_link_args)
 
     extensions.append(ext_ops)
+    # MegaMoE kernels are gfx938-only: skip the deepgemm.mega._C extension
+    # entirely on other archs (deepgemm.mega still imports, but SymmBuffer
+    # creation raises a not-supported error).
+    if "gfx938" in target_archs:
+        extensions.append(_get_megamoe_extension())
+    else:
+        print(
+            f'DeepGEMM MegaMoE skipped: unsupported archs {target_archs} '
+            '(gfx938 only)'
+        )
     return extensions
 
 def _get_pytorch_version():
