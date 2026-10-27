@@ -105,3 +105,60 @@ def page_mqa_logits_sparse_mask_grouped_int8(
         q, packed_kv_cache, weights, context_lens, block_table, max_model_len,
         clean_logits, num_warps, persistent_ctas, group_size,
     )
+
+
+def get_paged_sparse_mqa_logits_metadata(
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    indices: torch.Tensor,
+    page_kv: int,
+    sparse_kv_block_indices: torch.Tensor,
+    qk_dtype: torch.dtype,
+    sparse_block_kv: int,
+) -> torch.Tensor:
+    """Build opaque metadata for the selected blocks of each query.
+
+    Valid candidate indices must be unique and strictly increasing per row.
+    Request IDs follow the upstream interface; scheduling is chosen internally.
+    Capture this producer with the scorer when mappings change during replay.
+    """
+    return op.get_paged_sparse_mqa_logits_metadata(
+        context_lens, block_table, indices, page_kv,
+        sparse_kv_block_indices, qk_dtype, sparse_block_kv,
+    )
+
+
+def fp8_fp4_paged_sparse_mqa_logits(
+    q: tuple[torch.Tensor, torch.Tensor],
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    metadata: Optional[torch.Tensor],
+    num_max_sparse_blocks: int,
+    sparse_block_kv: int,
+    *,
+    context_lens: Optional[torch.Tensor] = None,
+    sparse_kv_block_indices: Optional[torch.Tensor] = None,
+    output: Optional[torch.Tensor] = None,
+    block_table: Optional[torch.Tensor] = None,
+    mask_tail: Optional[bool] = None,
+) -> torch.Tensor:
+    """Return FP32 candidate-slot logits for group32 MXFP4/MXFP8, D=128.
+
+    Q contains the payload and packed UE8M0 scales. Weights are FP32.
+    The architecture selects BF16 or native FP8 computation internally, with
+    complete exceptional-scale arithmetic. No prefill/decode flag is needed.
+    With context lengths and candidates, partial tails are masked unless
+    mask_tail=False; unused candidate slots are always -inf.
+    If metadata is None, supply block_table, context_lens and candidates:
+    the same metadata producer runs before compute inside this call.
+    """
+    if not isinstance(q, (tuple, list)) or len(q) != 2:
+        raise TypeError("q must be (payload, packed UE8M0 scales)")
+    return op.fp8_fp4_paged_sparse_mqa_logits(
+        q[0], q[1], kv_cache, weights, metadata, num_max_sparse_blocks,
+        sparse_block_kv, context_lens, sparse_kv_block_indices, output,
+        block_table, mask_tail,
+    )
+
+
+sparse_fp8_fp4_paged_mqa_logits = fp8_fp4_paged_sparse_mqa_logits

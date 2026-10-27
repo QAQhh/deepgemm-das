@@ -142,6 +142,12 @@ from .paged_mqa_logits import (
     page_mqa_logits_sparse_mask_grouped,
     page_mqa_logits_sparse_mask_grouped_int8,
 )
+if hasattr(op, "get_paged_sparse_mqa_logits_metadata"):
+    from .paged_mqa_logits import (
+        get_paged_sparse_mqa_logits_metadata,
+        fp8_fp4_paged_sparse_mqa_logits,
+        sparse_fp8_fp4_paged_mqa_logits,
+    )
 from .m_group_gemm import (
     grouped_gemm_w4a16_nt_masked_entry,
     grouped_gemm_wfp4a16_nt_masked_entry,

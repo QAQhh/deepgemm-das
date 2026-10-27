@@ -39,6 +39,8 @@ GFX936_GFX938_SHARED_SOURCES = [
     './csrc/common/paged_mqa_logits_dispatch.cu',
     './csrc/arch/gfx936/paged_mqa_logits/paged_mqa_logits_prefill.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits.cu',
+    './csrc/common/paged_sparse_mqa_dispatch.cu',
+    './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_sparse_mqa.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_sparse.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_grouped_sparse.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/opus/paged_mqa_logits_opus.cu',
@@ -62,6 +64,7 @@ GFX936_SOURCES = [
 
 
 GFX938_SOURCES = [
+    './csrc/arch/gfx938/paged_mqa_logits/paged_sparse_mqa_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_prefill_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_grouped_sparse_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_fp8.cu',
@@ -119,6 +122,8 @@ SOURCE_EXCLUDED_ARCHS: Dict[str, Sequence[str]] = {
     'csrc/arch/gfx936_gfx938_shared/m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu': ('gfx938',),
     'csrc/common/paged_mqa_logits_dispatch.cu': ('gfx92a',),
     'csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits.cu': ('gfx92a',),
+    'csrc/common/paged_sparse_mqa_dispatch.cu': ('gfx92a',),
+    'csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_sparse_mqa.cu': ('gfx92a',),
     'csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_sparse.cu': ('gfx92a',),
     'csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_grouped_sparse.cu': ('gfx92a',),
     'csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/opus/paged_mqa_logits_opus.cu': ('gfx92a',),
