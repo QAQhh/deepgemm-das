@@ -1108,14 +1108,37 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // carry the same bf16 precision the GMEM staging used.  N-fragments are
     // processed in two halves so acc[m][first-half] dies early.
     constexpr int kFragHalf = (kNFragments + 1) / 2;
-    float part[kMSubtiles];
-    uint64_t silu_pk[kMSubtiles][kNFragments];
+    // Process the epilogue in two row-half rounds when the tile
+    // has many M-subtiles: each round keeps only
+    // kMHalf*kNFragments packed BF16 silu values live
+    // (silu_pk[4][4] = 32 regs for BM128/BN512 instead of 64),
+    // roughly halving epilogue peak VGPR pressure at the cost of
+    // one extra row-amax barrier per tile.  Tiles with <=4
+    // M-subtiles (BM64) keep a single round.
+    constexpr int kMHalf = (kMSubtiles > 4) ? (kMSubtiles / 2) : kMSubtiles;
+    // smem_amax is overlaid on the (dead) a_lds region when NUM_WARPS >
+    // kMSubtiles or the caller uses a 4-stage pipeline -- wait for every
+    // warp's stage reads to land before writing it.
+    if constexpr (NUM_WARPS > kMSubtiles || kAStages > 3) {
+        if constexpr (kAllWaveBarrier) {
+            wait_lgkmcnt0_all_barrier_ht();
+        } else {
+            wait_lgkmcnt0_subset_barrier_ht(p_bar_count, p_bar_sense, NUM_WARPS);
+        }
+    }
     #pragma unroll
-    for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) part[m_loop] = 0.0f;
+    for (int mh = 0; mh < (kMSubtiles + kMHalf - 1) / kMHalf; ++mh) {
+    // Phase 1: dequant + SwiGLU -> packed BF16 silu values in regs.
+    float part[kMHalf];
+    uint64_t silu_pk[kMHalf][kNFragments];
+    #pragma unroll
+    for (int m_loc = 0; m_loc < kMHalf; ++m_loc) part[m_loc] = 0.0f;
     #pragma unroll
     for (int half = 0; half * kFragHalf < kNFragments; ++half) {
         #pragma unroll
-        for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+        for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
+            const int m_loop = mh * kMHalf + m_loc;
+            if (m_loop >= kMSubtiles) break;
             const int row_local = m_loop * kMmacRows + lane_row;
             const int row = m_block_start + row_local;
             const bool row_ok = (row_local < valid_m) && (row < M);
@@ -1136,29 +1159,21 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                     const float g = (lane_group < 2) ? v : partner;
                     const float u = (lane_group < 2) ? partner : v;
                     const float s = swiglu_nv(g, u, activation_clamp, fast_math);
-                    part[m_loop] = fmaxf(part[m_loop], fabsf(s));
+                    part[m_loc] = fmaxf(part[m_loc], fabsf(s));
                     reinterpret_cast<hip_bfloat16*>(&sv)[i] = hip_bfloat16(s);
                 }
-                silu_pk[m_loop][n_frag] = sv;
+                silu_pk[m_loc][n_frag] = sv;
             }
         }
     }
-    // smem_amax is overlaid on the (dead) a_lds region when NUM_WARPS >
-    // kMSubtiles or the caller uses a 4-stage pipeline -- wait for every
-    // warp's stage reads to land before writing it.
-    if constexpr (NUM_WARPS > kMSubtiles || kAStages > 3) {
-        if constexpr (kAllWaveBarrier) {
-            wait_lgkmcnt0_all_barrier_ht();
-        } else {
-            wait_lgkmcnt0_subset_barrier_ht(p_bar_count, p_bar_sense, NUM_WARPS);
-        }
-    }
     #pragma unroll
-    for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+    for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
+        const int m_loop = mh * kMHalf + m_loc;
+        if (m_loop >= kMSubtiles) break;
         const int row_local = m_loop * kMmacRows + lane_row;
         const int row = m_block_start + row_local;
         const bool row_ok = (row_local < valid_m) && (row < M);
-        float p = row_ok ? part[m_loop] : 0.0f;
+        float p = row_ok ? part[m_loc] : 0.0f;
         // Both partner lanes produce identical silu values; row amax over the
         // warp's fragment cols needs only the {r, r+16, r+32, r+48} quad.
         p = fmaxf(p, __shfl_xor(p, 16));
@@ -1186,7 +1201,9 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // addresses stay live.
 #ifndef DG_MEGA_L1_NOQUANT
     #pragma unroll
-    for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
+    for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
+        const int m_loop = mh * kMHalf + m_loc;
+        if (m_loop >= kMSubtiles) break;
         const int row_local = m_loop * kMmacRows + lane_row;
         const int row = m_block_start + row_local;
         const bool row_ok = (row_local < valid_m) && (row < M);
@@ -1209,7 +1226,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         #pragma unroll
         for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
             const hip_bfloat16* svb =
-                reinterpret_cast<const hip_bfloat16*>(&silu_pk[m_loop][n_frag]);
+                reinterpret_cast<const hip_bfloat16*>(&silu_pk[m_loc][n_frag]);
             float q[kMmacVgprs];
             #pragma unroll
             for (int i = 0; i < kMmacVgprs; ++i) {
@@ -1266,6 +1283,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
 #else
     (void)silu_pk; (void)group_warp_base; (void)kWarpsPerGroup;
 #endif
+    }  // mh round
 
     #undef B_EVEN_AT_HT
     #undef B_ODD_AT_HT

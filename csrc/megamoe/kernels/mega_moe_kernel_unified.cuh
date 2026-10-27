@@ -1128,11 +1128,14 @@ void mega_moe_fp8_kernel_unified(
                     // epilogue drains included).  The fused variant adds one
                     // more (row-amax reduction).
                     constexpr int kL1GemmStageBars = L1_SHAPE_K / BLOCK_K;
-                    // +1: row-amax reduction barrier; a second +1 when the amax
-                    // table overlays a_lds (the epilogue first drains pending
-                    // LDS stage reads with an extra barrier).
+                    // The fused epilogue runs its amax->quant sequence in
+                    // two row-half rounds when BLOCK_M/16 > 4 (BM128), so it
+                    // executes one row-amax barrier per round.  A further +1
+                    // when the amax table overlays a_lds (the epilogue first
+                    // drains pending LDS stage reads with an extra barrier).
+                    constexpr int kEpiRounds = (BLOCK_M / 16 > 4) ? 2 : 1;
                     constexpr int kL1BarriersPerCall =
-                        kL1GemmStageBars + 1 + (kAmaxOnALds ? 1 : 0);
+                        kL1GemmStageBars + kEpiRounds + (kAmaxOnALds ? 1 : 0);
                     for (int i = 0; i < kL1BarriersPerCall; ++i)
                         asm volatile("s_barrier\n\t" ::: "memory");
                 }
