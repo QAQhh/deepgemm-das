@@ -21,6 +21,7 @@
 
 #include "deepgemm_ops.hpp"
 #include "paged_mqa_logits/dispatch.h"
+#include "paged_mqa_logits/paged_sparse_mqa.h"
 
 #include <optional>
 #include <string>
@@ -180,5 +181,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     TF32_HC_PERNORM_GEMM_PYBIND;
     EINSUM_PYBIND;
     PAGED_MQA_LOGITS_PYBIND;
+#if defined(DEEPGEMM_ENABLE_GFX936) || defined(DEEPGEMM_ENABLE_GFX938)
+    PAGED_SPARSE_MQA_LOGITS_PYBIND;
+#endif
 #endif
 }

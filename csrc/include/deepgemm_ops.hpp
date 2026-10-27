@@ -260,3 +260,15 @@
         py::arg("context_lens"), py::arg("block_table"), py::arg("max_model_len"), \
         py::arg("clean_logits") = true, py::arg("num_warps") = 4, py::arg("persistent_ctas") = 0, \
         py::arg("group_size") = 5);
+
+#define PAGED_SPARSE_MQA_LOGITS_PYBIND \
+    m.def("get_paged_sparse_mqa_logits_metadata", &deepgemm::get_paged_sparse_mqa_logits_metadata, \
+        "Sparse paged MQA metadata", py::arg("context_lens"), py::arg("block_table"), py::arg("indices"), \
+        py::arg("page_kv"), py::arg("sparse_kv_block_indices"), py::arg("qk_dtype"), py::arg("sparse_block_kv")); \
+    m.def("fp8_fp4_paged_sparse_mqa_logits", &deepgemm::fp8_fp4_paged_sparse_mqa_logits, \
+        "MXFP4/MXFP8 sparse paged MQA logits", py::arg("q"), py::arg("q_scales"), \
+        py::arg("kv_cache"), py::arg("weights"), py::arg("metadata"), \
+        py::arg("num_max_sparse_blocks"), py::arg("sparse_block_kv"), \
+        py::arg("context_lens") = std::nullopt, py::arg("sparse_kv_block_indices") = std::nullopt, \
+        py::arg("output") = std::nullopt, py::arg("block_table") = std::nullopt, py::arg("mask_tail") = std::nullopt); \
+    m.attr("PAGED_SPARSE_MQA_METADATA_FORMAT") = "hcu_paged_sparse_v2";

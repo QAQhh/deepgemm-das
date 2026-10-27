@@ -16,6 +16,8 @@ Results are printed to stdout. No result files are created.
 """
 
 import argparse
+import itertools
+import random
 import os
 import statistics
 from functools import partial
@@ -25,6 +27,7 @@ import torch
 
 from deepgemm import (
     op, paged_mqa_logits, page_mqa_logits_sparse_mask,
+    get_paged_sparse_mqa_logits_metadata, fp8_fp4_paged_sparse_mqa_logits,
     page_mqa_logits_sparse_mask_grouped, page_mqa_logits_sparse_mask_grouped_int8,
 )
 
@@ -1062,6 +1065,301 @@ def test_paged_mqa_logits_api(clean_logits=True):
         _expect_error(partial(page_mqa_logits_sparse_mask_grouped, *inputs, 320, group_size=2), "invalid")
 
 
+# MXFP4/MXFP8 paged subset of DeepSeek tests/test_attention.py (MIT, 1fc9c669).
+# Keep its case order, request construction, group32 quantization and 30 repeats.
+def _sparse_mx_quantize(x, fmt):
+    groups = x.reshape(-1, 4, 32).float()
+    scales = groups.abs().amax(-1).clamp_min(1e-4) / (6 if fmt == "mxfp4" else 448)
+    bits = scales.contiguous().view(torch.int32)
+    exponents = ((bits >> 23) + ((bits & 0x7fffff) != 0).int()).clamp(1, 254)
+    scales = (exponents << 23).contiguous().view(torch.float32)
+    values = (groups * (1.0 / scales[..., None])).flatten(1)
+    if fmt == "mxfp8":
+        payload = values.to(torch.float8_e4m3fn)
+    else:
+        codes = torch.zeros_like(values, dtype=torch.uint8)
+        for boundary, inclusive in zip((.25, .75, 1.25, 1.75, 2.5, 3.5, 5),
+                                       (False, True, False, True, False, True, False)):
+            codes += (values.abs() >= boundary if inclusive else values.abs() > boundary).byte()
+        codes |= ((values < 0) & (codes != 0)).byte() << 3
+        payload = (codes[:, ::2] | (codes[:, 1::2] << 4)).view(torch.int8)
+    scales = sum(exponents[:, g].long() << (8 * g) for g in range(4)).int()
+    return payload, scales
+
+
+def _sparse_mx_dequantize(payload, scales, fmt):
+    if fmt == "mxfp4":
+        codes = torch.stack((payload.byte() & 15, payload.byte() >> 4), -1).flatten(-2).long()
+        lut = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6], device="cuda")
+        values = lut[codes]
+    else:
+        values = payload.view(torch.float8_e4m3fn).float()
+    exponents = torch.stack([(scales.long() >> (8 * g)) & 255 for g in range(4)], -1).int() - 127
+    return torch.ldexp(values.unflatten(-1, (4, 32)), exponents[..., None]).flatten(-2)
+
+
+def make_sparse_kv_block_indices(context_lens, request_indices, sparse_block_kv, num_max_sparse_blocks, seed):
+    rng = random.Random(seed)
+    rows, counts, previous, previous_request = [], [], None, None
+    for length, request in zip(context_lens, request_indices):
+        available = _ceil_div(length, sparse_block_kv)
+        count = min(available, num_max_sparse_blocks)
+        if count == available:
+            blocks = list(range(available))
+        elif request != previous_request:
+            blocks = rng.sample(range(available), count)
+        else:
+            kept = [b for b in previous if b < available]
+            kept = rng.sample(kept, min(round(count * .8), len(kept)))
+            kept_set, replacements = set(kept), set()
+            while len(kept) + len(replacements) < count:
+                block = rng.randrange(available)
+                if block not in kept_set:
+                    replacements.add(block)
+            blocks = kept + list(replacements)
+        blocks.sort()
+        rows.append(blocks + [blocks[-1] if blocks else 0] * (num_max_sparse_blocks - count))
+        counts.append(count)
+        previous, previous_request = blocks, request
+    return torch.tensor(rows, device="cuda", dtype=torch.int32), counts
+
+
+def test_sparse_mqa_logits(benchmark=True):
+    """Upstream paged loop, followed by LightOp's nonduplicated shape/request set."""
+    _arch()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.manual_seed(0)
+    num_cus = torch.cuda.get_device_properties(0).multi_processor_count
+
+    def enumerate_sparse_mqa_logits():
+        for fmt in ("mxfp4", "mxfp8"):
+            for capacity in (2048, 1024, 512):
+                for context in (4096, 8192, 16384, 32768, 65536, 131072, 262144):
+                    for heads in (8, 12, 20, 32):
+                        yield heads, fmt, 512, context, 8, capacity, 64, None
+        for rows, context, block, capacity in (
+            (1, 64, 16, 8), (3, 64, 16, 8), (num_cus - 1, 16387, 16, 1024),
+            (num_cus + 1, 16387, 16, 1024), (2 * num_cus + 1, 16387, 16, 1024),
+            (3, 1048576, 8, 2048),
+        ):
+            for heads in (8, 12, 20, 32):
+                yield heads, "mxfp4", rows, context, block, capacity, 64, None
+        for heads in (8, 12, 20, 32):
+            yield heads, "mxfp8", 3, 64, 16, 8, 64, None
+        # LightOp 37c08dbd: deduplicated geometry/request parameters from all
+        # 85 compute cases. Numeric/layout variants use the compact graph check below.
+        # H, R, context, block, capacity, page, (requests, causal, CP world, rank, prefix).
+        lightop_cases = [
+            (4, 2, 79, 8, 8, 64, (1, False, 1, 0, 0)),
+            (4, 3, 4099, 8, 32, 64, (1, False, 1, 0, 0)),
+            (8, 3, 4099, 8, 32, 64, (1, False, 1, 0, 0)),
+            (12, 3, 4099, 8, 32, 64, (1, False, 1, 0, 0)),
+            (16, 3, 4099, 8, 32, 64, (1, False, 1, 0, 0)),
+            (20, 3, 4099, 8, 32, 64, (1, False, 1, 0, 0)),
+            (24, 3, 4099, 8, 32, 64, (1, False, 1, 0, 0)),
+            (28, 3, 4099, 8, 32, 64, (1, False, 1, 0, 0)),
+            (32, 1, 31, 8, 4, 64, (1, False, 1, 0, 0)),
+            (32, 2, 0, 8, 8, 64, (1, False, 1, 0, 0)),
+            (32, 2, 65, 8, 8, 64, (1, False, 1, 0, 0)),
+            (32, 3, 1, 8, 128, 64, (1, False, 1, 0, 0)),
+            (32, 3, 7, 8, 128, 64, (1, False, 1, 0, 0)),
+            (32, 3, 8, 8, 128, 64, (1, False, 1, 0, 0)),
+            (32, 3, 9, 8, 128, 64, (1, False, 1, 0, 0)),
+            (32, 3, 79, 8, 8, 64, (1, False, 1, 0, 0)),
+            (32, 3, 1027, 8, 32, 64, (1, False, 1, 0, 0)),
+            (32, 3, 2051, 8, 32, 64, (1, False, 1, 0, 0)),
+            (32, 3, 3073, 8, 32, 64, (1, False, 1, 0, 0)),
+            (32, 3, 4099, 8, 32, 64, (1, False, 1, 0, 0)),
+            (32, 3, 65535, 8, 128, 64, (1, True, 1, 0, 0)),
+            (32, 3, 65536, 8, 128, 64, (1, True, 1, 0, 0)),
+            (32, 3, 65537, 8, 128, 64, (1, True, 1, 0, 0)),
+            (32, 3, 65539, 16, 8, 16, (1, False, 1, 0, 0)),
+            (32, 3, 65539, 16, 128, 64, (1, False, 1, 0, 0)),
+            (32, 3, 65539, 16, 2052, 256, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 4, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 8, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 12, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 32, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 64, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 128, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 128, 64, (1, True, 1, 0, 0)),
+            (32, 3, 131072, 8, 256, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 512, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 1024, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 2044, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 2048, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 2052, 64, (1, False, 1, 0, 0)),
+            (32, 3, 131072, 8, 4096, 64, (1, False, 1, 0, 0)),
+            (32, 3, 1048576, 8, 128, 64, (1, True, 1, 0, 0)),
+            (32, 4, 1024, 8, 4, 64, (1, False, 1, 0, 0)),
+            (32, 8, 65, 8, 8, 64, (2, True, 1, 0, 0)),
+            (32, 8, 2049, 8, 32, 8, (2, True, 1, 0, 0)),
+            (32, 8, 2049, 8, 32, 16, (2, True, 1, 0, 0)),
+            (32, 8, 2049, 8, 32, 32, (2, True, 1, 0, 0)),
+            (32, 8, 2049, 8, 32, 64, (2, True, 1, 0, 0)),
+            (32, 8, 2049, 8, 32, 128, (2, True, 1, 0, 0)),
+            (32, 8, 2049, 8, 32, 256, (2, True, 1, 0, 0)),
+            (32, 8, 4097, 8, 128, 64, (2, True, 1, 0, 0)),
+            (32, 8, 65537, 8, 128, 64, (2, False, 1, 0, 0)),
+            (32, 32, 8191, 8, 128, 64, (2, True, 1, 0, 0)),
+            (32, 64, 4096, 8, 2048, 64, (1, False, 1, 0, 0)),
+            (32, 64, 32768, 8, 2048, 64, (1, True, 1, 0, 0)),
+            (32, 64, 65536, 8, 2048, 64, (1, True, 1, 0, 0)),
+            (32, 64, 98304, 8, 2048, 64, (1, True, 1, 0, 0)),
+            (32, 64, 131072, 8, 2048, 64, (1, True, 1, 0, 0)),
+            (32, 128, 65535, 8, 32, 64, (2, True, 1, 0, 0)),
+            (32, 512, 257, 8, 8, 64, (2, True, 1, 0, 0)),
+            (32, 512, 4096, 8, 2048, 64, (1, True, 8, 0, 0)),
+            (32, 1024, 257, 8, 8, 64, (2, True, 1, 0, 0)),
+            (32, 2048, 16384, 8, 2048, 64, (1, True, 8, 0, 0)),
+            (32, 4096, 257, 8, 8, 64, (2, True, 1, 0, 0)),
+            (32, 4096, 32768, 8, 2048, 64, (1, True, 8, 0, 0)),
+            (32, 4096, 65536, 8, 2048, 64, (1, True, 8, 0, 32768)),
+            (32, 4096, 131072, 8, 2048, 64, (1, True, 8, 0, 98304)),
+        ]
+        for heads, rows, context, block, capacity, page, requests in lightop_cases:
+            yield heads, "mxfp4", rows, context, block, capacity, page, requests
+
+    for heads, fmt, rows, context, block, capacity, page, request_spec in enumerate_sparse_mqa_logits():
+        print(f"Sparse source={'NV' if request_spec is None else 'LightOp'} fmt={fmt} R={rows} H={heads} "
+              f"D=128 C={context} B={block} M={capacity} P={page} requests={request_spec}", flush=True)
+        rng = random.Random(rows * 1000000 + context + block)
+        sizes = []
+        if request_spec is None:
+            remaining = rows
+            while remaining:
+                size = min(rng.randint(2, 6), remaining)
+                sizes.append(size)
+                remaining -= size
+            lengths = [rng.randint(int(.7 * context) // block, int(1.3 * context) // block) * block for _ in sizes]
+            lengths = [length + j for length, size in zip(lengths, sizes) for j in range(size)]
+        else:
+            requests, causal, cp_world, cp_rank, prefix = request_spec
+            sizes = [rows // requests] * requests
+            sizes[-1] += rows - sum(sizes)
+            lengths = [max(0, (prefix + cp_rank + 1 + cp_world * j if cp_world > 1 else
+                              context - (size - 1 - j) if causal else context) - r * (page + 3))
+                       for r, size in enumerate(sizes) for j in range(size)]
+        request_indices = [r for r, size in enumerate(sizes) for _ in range(size)]
+        counts = [max(1, _ceil_div(max(lengths[start:start + size]), page))
+                  for start, size in zip([0] + list(itertools.accumulate(sizes))[:-1], sizes)]
+        pages, elem_dim = sum(counts), 64 if fmt == "mxfp4" else 128
+        q_fp, q_sf = _sparse_mx_quantize(torch.randn((rows * heads, D), device="cuda", dtype=torch.bfloat16), fmt)
+        q = q_fp.view(rows, 1, heads, elem_dim), q_sf.view(rows, 1, heads)
+        weights = torch.randn((rows, heads), device="cuda", dtype=torch.bfloat16).float()
+        sparse_indices, num_blocks = make_sparse_kv_block_indices(lengths, request_indices, block, capacity, context)
+        page_stride = _ceil_div(page * (elem_dim + 4), 128) * 128
+        storage = torch.empty((pages, page_stride), device="cuda", dtype=torch.uint8)
+        payload = storage[:, :page * elem_dim].view(pages, page, elem_dim)
+        scales = storage[:, page * elem_dim:page * (elem_dim + 4)].view(torch.int32)
+        for begin in range(0, pages, 16384):
+            end = min(begin + 16384, pages)
+            fp, sf = _sparse_mx_quantize(torch.randn(((end - begin) * page, D), device="cuda", dtype=torch.bfloat16), fmt)
+            payload[begin:end].copy_(fp.view(torch.uint8).view(end - begin, page, elem_dim))
+            scales[begin:end].copy_(sf.view(end - begin, page))
+        kv_cache = storage.as_strided((pages, page, 1, elem_dim + 4), (page_stride, elem_dim + 4, elem_dim + 4, 1))
+        indices = torch.tensor(request_indices, device="cuda", dtype=torch.int32)
+        context_lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+        pool = torch.randperm(pages, device="cuda", dtype=torch.int32)
+        table = torch.zeros((len(sizes), max(counts)), device="cuda", dtype=torch.int32)
+        begin = 0
+        for r, count in enumerate(counts):
+            table[r, :count] = pool[begin:begin + count]
+            begin += count
+        block_table = table[indices.long()].contiguous()
+        run_metadata = lambda: get_paged_sparse_mqa_logits_metadata(
+            context_lens, block_table, indices, page, sparse_indices, q[0].dtype, block)
+        metadata = run_metadata()
+        run_sparse = lambda: fp8_fp4_paged_sparse_mqa_logits(
+            q=q, kv_cache=kv_cache, weights=weights, metadata=metadata,
+            num_max_sparse_blocks=capacity, sparse_block_kv=block)
+        logits = run_sparse()
+        token_indices = (sparse_indices[..., None].long() * block + torch.arange(block, device="cuda")).flatten(1)
+        live = torch.arange(capacity * block, device="cuda")[None, :] < torch.tensor(num_blocks, device="cuda")[:, None] * block
+        valid = live & (token_indices < context_lens[:, None])
+        q_ref = _sparse_mx_dequantize(q[0].view(rows, heads, elem_dim), q[1].view(rows, heads), fmt)
+        # The HCU dense API has a different quantization format. Gather the same
+        # selected KV tokens into an independent FP32 reference in bounded chunks.
+        for begin in range(0, rows, 8):
+            end = min(begin + 8, rows)
+            tokens = token_indices[begin:end]
+            physical = block_table[begin:end].gather(1, tokens // page).long()
+            k_ref = _sparse_mx_dequantize(payload[physical, tokens % page], scales[physical, tokens % page], fmt)
+            reference = (torch.bmm(q_ref[begin:end], k_ref.transpose(1, 2)).relu() * weights[begin:end, :, None]).sum(1)
+            mask = valid[begin:end]
+            torch.testing.assert_close(logits[begin:end][mask], reference[mask], atol=1e-3, rtol=5e-6)
+        assert torch.isneginf(logits[~live]).all()
+        for _ in range(30):
+            assert torch.equal(run_sparse()[valid], logits[valid])
+        if benchmark:
+            timings = _bench({"metadata": run_metadata, "sparse": run_sparse})
+            latency = statistics.median(timings["sparse"])
+            flops = 2 * sum(num_blocks) * block * heads * D
+            physical = block_table.gather(1, sparse_indices.long() * block // page).long() * (page // block)
+            physical += sparse_indices.long() % (page // block)
+            union = physical[live[:, ::block]].unique().numel()
+            byte_count = q[0].numel() + q[1].numel() * 4 + weights.numel() * 4 + metadata.numel() + logits.numel() * 4
+            byte_count += union * block * (elem_dim + 4)
+            print(f"  PASS | metadata={statistics.median(timings['metadata']):.2f} us, sparse={latency:.2f} us, "
+                  f"{flops / latency / 1e6:.2f} TFLOPS, effective={byte_count / latency / 1e3:.2f} GB/s", flush=True)
+        else:
+            print("  PASS | reference and 30 bitwise repeats", flush=True)
+        del q, kv_cache, storage, payload, scales, weights, metadata, logits, q_ref, k_ref, reference
+        torch.cuda.empty_cache()
+
+
+def test_sparse_mqa_logits_graph():
+    """One small graph checks FP32 weights, strided operands, remapping and extreme scales."""
+    rows, heads, page, block, capacity = 3, 12, 64, 16, 8
+    for fmt, elem_dim, one, two in (("mxfp4", 64, 0x22, 0x44), ("mxfp8", 128, 0x38, 0x40)):
+        q = torch.full((rows, heads, elem_dim + 1), one, device="cuda", dtype=torch.uint8)[..., :elem_dim]
+        q = q.view(torch.int8 if fmt == "mxfp4" else torch.float8_e4m3fn)
+        sf = torch.empty((rows, heads + 1), device="cuda", dtype=torch.int32)[:, :heads]
+        storage = torch.empty((2, page * (elem_dim + 4) + 1), device="cuda", dtype=torch.uint8)
+        storage[0, :page * elem_dim].fill_(one)
+        storage[1, :page * elem_dim].fill_(two)
+        kv_scales = storage[:, page * elem_dim:page * (elem_dim + 4)]
+        kv = storage[:, :page * (elem_dim + 4)].view(2, page, 1, elem_dim + 4)
+        weights = torch.empty((rows, heads + 2), device="cuda")[:, :heads]
+        weights.copy_(.50005 + torch.arange(heads, device="cuda") * .00002)
+        lens = torch.full((rows,), page, device="cuda", dtype=torch.int32)
+        table = torch.zeros((rows, 1), device="cuda", dtype=torch.int32)
+        ids = torch.arange(rows, device="cuda", dtype=torch.int32)
+        candidates = torch.arange(capacity, device="cuda", dtype=torch.int32).clamp_max(3).expand(rows, -1).contiguous()
+        output = torch.empty((rows, capacity * block + 4), device="cuda")[:, :capacity * block]
+        def run():
+            metadata = get_paged_sparse_mqa_logits_metadata(lens, table, ids, page, candidates, q.dtype, block)
+            return fp8_fp4_paged_sparse_mqa_logits((q, sf), kv, weights, metadata, capacity, block,
+                                                  context_lens=lens, sparse_kv_block_indices=candidates, output=output)
+        sf.fill_(0x7f7f7f7f)
+        kv_scales.fill_(127)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                run()
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = run()
+        for qexp, kexp in ((127, 127), (254, 0), (0, 254), (0, 127), (95, 159), (96, 158), (160, 94), (161, 93)):
+            print(f"Sparse graph fmt={fmt} R3 H12 D128 C64 B16 M8 P64 qexp={qexp} kexp={kexp}", flush=True)
+            sf.fill_((qexp * 0x01010101 + 2**31) % 2**32 - 2**31)
+            kv_scales.fill_(kexp)
+            table.fill_(1 - int(table[0, 0]))
+            graph.replay()
+            torch.cuda.synchronize()
+            expected = torch.ldexp(weights.sum(1) * (D * (1 + int(table[0, 0]))),
+                                   torch.full((rows,), qexp + kexp - 254, device="cuda", dtype=torch.int32))
+            torch.testing.assert_close(captured[:, :page], expected[:, None].expand(rows, page), atol=0, rtol=5e-6)
+            assert captured.data_ptr() == output.data_ptr() and torch.isneginf(captured[:, page:]).all()
+        lens.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.isneginf(captured).all()
+        print("  PASS | graph, reciprocal scales, strides and empty contexts", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-benchmark", action="store_true", help="run the same complete matrix without timing")
@@ -1071,6 +1369,8 @@ def main():
     test_paged_mqa_logits_graph()
     for clean in (True, False):
         test_paged_mqa_logits_api(clean)
+    test_sparse_mqa_logits(benchmark=not args.no_benchmark)
+    test_sparse_mqa_logits_graph()
     print("\nAll paged_mqa_logits tests passed.", flush=True)
 
 
