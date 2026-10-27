@@ -15,6 +15,7 @@ modes:
   - 1642
   - 1644
   - 2282
+  - 1070
 
 # 需要走 persistent 分支的 MODE 集合(列表形式,脚本内部会转换为 set)
 persistent_modes:
@@ -33,7 +34,7 @@ mode_default_mult:
   1642: 2
 
 # Values swept for each persistent mode; ordinary-grid modes run once.
-multipliers: [1, 2, 3, 4, 8]
+multipliers: [1, 2, 3, 4, 8, 12, 16, 32]
 
 # =======================================================
 # 矩阵/形状扫描配置
@@ -47,14 +48,14 @@ cases: masked_cases.yml
 # =======================================================
 
 # 监控 / 计算所用的 HCU 编号
-gpu: 3
+gpu: 2
 
 # 每个 expert 分配的最大 M 维(激活行数上限,需 >= EXPECTED 里的最大值)
 m: 2048
 
 # 基准测试节奏
 warmup: 8
-iters: 40
+iters: 20
 repeats: 3
 
 # 原始测量结果 CSV 输出路径(相对本 yml 目录 or 绝对路径)
@@ -70,8 +71,14 @@ emit_config: True
 emit_only: false
 # emit_only: True
 
+# 是否只执行 emit_aggregate_configs 聚合逻辑
+#   - 读取 config_root/arch/w4a8_masked_hipc 下已有的 *_E*_N*_K*.json,
+#     按众数汇总出 *_N*_K*.json 与 *_DEFAULT*.json, 不解析 CSV、不跑 kernel
+#   - 为 True 时优先级高于 emit_only
+aggregate_only: false
+
 # JSON 配置输出的架构子目录
-arch: gfx938        # 可选: gfx936 / gfx938
+arch: gfx936        # 可选: gfx936 / gfx938
 
 # JSON 配置输出根目录
 #   - 留空 / null: 默认为本 yml 同目录(即输出到脚本同目录)

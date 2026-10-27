@@ -3,10 +3,12 @@ import csv
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
 
 import yaml
 
@@ -46,10 +48,24 @@ CONFIG_DEFAULTS = {
     "resume": False,
     "emit_config": False,
     "emit_only": False,
+    "aggregate_only": False,
     "arch": "gfx938",
     "config_root": None,
 }
 ARCH_CHOICES = ("gfx936", "gfx938", "gfx92a")
+# 只有这些架构才区分 CU（文件名带 _CU 后缀、聚合时按 CU 分组），其余架构忽略 CU
+CU_DISTINGUISH_ARCHS = ("gfx938")
+
+W4A8_HIPC_CONFIG_DIR = "w4a8_masked_hipc"
+W4A8_HIPC_CONFIG_PREFIX = "DEEPGEMM_W4A8_MASKED_HIPC"
+EXPERT_CONFIG_PATTERN = re.compile(
+    rf"^{W4A8_HIPC_CONFIG_PREFIX}_E(?P<e>\d+)_N(?P<n>\d+)_K(?P<k>\d+)"
+    r"(?:_CU(?P<cus>\d+))?\.json$"
+)
+SHAPE_CONFIG_PATTERN = re.compile(
+    rf"^{W4A8_HIPC_CONFIG_PREFIX}_N(?P<n>\d+)_K(?P<k>\d+)"
+    r"(?:_CU(?P<cus>\d+))?\.json$"
+)
 
 torch = None
 triton = None
@@ -251,6 +267,7 @@ def tuning_candidates(multipliers):
 
 
 def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
+    use_cu = arch in CU_DISTINGUISH_ARCHS
     latest_by_candidate = {}
     with open(csv_path, newline="") as file:
         reader = csv.DictReader(file)
@@ -259,7 +276,7 @@ def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
         for row in reader:
             try:
                 key = (
-                    int(row["num_cus"]),
+                    int(row["num_cus"]) if use_cu else 0,
                     int(row["E"]),
                     int(row["N"]),
                     int(row["K"]),
@@ -270,7 +287,7 @@ def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
                 median_cost = float(row["median_cost_us"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if key[0] <= 0 or mode not in MODES or multiplier < 0:
+            if (use_cu and key[0] <= 0) or mode not in MODES or multiplier < 0:
                 continue
             latest_by_candidate[key + (mode, multiplier)] = median_cost
 
@@ -285,11 +302,12 @@ def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
 
     configs_by_file = {}
     for (num_cus, e, n, k, expected), (_, mode, multiplier) in best_by_case.items():
+        suffix = f"_CU{num_cus}" if use_cu else ""
         path = os.path.join(
             config_root,
             arch,
-            "w4a8_masked_hipc",
-            f"DEEPGEMM_W4A8_MASKED_HIPC_E{e}_N{n}_K{k}_CU{num_cus}.json",
+            W4A8_HIPC_CONFIG_DIR,
+            f"{W4A8_HIPC_CONFIG_PREFIX}_E{e}_N{n}_K{k}{suffix}.json",
         )
         configs_by_file.setdefault(path, {})[str(expected)] = config_for_mode(mode, multiplier)
 
@@ -300,6 +318,123 @@ def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
             json.dump({"configs": ordered}, file, indent=4)
             file.write("\n")
         print(f"WRITE {path}", flush=True)
+
+
+def load_config_file(config_path: str) -> dict:
+    with open(config_path) as file:
+        data = json.load(file)
+    configs = data.get("configs", data) if isinstance(data, dict) else {}
+    return configs if isinstance(configs, dict) else {}
+
+
+def modal_value(values):
+    counts = Counter(values)
+    return min(counts, key=lambda value: (-counts[value], value))
+
+
+def modal_config(configs) -> dict | None:
+    modes = []
+    for config in configs:
+        if not isinstance(config, dict):
+            continue
+        try:
+            modes.append(int(config["MODE"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not modes:
+        return None
+
+    mode = modal_value(modes)
+    multipliers = []
+    for config in configs:
+        if not isinstance(config, dict):
+            continue
+        try:
+            if int(config["MODE"]) != mode:
+                continue
+            multipliers.append(int(config["PERSISTENT_MULTIPLIER"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    result = {"MODE": mode}
+    if multipliers:
+        result["PERSISTENT_MULTIPLIER"] = modal_value(multipliers)
+    return result
+
+
+def merge_configs(configs_list) -> dict:
+    by_expected = {}
+    for configs in configs_list:
+        for key, config in configs.items():
+            try:
+                expected = int(key)
+            except (TypeError, ValueError):
+                continue
+            by_expected.setdefault(expected, []).append(config)
+
+    merged = {}
+    for expected, configs in by_expected.items():
+        picked = modal_config(configs)
+        if picked is not None:
+            merged[str(expected)] = picked
+    return {key: merged[key] for key in sorted(merged, key=int)}
+
+
+def write_config_file(config_path: str, configs: dict) -> None:
+    os.makedirs(os.path.dirname(config_path), exist_ok=True)
+    with open(config_path, "w") as file:
+        json.dump({"configs": configs}, file, indent=4)
+        file.write("\n")
+    print(f"WRITE {config_path}", flush=True)
+
+
+def emit_aggregate_configs(arch: str, config_root: str) -> None:
+    use_cu = arch in CU_DISTINGUISH_ARCHS
+    config_dir = os.path.join(config_root, arch, W4A8_HIPC_CONFIG_DIR)
+    if not os.path.isdir(config_dir):
+        print(f"SKIP aggregate configs, directory not found: {config_dir}", flush=True)
+        return
+
+    expert_files = {}
+    for name in sorted(os.listdir(config_dir)):
+        match = EXPERT_CONFIG_PATTERN.match(name)
+        if not match:
+            continue
+        if not use_cu and match["cus"] is not None:
+            continue
+        key = (int(match["n"]), int(match["k"]), match["cus"])
+        expert_files.setdefault(key, []).append(os.path.join(config_dir, name))
+
+    # XXXX_Nn_Kk.json: 同形状、同 CU 下的各 E 配置文件逐 expected_m 取众数
+    for (n, k, cus), paths in sorted(
+        expert_files.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "")
+    ):
+        merged = merge_configs([load_config_file(path) for path in paths])
+        if not merged:
+            continue
+        suffix = f"_CU{cus}" if cus else ""
+        write_config_file(
+            os.path.join(config_dir, f"{W4A8_HIPC_CONFIG_PREFIX}_N{n}_K{k}{suffix}.json"), merged
+        )
+
+    shape_files = {}
+    for name in sorted(os.listdir(config_dir)):
+        match = SHAPE_CONFIG_PATTERN.match(name)
+        if not match:
+            continue
+        if not use_cu and match["cus"] is not None:
+            continue
+        shape_files.setdefault(match["cus"], []).append(os.path.join(config_dir, name))
+
+    # XXXX_DEFAULT.json: 同 CU 下的各 Nn_Kk 配置文件逐 expected_m 取众数
+    for cus, paths in sorted(shape_files.items(), key=lambda item: item[0] or ""):
+        merged = merge_configs([load_config_file(path) for path in paths])
+        if not merged:
+            continue
+        suffix = f"_CU{cus}" if cus else ""
+        write_config_file(
+            os.path.join(config_dir, f"{W4A8_HIPC_CONFIG_PREFIX}_DEFAULT{suffix}.json"), merged
+        )
 
 
 def main() -> None:
@@ -321,23 +456,32 @@ def main() -> None:
     print(f"  out={cfg.out}", flush=True)
     print(f"  arch={cfg.arch} config_root={cfg.config_root}", flush=True)
     print(
-        f"  resume={cfg.resume} emit_config={cfg.emit_config} emit_only={cfg.emit_only}",
+        f"  resume={cfg.resume} emit_config={cfg.emit_config} "
+        f"emit_only={cfg.emit_only} aggregate_only={cfg.aggregate_only}",
         flush=True,
     )
 
+    if cfg.aggregate_only:
+        emit_aggregate_configs(cfg.arch, cfg.config_root)
+        return
+
     if cfg.emit_only:
         emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root)
+        emit_aggregate_configs(cfg.arch, cfg.config_root)
         return
 
     if int(os.environ.get("DEEPGEMM_W4A8_MASKED_PERSISTENT_MULT", "0")) > 0:
         raise ValueError("unset DEEPGEMM_W4A8_MASKED_PERSISTENT_MULT before tuning; it overrides candidates")
     import_runtime_deps()
     torch.cuda.set_device(cfg.gpu)
-    from deepgemm.configs.w4a8_masked_hipc import _current_num_cus
+    if cfg.arch in CU_DISTINGUISH_ARCHS:
+        from deepgemm.configs.w4a8_masked_hipc import _current_num_cus
 
-    num_cus = _current_num_cus()
-    if num_cus is None or num_cus <= 0:
-        raise RuntimeError("could not determine the CU count for tuning")
+        num_cus = _current_num_cus()
+        if num_cus is None or num_cus <= 0:
+            raise RuntimeError("could not determine the CU count for tuning")
+    else:
+        num_cus = 0
     print(f"  num_cus={num_cus}", flush=True)
     candidates = tuning_candidates(cfg.multipliers)
 
@@ -462,6 +606,7 @@ def main() -> None:
     print(f"DONE {cfg.out}", flush=True)
     if cfg.emit_config:
         emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root)
+        emit_aggregate_configs(cfg.arch, cfg.config_root)
 
 
 if __name__ == "__main__":

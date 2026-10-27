@@ -59,7 +59,6 @@ def _config_file_candidates(
     if experts is not None:
         expert_candidates = (
             os.path.join(arch_config_dir, f"DEEPGEMM_W4A8_MASKED_HIPC_E{experts}_N{n}_K{k}.json"),
-            os.path.join(arch_config_dir, f"DEEPGEMM_W4A8_MASKED_HIPC_E{experts}.json"),
         )
     arch_candidates = (
         *expert_candidates,
@@ -114,7 +113,7 @@ def select_w4a8_hipc_masked_config(
     arch = _current_gfx_arch()
     n, k = int(n), int(k)
     experts = None if experts is None else int(experts)
-    num_cus = _current_num_cus()
+    num_cus = _current_num_cus() if arch == "gfx938" else None
     config_infos = _load_w4a8_masked_hipc_config(
         arch, n, k, experts, num_cus
     )
