@@ -311,11 +311,10 @@ void mega_moe_fp8_kernel_unified(
 
     // =====================================================================
     // Shared memory layout
-    //   LL: Dynamic [expert_count][smem_l2_out]; Static [expert_counts]
-    //       [math_amax] [l2_scale_table]
+    //   LL: Dynamic [expert_count][smem_l2_out]; Static [math_amax]
+    //       [l2_scale_table]
     //   HT: Dynamic: [expert_count(num_experts)]
-    //       Static: [a_lds_ht(stages*BM*BK)] [expert_counts] [silu_result]
-    //               [warp_amax]
+    //       Static: [a_lds_ht(stages*BM*BK)] [silu_result] [warp_amax]
     // =====================================================================
     extern __shared__ __align__(1024) uint8_t smem_buffer[];
 
@@ -331,12 +330,8 @@ void mega_moe_fp8_kernel_unified(
                ? 4u : 3u);
     __shared__ __align__(16) char a_lds_ht[kLLGemm ? 16 : kAStagesHT * BLOCK_M * BLOCK_K];
 
-    // Per-warp expert counts for scheduler (static SMEM). Sized by the same
-    // stride the scheduler indexes with: specialized topology folds epl
-    // (48 -> 1 slot/lane, 12KB -> 3KB); generic keeps the runtime max.
-    constexpr uint32_t kSchedExpertsPerLane =
-        (kNumExpertsPerRank != 0) ? epl : static_cast<uint32_t>(kMaxExpertsPerLane);
-    __shared__ uint32_t smem_expert_counts[kNumTotalWarps * kWarpSizeLocal * kSchedExpertsPerLane];
+    // Per-warp expert counts for the scheduler live in registers now
+    // (MegaMoEScheduler::stored_expert_counts); no SMEM table needed.
 
     // BM256 unified scratch (8KB): the dispatch-phase expert_count table
     // (dispatch blocks only) aliases the L1 row-amax atomic-max table
@@ -457,8 +452,7 @@ void mega_moe_fp8_kernel_unified(
         L2_SHAPE_N, L2_SHAPE_K,
         kNumEpilogueSMs,    // kNumSMs: epilogue block stride
         kNumExpertsPerRank, kNumRanks>;
-    Scheduler scheduler(workspace, epr, nr,
-                        smem_expert_counts + warp_idx * kWarpSizeLocal * kSchedExpertsPerLane);
+    Scheduler scheduler(workspace, epr, nr);
     if (!is_dispatch_block) {
         scheduler.block_idx = epilogue_sm_idx;
     }
@@ -471,8 +465,7 @@ void mega_moe_fp8_kernel_unified(
         L2_SHAPE_N, L2_SHAPE_K,
         kNumSMs,            // kNumSMs: ALL blocks for L2
         kNumExpertsPerRank, kNumRanks>;
-    L2Scheduler l2_scheduler(workspace, epr, nr,
-                             smem_expert_counts + warp_idx * kWarpSizeLocal * kSchedExpertsPerLane);
+    L2Scheduler l2_scheduler(workspace, epr, nr);
     l2_scheduler.block_idx = sm_idx;  // all blocks use their global SM index
 
     // =====================================================================
@@ -1194,9 +1187,12 @@ void mega_moe_fp8_kernel_unified(
     // =====================================================================
     {
         // Dispatch blocks need to fetch expert recv counts for L2 scheduling.
-        // Epilogue blocks already did this in for_each_l1_block.
+        // Epilogue blocks already fetched them via for_each_l1_block on
+        // `scheduler` — copy its per-lane register cache (no memory traffic).
         if (is_dispatch_block) {
             l2_scheduler.fetch_expert_recv_count();
+        } else {
+            l2_scheduler.copy_expert_counts_from(scheduler);
         }
 
         // Re-initialize subset barrier state for L2 GEMM

@@ -40,8 +40,7 @@ struct MegaMoEScheduler {
 
     // Per-lane expert slot count: folds to ceil(kNumExpertsPerRank/kWarpSize)
     // when topology is specialized (48 -> 1), else stays at the runtime max.
-    // Used as the smem_expert_counts index stride, so the kernel must size the
-    // array with the same expression.
+    // Bounds the stored_expert_counts register array.
     static constexpr uint32_t kExpertsPerLane =
         (kNumExpertsPerRank != 0)
             ? (kNumExpertsPerRank + kWarpSize - 1) / kWarpSize
@@ -51,10 +50,11 @@ struct MegaMoEScheduler {
     const uint32_t num_experts_per_rank_;
     const uint32_t num_ranks_;
 
-    // Per-lane cached token counts stored in shared memory to reduce VGPR pressure.
-    // smem_expert_counts[lane_id * kExpertsPerLane + i] holds
-    // expert (i * 64 + lane_id)'s count.
-    uint32_t* smem_expert_counts;  // [kWarpSize * kExpertsPerLane] in shared memory
+    // Per-lane cached token counts kept in registers.  Every access is
+    // inside a #pragma unroll loop with a compile-time index, so the
+    // array stays in registers (never demoted to local memory).
+    // stored_expert_counts[i] holds expert (i * 64 + lane_id)'s count.
+    uint32_t stored_expert_counts[kExpertsPerLane];
 
     BlockPhase next_phase = BlockPhase::Linear1;
     uint32_t current_local_expert_idx = 0;
@@ -66,19 +66,33 @@ struct MegaMoEScheduler {
 
     __device__ MegaMoEScheduler(const HCUMegaMoeWorkspace<kNumExpertsPerRank, kNumRanks>& ws,
                                  uint32_t experts_per_rank,
-                                 uint32_t ranks,
-                                 uint32_t* smem_expert_counts_ptr)
-        : workspace(ws), num_experts_per_rank_(experts_per_rank), num_ranks_(ranks),
-          smem_expert_counts(smem_expert_counts_ptr) {
+                                 uint32_t ranks)
+        : workspace(ws), num_experts_per_rank_(experts_per_rank), num_ranks_(ranks) {
+        #pragma unroll
+        for (uint32_t i = 0; i < kExpertsPerLane; ++i)
+            stored_expert_counts[i] = 0;
         block_idx = blockIdx.x;
     }
 
-    // Accessor for per-lane expert count 鈥?replaces stored_num_tokens_per_expert[i]
+    // Accessor for per-lane expert count — replaces stored_num_tokens_per_expert[i]
     __device__ uint32_t get_stored_expert_count(uint32_t i) const {
-        return smem_expert_counts[lane_id() * kExpertsPerLane + i];
+        return stored_expert_counts[i];
     }
     __device__ void set_stored_expert_count(uint32_t i, uint32_t val) {
-        smem_expert_counts[lane_id() * kExpertsPerLane + i] = val;
+        stored_expert_counts[i] = val;
+    }
+
+    // Copy the per-lane count cache from another scheduler instantiation —
+    // used when the L1 scheduler already fetched it for this warp, avoiding
+    // a second GMEM fetch pass.
+    template <typename Other>
+    __device__ void copy_expert_counts_from(const Other& src) {
+        const uint32_t epl = get_num_experts_per_lane();
+        #pragma unroll
+        for (uint32_t i = 0; i < kExpertsPerLane; ++i) {
+            if (i >= epl) break;
+            stored_expert_counts[i] = src.stored_expert_counts[i];
+        }
     }
 
     // Accessors fold to compile-time constants when topology is specialized.
