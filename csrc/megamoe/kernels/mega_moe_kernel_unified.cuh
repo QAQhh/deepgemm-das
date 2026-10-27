@@ -884,8 +884,9 @@ void mega_moe_fp8_kernel_unified(
                                          uint32_t num_k_blocks,
                                          uint32_t m_blk, uint32_t n_blk) {
             const uint32_t valid_m = scheduler.get_valid_m();
-            const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_blk;
-            const uint32_t m_idx = pool_block_idx * BLOCK_M;
+            const uint32_t pool_block_idx = broadcast_lane0(
+                scheduler.get_current_pool_block_offset() + m_blk);
+            const uint32_t m_idx = broadcast_lane0(pool_block_idx * BLOCK_M);
 
             // Ring-buffer mapping: the L1 staging read uses the physical slot
             // (ring_block_idx * BLOCK_M); L2 writes and metadata keep the full
@@ -896,8 +897,8 @@ void mega_moe_fp8_kernel_unified(
             if constexpr (kUseRingBuffer) {
                 const uint32_t ring_blocks =
                     workspace.num_l1_pool_tokens / BLOCK_M;
-                ring_block_idx = pool_block_idx % ring_blocks;
-                ring_gen = pool_block_idx / ring_blocks;
+                ring_block_idx = broadcast_lane0(pool_block_idx % ring_blocks);
+                ring_gen = broadcast_lane0(pool_block_idx / ring_blocks);
                 l1_m_idx = ring_block_idx * BLOCK_M;
             }
 
@@ -1056,8 +1057,10 @@ void mega_moe_fp8_kernel_unified(
                 }
             } else {
                 // ---- HT GEMM: gemm_ht_tile over Marlin-permuted weights ----
-                const int expert_b_base_l1 = expert_idx * L1_SHAPE_N * L1_SHAPE_K;
-                const float* matrixB_scale = l1_weights_scale + expert_idx * L1_SHAPE_N;
+                const int expert_b_base_l1 = broadcast_lane0(
+                    expert_idx * L1_SHAPE_N * L1_SHAPE_K);
+                const float* matrixB_scale = l1_weights_scale +
+                    broadcast_lane0(expert_idx * L1_SHAPE_N);
 
 #if DG_MEGAMOE_DBUG
                 if (epilogue_warp_idx == 0 && lane == 0 && sm_idx == kNumDispatchSMs) {
@@ -1271,8 +1274,9 @@ void mega_moe_fp8_kernel_unified(
                                             uint32_t num_k_blocks,
                                             uint32_t m_blk, uint32_t n_blk) {
             const uint32_t valid_m = l2_scheduler.get_valid_m();
-            const uint32_t pool_block_idx = l2_scheduler.get_current_pool_block_offset() + m_blk;
-            const uint32_t m_idx = pool_block_idx * BLOCK_M;
+            const uint32_t pool_block_idx = broadcast_lane0(
+                l2_scheduler.get_current_pool_block_offset() + m_blk);
+            const uint32_t m_idx = broadcast_lane0(pool_block_idx * BLOCK_M);
 
             // ============ L2 GEMM ============
             // l2_token/l2_sf were written by the fused L1 epilogues; blocks
@@ -1404,13 +1408,15 @@ void mega_moe_fp8_kernel_unified(
                 }
             } else {
                 // ---- HT GEMM: Marlin permuted weights, direct GMEM output ----
-                const int expert_b_base_l2 = expert_idx * L2_SHAPE_N * L2_SHAPE_K;
+                const int expert_b_base_l2 = broadcast_lane0(
+                    expert_idx * L2_SHAPE_N * L2_SHAPE_K);
                 // A scales: per-token group-wise [kL2Groups] floats written by
                 // the fused L1 epilogue.
                 const float* matrixA_scale =
                     slices.l2_sf_buffer.get_data_buffer<float>(0) +
                     m_idx * kL2Groups;
-                const float* matrixB_scale = l2_weights_scale + expert_idx * L2_SHAPE_N;
+                const float* matrixB_scale = l2_weights_scale +
+                    broadcast_lane0(expert_idx * L2_SHAPE_N);
 
 #if DG_MEGAMOE_DBUG
                 if (epilogue_warp_idx == 0 && lane == 0 && sm_idx == 0) {

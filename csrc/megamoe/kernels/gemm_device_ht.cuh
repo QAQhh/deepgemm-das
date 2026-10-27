@@ -15,6 +15,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include "params.h"
+#include "warp_reduce.cuh"       // broadcast_lane0
 #include "activation_device.cuh"  // swiglu_nv
 
 namespace deep_gemm::mega::hcu {
@@ -458,7 +459,7 @@ __device__ void gemm_ht_tile_bm128_bk64(
 
     // Remap thread index for math warps
     const uint32_t math_tid = threadIdx.x - math_warp_offset;
-    const int warp_id = math_tid / kWarpSize;
+    const int warp_id = broadcast_lane0(math_tid / kWarpSize);
     const int lane_id = math_tid % kWarpSize;
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
@@ -489,14 +490,14 @@ __device__ void gemm_ht_tile_bm128_bk64(
     // b_k_inner==0.  Hoist the per-fragment constant out of the K loop --
     // each buffer_load then costs one IADD instead of ~10 ALU ops.
     const int b_stride_bytes = b_n_tiles * 4 * kMmacCols * 16;
-    int b_off_base[kNFragments];
-    #pragma unroll
-    for (int f = 0; f < kNFragments; ++f) {
-        const int logical_n = logical_n_base + f * kMmacCols;
-        b_off_base[f] = expert_b_base +
-            ((logical_n / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
-            (logical_n & (kMmacCols - 1)) * 16;
-    }
+    // Per-frag byte offset is affine: logical_n advances exactly one
+    // 16-col group per fragment, so b_off(f) = b_off0 + f*(4*16*16).
+    // One scalar instead of a kNFragments table (the f*step term folds
+    // into the load's immediate add).
+    const int b_off_base0 = expert_b_base +
+        ((logical_n_base / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
+        (logical_n_base & (kMmacCols - 1)) * 16;
+    constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
     // Accumulators
     using MmaT = GemmMmaTraits<kIsInt8>;
@@ -558,7 +559,8 @@ __device__ void gemm_ht_tile_bm128_bk64(
             _Pragma("unroll")                                                  \
             for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {             \
                 buffer_load_i32x4_ht(matrixB_w6, B_SEL(n_frag).i32x4,          \
-                                     b_off_base[n_frag] +                    \
+                                     b_off_base0 +                           \
+                                     (n_frag) * kBOffFragStep +             \
                                      (KT) * b_stride_bytes);                 \
             }                                                                  \
         } while (0)
@@ -878,7 +880,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
 
     // Remap thread index for math warps
     const uint32_t math_tid = threadIdx.x - math_warp_offset;
-    const int warp_id = math_tid / kWarpSize;
+    const int warp_id = broadcast_lane0(math_tid / kWarpSize);
     const int lane_id = math_tid % kWarpSize;
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
@@ -906,14 +908,14 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // b_k_inner==0.  Hoist the per-fragment constant out of the K loop --
     // each buffer_load then costs one IADD instead of ~10 ALU ops.
     const int b_stride_bytes = b_n_tiles * 4 * kMmacCols * 16;
-    int b_off_base[kNFragments];
-    #pragma unroll
-    for (int f = 0; f < kNFragments; ++f) {
-        const int logical_n = logical_n_base + f * kMmacCols;
-        b_off_base[f] = expert_b_base +
-            ((logical_n / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
-            (logical_n & (kMmacCols - 1)) * 16;
-    }
+    // Per-frag byte offset is affine: logical_n advances exactly one
+    // 16-col group per fragment, so b_off(f) = b_off0 + f*(4*16*16).
+    // One scalar instead of a kNFragments table (the f*step term folds
+    // into the load's immediate add).
+    const int b_off_base0 = expert_b_base +
+        ((logical_n_base / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
+        (logical_n_base & (kMmacCols - 1)) * 16;
+    constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
     // Accumulators
     using MmaT = GemmMmaTraits<kIsInt8>;
@@ -970,7 +972,8 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             _Pragma("unroll")                                                  \
             for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {             \
                 buffer_load_i32x4_ht(matrixB_w6, B_SEL(n_frag).i32x4,          \
-                                     b_off_base[n_frag] +                    \
+                                     b_off_base0 +                           \
+                                     (n_frag) * kBOffFragStep +             \
                                      (KT) * b_stride_bytes);                 \
             }                                                                  \
         } while (0)
@@ -1126,6 +1129,13 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             wait_lgkmcnt0_subset_barrier_ht(p_bar_count, p_bar_sense, NUM_WARPS);
         }
     }
+    // Opaque fence: derived per-row address tables ((m_idx+row)*ih,
+    // row*K, (m_idx+row)*sf) must rematerialize inside the epilogue
+    // instead of living across the whole K loop as early-hoisted
+    // temporaries.  '+s' keeps the pointers in SGPRs (they are uniform)
+    // while making them opaque so SCEV cannot pre-form the row table.
+    asm volatile("" : "+s"(l2_token_out), "+s"(l2_sf), "+s"(matrixA_scale),
+                      "+s"(matrixB_scale));
     #pragma unroll
     for (int mh = 0; mh < (kMSubtiles + kMHalf - 1) / kMHalf; ++mh) {
     // Phase 1: dequant + SwiGLU -> packed BF16 silu values in regs.
@@ -1369,7 +1379,7 @@ __device__ void gemm_ht_tile_bm64_bk128(
     };
 
     const uint32_t math_tid = threadIdx.x - math_warp_offset;
-    const int warp_id = math_tid / kWarpSize;
+    const int warp_id = broadcast_lane0(math_tid / kWarpSize);
     const int lane_id = math_tid % kWarpSize;
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
@@ -1391,14 +1401,14 @@ __device__ void gemm_ht_tile_bm64_bk128(
     // b_k_inner==0.  Hoist the per-fragment constant out of the K loop --
     // each buffer_load then costs one IADD instead of ~10 ALU ops.
     const int b_stride_bytes = b_n_tiles * 4 * kMmacCols * 16;
-    int b_off_base[kNFragments];
-    #pragma unroll
-    for (int f = 0; f < kNFragments; ++f) {
-        const int logical_n = logical_n_base + f * kMmacCols;
-        b_off_base[f] = expert_b_base +
-            ((logical_n / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
-            (logical_n & (kMmacCols - 1)) * 16;
-    }
+    // Per-frag byte offset is affine: logical_n advances exactly one
+    // 16-col group per fragment, so b_off(f) = b_off0 + f*(4*16*16).
+    // One scalar instead of a kNFragments table (the f*step term folds
+    // into the load's immediate add).
+    const int b_off_base0 = expert_b_base +
+        ((logical_n_base / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
+        (logical_n_base & (kMmacCols - 1)) * 16;
+    constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
     using MmaT = GemmMmaTraits<kIsInt8>;
     typename MmaT::acc_t acc[kMSubtiles][kNFragments];
@@ -1688,7 +1698,7 @@ __device__ void gemm_ht_tile_bm64_bk128_silu_quant(
     constexpr int kAStages = kAStagesArg;
 
     const uint32_t math_tid = threadIdx.x - math_warp_offset;
-    const int warp_id = math_tid / kWarpSize;
+    const int warp_id = broadcast_lane0(math_tid / kWarpSize);
     const int lane_id = math_tid % kWarpSize;
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
@@ -1743,14 +1753,14 @@ __device__ void gemm_ht_tile_bm64_bk128_silu_quant(
     // b_k_inner==0.  Hoist the per-fragment constant out of the K loop --
     // each buffer_load then costs one IADD instead of ~10 ALU ops.
     const int b_stride_bytes = b_n_tiles * 4 * kMmacCols * 16;
-    int b_off_base[kNFragments];
-    #pragma unroll
-    for (int f = 0; f < kNFragments; ++f) {
-        const int logical_n = logical_n_base + f * kMmacCols;
-        b_off_base[f] = expert_b_base +
-            ((logical_n / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
-            (logical_n & (kMmacCols - 1)) * 16;
-    }
+    // Per-frag byte offset is affine: logical_n advances exactly one
+    // 16-col group per fragment, so b_off(f) = b_off0 + f*(4*16*16).
+    // One scalar instead of a kNFragments table (the f*step term folds
+    // into the load's immediate add).
+    const int b_off_base0 = expert_b_base +
+        ((logical_n_base / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
+        (logical_n_base & (kMmacCols - 1)) * 16;
+    constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
     using MmaT = GemmMmaTraits<kIsInt8>;
     typename MmaT::acc_t acc[kMSubtiles][kNFragments];
@@ -2194,7 +2204,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     };
 
     const uint32_t math_tid = threadIdx.x - math_warp_offset;
-    const int warp_id = math_tid / kWarpSize;
+    const int warp_id = broadcast_lane0(math_tid / kWarpSize);
     const int lane_id = math_tid % kWarpSize;
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
@@ -2220,14 +2230,14 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // b_k_inner==0.  Hoist the per-fragment constant out of the K loop --
     // each buffer_load then costs one IADD instead of ~10 ALU ops.
     const int b_stride_bytes = b_n_tiles * 4 * kMmacCols * 16;
-    int b_off_base[kNFragments];
-    #pragma unroll
-    for (int f = 0; f < kNFragments; ++f) {
-        const int logical_n = logical_n_base + f * kMmacCols;
-        b_off_base[f] = expert_b_base +
-            ((logical_n / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
-            (logical_n & (kMmacCols - 1)) * 16;
-    }
+    // Per-frag byte offset is affine: logical_n advances exactly one
+    // 16-col group per fragment, so b_off(f) = b_off0 + f*(4*16*16).
+    // One scalar instead of a kNFragments table (the f*step term folds
+    // into the load's immediate add).
+    const int b_off_base0 = expert_b_base +
+        ((logical_n_base / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
+        (logical_n_base & (kMmacCols - 1)) * 16;
+    constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
     using MmaT = GemmMmaTraits<kIsInt8>;
     typename MmaT::acc_t acc[kMSubtiles][kNFragments];
@@ -2319,7 +2329,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             _Pragma("unroll")                                                  \
             for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {             \
                 buffer_load_i32x4_ht(matrixB_w6, B_SEL(n_frag).i32x4,          \
-                                     b_off_base[n_frag] +                    \
+                                     b_off_base0 +                           \
+                                     (n_frag) * kBOffFragStep +             \
                                      (KT) * b_stride_bytes);                 \
             }                                                                  \
         } while (0)
@@ -2585,7 +2596,7 @@ __device__ void gemm_ht_tile_bm256_bk64_silu_quant(
     auto stage_sync_drain = [&]() { wait_vmcnt_all_barrier_ht<0>(); };
 
     const uint32_t math_tid = threadIdx.x - math_warp_offset;
-    const int warp_id = math_tid / kWarpSize;   // 0..15
+    const int warp_id = broadcast_lane0(math_tid / kWarpSize);   // 0..15
     const int lane_id = math_tid % kWarpSize;
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
@@ -2975,7 +2986,7 @@ __device__ void gemm_ht_tile_bm256_bk64_groupwise(
     };
 
     const uint32_t math_tid = threadIdx.x - math_warp_offset;
-    const int warp_id = math_tid / kWarpSize;
+    const int warp_id = broadcast_lane0(math_tid / kWarpSize);
     const int lane_id = math_tid % kWarpSize;
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
@@ -3253,7 +3264,7 @@ __device__ void gemm_ht_tile_bm64_bk128_groupwise(
     constexpr int kAStages = kAStagesArg;
 
     const uint32_t math_tid = threadIdx.x - math_warp_offset;
-    const int warp_id = math_tid / kWarpSize;
+    const int warp_id = broadcast_lane0(math_tid / kWarpSize);
     const int lane_id = math_tid % kWarpSize;
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
@@ -3308,14 +3319,14 @@ __device__ void gemm_ht_tile_bm64_bk128_groupwise(
     // b_k_inner==0.  Hoist the per-fragment constant out of the K loop --
     // each buffer_load then costs one IADD instead of ~10 ALU ops.
     const int b_stride_bytes = b_n_tiles * 4 * kMmacCols * 16;
-    int b_off_base[kNFragments];
-    #pragma unroll
-    for (int f = 0; f < kNFragments; ++f) {
-        const int logical_n = logical_n_base + f * kMmacCols;
-        b_off_base[f] = expert_b_base +
-            ((logical_n / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
-            (logical_n & (kMmacCols - 1)) * 16;
-    }
+    // Per-frag byte offset is affine: logical_n advances exactly one
+    // 16-col group per fragment, so b_off(f) = b_off0 + f*(4*16*16).
+    // One scalar instead of a kNFragments table (the f*step term folds
+    // into the load's immediate add).
+    const int b_off_base0 = expert_b_base +
+        ((logical_n_base / kMmacCols) * 4 + lane_group) * (kMmacCols * 16) +
+        (logical_n_base & (kMmacCols - 1)) * 16;
+    constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
     using MmaT = GemmMmaTraits<kIsInt8>;
     typename MmaT::acc_t acc[kMSubtiles][kNFragments];

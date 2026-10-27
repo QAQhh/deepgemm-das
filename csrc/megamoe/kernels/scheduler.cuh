@@ -106,8 +106,10 @@ struct MegaMoEScheduler {
             if (expert_idx == i * kWarpSize + lane_id())
                 valid_value = get_stored_expert_count(i);
         }
-        // Broadcast from the lane that holds the value
-        return shfl_sync(valid_value, expert_idx % kWarpSize);
+        // Broadcast from the lane that holds the value.  readfirstlane keeps
+        // the result in the scalar (SGPR) domain so the carried scheduler
+        // state below does not occupy VGPRs across the GEMM inner loop.
+        return broadcast_lane0(shfl_sync(valid_value, expert_idx % kWarpSize));
     }
 
     __device__ uint32_t get_pool_block_offset(const uint32_t expert_idx) {
@@ -119,7 +121,7 @@ struct MegaMoEScheduler {
             if (i * kWarpSize + lane_id() < expert_idx)
                 num_blocks += ceil_div_u32(get_stored_expert_count(i), BLOCK_M);
         }
-        return warp_reduce_sum(num_blocks);
+        return broadcast_lane0(warp_reduce_sum(num_blocks));
     }
 
     __device__ void advance_expert_idx() {
