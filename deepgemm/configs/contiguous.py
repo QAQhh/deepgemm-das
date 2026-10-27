@@ -10,6 +10,9 @@ from .w8a8_fp8_contiguous import (
 )
 
 
+DEFAULT_W4A8_CONTIG_CONFIG = {"MODE": 1006}
+
+
 def resolve_contiguous_hipc_config(
     config: Optional[Dict[str, Any]],
 ) -> Tuple[int, int, int]:

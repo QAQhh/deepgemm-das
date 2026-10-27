@@ -10,6 +10,7 @@ from .group_gemm_weight_pack import (
 )
 from .configs.contiguous import (
     DEFAULT_FP8_CONTIG_CONFIG,
+    DEFAULT_W4A8_CONTIG_CONFIG,
     get_m_grouped_fp8_contiguous_config,
     resolve_contiguous_hipc_config,
     resolve_fp8_contiguous_block_m,
@@ -61,9 +62,16 @@ def m_grouped_w4a8_gemm_nt_contiguous_hipc(
     m_indices: torch.Tensor,
     config: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
+    """Run contiguous W4A8 GEMM with K-packed HIPC weights and B scales /16.
+
+    Mode 1006 is the default and requires expert segments padded to 128
+    rows, with a valid prefix followed by m_indices=-1 padding. It selects
+    16/32/64/128 rows per tile on the device and supports BF16 output.
+    Pass config={"MODE": 1002} to select the original implementation.
+    """
     input, a_scale = a
     b_qweight, b_scale = b
-    mode = int(config.get("MODE", 1002)) if config is not None else 1002
+    mode = int((config or {}).get("MODE", DEFAULT_W4A8_CONTIG_CONFIG["MODE"]))
     a_scale = _normalize_contiguous_w4a8_a_scale(a_scale)
     b_scale = _normalize_contiguous_w4a8_b_scale(b_scale)
     if input.dim() != 2:
@@ -82,6 +90,7 @@ def m_grouped_w4a8_gemm_nt_contiguous_hipc(
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
     if PRINT_SIZE_ENABLED:
+        block_m, block_n, n_loop_num = (128, 512, 1) if mode == 1006 else (64, 128, 4)
         print_contiguous_size(
             "m_grouped_w4a8_gemm_nt_contiguous_hipc",
             input,
@@ -91,9 +100,9 @@ def m_grouped_w4a8_gemm_nt_contiguous_hipc(
             b_scale,
             m_indices,
             mode,
-            block_m=64,
-            block_n=128,
-            n_loop_num=4,
+            block_m=block_m,
+            block_n=block_n,
+            n_loop_num=n_loop_num,
         )
     return op.m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc(
         input,
