@@ -311,11 +311,10 @@ void mega_moe_fp8_kernel_unified(
 
     // =====================================================================
     // Shared memory layout
-    //   LL: Dynamic [expert_count][smem_l2_out]; Static [expert_counts]
-    //       [math_amax] [l2_scale_table]
+    //   LL: Dynamic [expert_count][smem_l2_out]; Static [math_amax]
+    //       [l2_scale_table]
     //   HT: Dynamic: [expert_count(num_experts)]
-    //       Static: [a_lds_ht(stages*BM*BK)] [expert_counts] [silu_result]
-    //               [warp_amax]
+    //       Static: [a_lds_ht(stages*BM*BK)] [silu_result] [warp_amax]
     // =====================================================================
     extern __shared__ __align__(1024) uint8_t smem_buffer[];
 
@@ -331,12 +330,8 @@ void mega_moe_fp8_kernel_unified(
                ? 4u : 3u);
     __shared__ __align__(16) char a_lds_ht[kLLGemm ? 16 : kAStagesHT * BLOCK_M * BLOCK_K];
 
-    // Per-warp expert counts for scheduler (static SMEM). Sized by the same
-    // stride the scheduler indexes with: specialized topology folds epl
-    // (48 -> 1 slot/lane, 12KB -> 3KB); generic keeps the runtime max.
-    constexpr uint32_t kSchedExpertsPerLane =
-        (kNumExpertsPerRank != 0) ? epl : static_cast<uint32_t>(kMaxExpertsPerLane);
-    __shared__ uint32_t smem_expert_counts[kNumTotalWarps * kWarpSizeLocal * kSchedExpertsPerLane];
+    // Per-warp expert counts for the scheduler live in registers now
+    // (MegaMoEScheduler::stored_expert_counts); no SMEM table needed.
 
     // BM256 unified scratch (8KB): the dispatch-phase expert_count table
     // (dispatch blocks only) aliases the L1 row-amax atomic-max table
@@ -457,8 +452,7 @@ void mega_moe_fp8_kernel_unified(
         L2_SHAPE_N, L2_SHAPE_K,
         kNumEpilogueSMs,    // kNumSMs: epilogue block stride
         kNumExpertsPerRank, kNumRanks>;
-    Scheduler scheduler(workspace, epr, nr,
-                        smem_expert_counts + warp_idx * kWarpSizeLocal * kSchedExpertsPerLane);
+    Scheduler scheduler(workspace, epr, nr);
     if (!is_dispatch_block) {
         scheduler.block_idx = epilogue_sm_idx;
     }
@@ -471,8 +465,7 @@ void mega_moe_fp8_kernel_unified(
         L2_SHAPE_N, L2_SHAPE_K,
         kNumSMs,            // kNumSMs: ALL blocks for L2
         kNumExpertsPerRank, kNumRanks>;
-    L2Scheduler l2_scheduler(workspace, epr, nr,
-                             smem_expert_counts + warp_idx * kWarpSizeLocal * kSchedExpertsPerLane);
+    L2Scheduler l2_scheduler(workspace, epr, nr);
     l2_scheduler.block_idx = sm_idx;  // all blocks use their global SM index
 
     // =====================================================================
@@ -884,8 +877,9 @@ void mega_moe_fp8_kernel_unified(
                                          uint32_t num_k_blocks,
                                          uint32_t m_blk, uint32_t n_blk) {
             const uint32_t valid_m = scheduler.get_valid_m();
-            const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_blk;
-            const uint32_t m_idx = pool_block_idx * BLOCK_M;
+            const uint32_t pool_block_idx = broadcast_lane0(
+                scheduler.get_current_pool_block_offset() + m_blk);
+            const uint32_t m_idx = broadcast_lane0(pool_block_idx * BLOCK_M);
 
             // Ring-buffer mapping: the L1 staging read uses the physical slot
             // (ring_block_idx * BLOCK_M); L2 writes and metadata keep the full
@@ -896,8 +890,8 @@ void mega_moe_fp8_kernel_unified(
             if constexpr (kUseRingBuffer) {
                 const uint32_t ring_blocks =
                     workspace.num_l1_pool_tokens / BLOCK_M;
-                ring_block_idx = pool_block_idx % ring_blocks;
-                ring_gen = pool_block_idx / ring_blocks;
+                ring_block_idx = broadcast_lane0(pool_block_idx % ring_blocks);
+                ring_gen = broadcast_lane0(pool_block_idx / ring_blocks);
                 l1_m_idx = ring_block_idx * BLOCK_M;
             }
 
@@ -1056,8 +1050,10 @@ void mega_moe_fp8_kernel_unified(
                 }
             } else {
                 // ---- HT GEMM: gemm_ht_tile over Marlin-permuted weights ----
-                const int expert_b_base_l1 = expert_idx * L1_SHAPE_N * L1_SHAPE_K;
-                const float* matrixB_scale = l1_weights_scale + expert_idx * L1_SHAPE_N;
+                const int expert_b_base_l1 = broadcast_lane0(
+                    expert_idx * L1_SHAPE_N * L1_SHAPE_K);
+                const float* matrixB_scale = l1_weights_scale +
+                    broadcast_lane0(expert_idx * L1_SHAPE_N);
 
 #if DG_MEGAMOE_DBUG
                 if (epilogue_warp_idx == 0 && lane == 0 && sm_idx == kNumDispatchSMs) {
@@ -1128,11 +1124,14 @@ void mega_moe_fp8_kernel_unified(
                     // epilogue drains included).  The fused variant adds one
                     // more (row-amax reduction).
                     constexpr int kL1GemmStageBars = L1_SHAPE_K / BLOCK_K;
-                    // +1: row-amax reduction barrier; a second +1 when the amax
-                    // table overlays a_lds (the epilogue first drains pending
-                    // LDS stage reads with an extra barrier).
+                    // The fused epilogue runs its amax->quant sequence in
+                    // two row-half rounds when BLOCK_M/16 > 4 (BM128), so it
+                    // executes one row-amax barrier per round.  A further +1
+                    // when the amax table overlays a_lds (the epilogue first
+                    // drains pending LDS stage reads with an extra barrier).
+                    constexpr int kEpiRounds = (BLOCK_M / 16 > 4) ? 2 : 1;
                     constexpr int kL1BarriersPerCall =
-                        kL1GemmStageBars + 1 + (kAmaxOnALds ? 1 : 0);
+                        kL1GemmStageBars + kEpiRounds + (kAmaxOnALds ? 1 : 0);
                     for (int i = 0; i < kL1BarriersPerCall; ++i)
                         asm volatile("s_barrier\n\t" ::: "memory");
                 }
@@ -1188,9 +1187,12 @@ void mega_moe_fp8_kernel_unified(
     // =====================================================================
     {
         // Dispatch blocks need to fetch expert recv counts for L2 scheduling.
-        // Epilogue blocks already did this in for_each_l1_block.
+        // Epilogue blocks already fetched them via for_each_l1_block on
+        // `scheduler` — copy its per-lane register cache (no memory traffic).
         if (is_dispatch_block) {
             l2_scheduler.fetch_expert_recv_count();
+        } else {
+            l2_scheduler.copy_expert_counts_from(scheduler);
         }
 
         // Re-initialize subset barrier state for L2 GEMM
@@ -1268,8 +1270,9 @@ void mega_moe_fp8_kernel_unified(
                                             uint32_t num_k_blocks,
                                             uint32_t m_blk, uint32_t n_blk) {
             const uint32_t valid_m = l2_scheduler.get_valid_m();
-            const uint32_t pool_block_idx = l2_scheduler.get_current_pool_block_offset() + m_blk;
-            const uint32_t m_idx = pool_block_idx * BLOCK_M;
+            const uint32_t pool_block_idx = broadcast_lane0(
+                l2_scheduler.get_current_pool_block_offset() + m_blk);
+            const uint32_t m_idx = broadcast_lane0(pool_block_idx * BLOCK_M);
 
             // ============ L2 GEMM ============
             // l2_token/l2_sf were written by the fused L1 epilogues; blocks
@@ -1401,13 +1404,15 @@ void mega_moe_fp8_kernel_unified(
                 }
             } else {
                 // ---- HT GEMM: Marlin permuted weights, direct GMEM output ----
-                const int expert_b_base_l2 = expert_idx * L2_SHAPE_N * L2_SHAPE_K;
+                const int expert_b_base_l2 = broadcast_lane0(
+                    expert_idx * L2_SHAPE_N * L2_SHAPE_K);
                 // A scales: per-token group-wise [kL2Groups] floats written by
                 // the fused L1 epilogue.
                 const float* matrixA_scale =
                     slices.l2_sf_buffer.get_data_buffer<float>(0) +
                     m_idx * kL2Groups;
-                const float* matrixB_scale = l2_weights_scale + expert_idx * L2_SHAPE_N;
+                const float* matrixB_scale = l2_weights_scale +
+                    broadcast_lane0(expert_idx * L2_SHAPE_N);
 
 #if DG_MEGAMOE_DBUG
                 if (epilogue_warp_idx == 0 && lane == 0 && sm_idx == 0) {
