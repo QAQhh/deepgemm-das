@@ -103,7 +103,9 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kIsInt8 = false,
           uint32_t kNumExpertsPerRank = 0,
           uint32_t kNumRanks = 0,
-          bool kUseRingBuffer = false>
+          bool kUseRingBuffer = false,
+          uint32_t kL1BlockNTile = 0,
+          uint32_t kNumMathWarpsL2Arg = 0>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, 1)
 void mega_moe_fp8_kernel_unified(
     hip_bfloat16* y,
@@ -137,8 +139,10 @@ void mega_moe_fp8_kernel_unified(
     constexpr uint32_t kWarpSizeLocal    = kWarpSize;
 
     static_assert(kNumMathWarps <= kNumTotalWarps, "kNumMathWarps must be <= kNumTotalWarps");
-    static_assert(kBlockNTile % (kNumMathWarps * 16) == 0, "BLOCK_N must be divisible by kNumMathWarps*16");
     static_assert(kNumDispatchSMs < kNumSMs, "kNumDispatchSMs must be < kNumSMs");
+    // The per-phase tile/math-warp divisibility checks live below, after
+    // kL1BlockN / kNumMathWarpsL2 are derived (they may differ between L1
+    // and L2 under W12-P).
 
     // Topology: 0 = runtime fallback. When specialized (e.g. 48x8) every use
     // below folds to a constant expression: dispatch div/mod becomes
@@ -211,7 +215,16 @@ void mega_moe_fp8_kernel_unified(
     constexpr uint32_t L1_SHAPE_K = kHidden;
     constexpr uint32_t L2_SHAPE_N = kHidden;
     constexpr uint32_t L2_SHAPE_K = kIntermediateHidden;
-    constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
+    // L1 tile width may differ from the L2 tile width: the W12-P L1 pass runs
+    // 12 warps on a 768-column window (kNFragments = 768/(12*16) = 4, so every
+    // wave keeps the proven acc[8][4] shape) while the L2 groupwise GEMM keeps
+    // BLOCK_N.  kL1BlockNTile == 0 keeps both at BLOCK_N (production default).
+    constexpr uint32_t kL1BlockN = (kL1BlockNTile != 0) ? kL1BlockNTile : kBlockNTile;
+    // L2 math warps: the phases may need different counts (W12-P runs all 12
+    // warps in L1 and the proven 8 + 4 mirror warps in L2).
+    constexpr uint32_t kNumMathWarpsL2 =
+        (kNumMathWarpsL2Arg != 0) ? kNumMathWarpsL2Arg : kNumMathWarps;
+    constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / kL1BlockN;
     constexpr uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N;
 
     // Fused L1 (BM=128/BK=64): the L1 GEMM epilogue performs SwiGLU +
@@ -230,14 +243,19 @@ void mega_moe_fp8_kernel_unified(
     static_assert(!kLLGemm || (BLOCK_N == 256 && BLOCK_K == 64),
                   "unified LL requires BN=256/BK=64");
     // HT group-quant granularity equals one fused-GEMM call's output width:
-    // every call produces exactly one scale group.
-    constexpr uint32_t kHTGroupSize = BLOCK_N / 2;
+    // every L1 call produces exactly one scale group, and the L2 groupwise
+    // GEMM consumes the same granularity.
+    constexpr uint32_t kHTGroupSize = kL1BlockN / 2;
     constexpr uint32_t kL2Groups = L2_SHAPE_K / kHTGroupSize;
+    static_assert(kL1BlockN % (kNumMathWarps * 16) == 0,
+                  "L1 tile width must divide evenly by the L1 math-warp count * 16");
+    static_assert(kBlockNTile % (kNumMathWarpsL2 * 16) == 0,
+                  "L2 tile width must divide evenly by kNumMathWarpsL2 * 16");
 
     // Divisibility invariants: every tile/group count below is computed with
     // integer division and silently truncates if the shape does not tile
     // evenly -- fail at compile time instead.
-    static_assert(L1_SHAPE_N % BLOCK_N == 0, "2*intermediate_hidden must divide evenly by BLOCK_N");
+    static_assert(L1_SHAPE_N % kL1BlockN == 0, "2*intermediate_hidden must divide evenly by the L1 tile width");
     static_assert(L2_SHAPE_N % BLOCK_N == 0, "hidden must divide evenly by BLOCK_N");
     static_assert(L1_SHAPE_K % BLOCK_K == 0, "hidden must divide evenly by BLOCK_K");
     static_assert(L2_SHAPE_K % BLOCK_K == 0, "intermediate_hidden must divide evenly by BLOCK_K");
@@ -451,7 +469,7 @@ void mega_moe_fp8_kernel_unified(
         L1_SHAPE_N, L1_SHAPE_K,
         L2_SHAPE_N, L2_SHAPE_K,
         kNumEpilogueSMs,    // kNumSMs: epilogue block stride
-        kNumExpertsPerRank, kNumRanks>;
+        kNumExpertsPerRank, kNumRanks, kL1BlockN>;
     Scheduler scheduler(workspace, epr, nr);
     if (!is_dispatch_block) {
         scheduler.block_idx = epilogue_sm_idx;
@@ -464,7 +482,7 @@ void mega_moe_fp8_kernel_unified(
         L1_SHAPE_N, L1_SHAPE_K,
         L2_SHAPE_N, L2_SHAPE_K,
         kNumSMs,            // kNumSMs: ALL blocks for L2
-        kNumExpertsPerRank, kNumRanks>;
+        kNumExpertsPerRank, kNumRanks, kL1BlockN>;
     L2Scheduler l2_scheduler(workspace, epr, nr);
     l2_scheduler.block_idx = sm_idx;  // all blocks use their global SM index
 
@@ -1103,7 +1121,7 @@ void mega_moe_fp8_kernel_unified(
                     } else {
                         // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
                         gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
-                                 BLOCK_M, BLOCK_N, BLOCK_K,
+                                 BLOCK_M, kL1BlockN, BLOCK_K,
                                  kNumMathWarps, kIsInt8, true, kAStagesHT>(
                             matrixA, l1_weights, expert_b_base_l1,
                             matrixA_scale, matrixB_scale,
@@ -1117,6 +1135,30 @@ void mega_moe_fp8_kernel_unified(
                             &smem_bar_count, &smem_bar_sense,
                             activation_clamp, fast_math);
                     }
+#ifdef DG_MEGA_W12P_DBG
+                    // Compare the L1 intermediate between the baseline and
+                    // W12-P runs: first 8 fp8 bytes + this tile's group scale.
+                    if (sm_idx == 0 && m_idx == 0 &&
+                        epilogue_warp_idx == 0 && lane == 0) {
+                        const uint8_t* lt =
+                            slices.l2_token_buffer.get_data_buffer<uint8_t>(0);
+                        const float* sfb =
+                            slices.l2_sf_buffer.get_data_buffer<float>(0);
+                        const int c0 = n_blk * (kL1BlockN / 2);
+                        printf("[W12PDBG] exp=%u n_blk=%u nb=%u g=%u valid_m=%u "
+                               "col%u..%u=%d,%d,%d,%d,%d,%d,%d,%d sf=%.7g | "
+                               "sfrow=%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g\n",
+                               expert_idx, n_blk, kNumL1BlockNs, kL2Groups,
+                               valid_m, c0, c0 + 7,
+                               (int)lt[c0 + 0], (int)lt[c0 + 1],
+                               (int)lt[c0 + 2], (int)lt[c0 + 3],
+                               (int)lt[c0 + 4], (int)lt[c0 + 5],
+                               (int)lt[c0 + 6], (int)lt[c0 + 7],
+                               sfb[n_blk],
+                               sfb[0], sfb[1], sfb[2], sfb[3], sfb[4],
+                               sfb[5], sfb[6], sfb[7], sfb[8]);
+                    }
+#endif
                 } else {
                     // The GEMM uses the all-wave hardware s_barrier; non-math
                     // warps must execute the same number of barrier calls.
@@ -1137,7 +1179,16 @@ void mega_moe_fp8_kernel_unified(
                 }
             }  // kLLGemm L1 family
 
-            // Signal L1 arrival (store-release, system scope)
+            // Signal L1 arrival (store-release, agent scope).
+            // s_barrier only synchronizes wave arrival -- it does NOT drain
+            // outstanding VMEM -- so the per-thread fence (each warp flushes
+            // its own l2_token/l2_sf stores) must come BEFORE the barrier,
+            // otherwise the L2 consumer on another SM can pass the mask wait
+            // while the last tiles' stores are still in flight and read a
+            // half-written intermediate (observed as a scale-group-0-only
+            // result: deterministic at 4096/8192, invisible when debug prints
+            // slowed the producer down).
+            __threadfence();
             __syncthreads();
 #ifdef DG_MEGA_PROF
             if (prof != nullptr && thread_idx == 0) {
@@ -1347,7 +1398,7 @@ void mega_moe_fp8_kernel_unified(
             } else if constexpr (BLOCK_M < 256) {
                 // HT layout: [BLOCK_M x kL2Groups] flat table reusing
                 // smem_silu_result storage.
-                const float* sf_src =
+                const float* sf_row_base =
                     slices.l2_sf_buffer.get_data_buffer<float>(0) +
                     static_cast<int64_t>(m_idx) * kL2Groups;
                 for (uint32_t i = thread_idx; i < BLOCK_M * kL2Groups;
@@ -1356,14 +1407,25 @@ void mega_moe_fp8_kernel_unified(
                     const uint32_t g = i % kL2Groups;
                     float v = 1.0f;
                     if (row < valid_m) {
-                        const float s_g = sf_src[i];
-                        v = (g == 0)
-                            ? sf_src[row * kL2Groups + (kL2Groups - 1)]
-                            : sf_src[i - 1] * __frcp_rn(s_g);
+                        const float* srow = sf_row_base + row * kL2Groups;
+                        v = (g == 0) ? srow[kL2Groups - 1]
+                                     : srow[g - 1] / srow[g];
                     }
                     smem_l2_scale[i] = v;
                 }
                 __syncthreads();
+#ifdef DG_MEGA_W12P_DBG
+                if (n_blk == 0 && thread_idx == 0 && sm_idx == 0 && m_idx == 0) {
+                    printf("[W12PL2] exp=%u g=%u vm=%u "
+                           "r=%.7g,%.7g,%.7g,%.7g,%.7g,%.7g "
+                           "raw=%.7g,%.7g,%.7g,%.7g,%.7g,%.7g\n",
+                           expert_idx, kL2Groups, valid_m,
+                           smem_l2_scale[0], smem_l2_scale[1], smem_l2_scale[2],
+                           smem_l2_scale[3], smem_l2_scale[4], smem_l2_scale[5],
+                           sf_src[0], sf_src[1], sf_src[2],
+                           sf_src[3], sf_src[4], sf_src[5]);
+                }
+#endif
             }
 #ifdef DG_MEGA_PROF
             if (prof != nullptr && thread_idx == 0)
@@ -1423,7 +1485,7 @@ void mega_moe_fp8_kernel_unified(
                 }
 #endif
 
-                if (epilogue_warp_idx < kNumMathWarps) {
+                if (epilogue_warp_idx < kNumMathWarpsL2) {
                     if constexpr (BLOCK_M == 256) {
                         // Dedicated BM256 path: compact [256x256] tile output,
                         // boundary ratios read straight from l2_sf in GMEM.
@@ -1442,7 +1504,7 @@ void mega_moe_fp8_kernel_unified(
                         // group boundary (rescale per tile).
                         gemm_ht_tile_bm64_bk128_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                  kHTGroupSize, BLOCK_M, BLOCK_N, BLOCK_K,
-                                 kNumMathWarps, kIsInt8, true, kAStagesHT>(
+                                 kNumMathWarpsL2, kIsInt8, true, kAStagesHT>(
                             matrixA, l2_weights, expert_b_base_l2,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m, l2_output,
@@ -1456,7 +1518,7 @@ void mega_moe_fp8_kernel_unified(
                         // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
                         gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                  kHTGroupSize, BLOCK_M, BLOCK_N, BLOCK_K,
-                                 kNumMathWarps, kIsInt8, true, kAStagesHT>(
+                                 kNumMathWarpsL2, kIsInt8, true, kAStagesHT>(
                             matrixA, l2_weights, expert_b_base_l2,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m, l2_output,

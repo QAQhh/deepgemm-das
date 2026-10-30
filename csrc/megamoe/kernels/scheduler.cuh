@@ -22,15 +22,20 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t L1_SHAPE_N, uint32_t L1_SHAPE_K,
           uint32_t L2_SHAPE_N, uint32_t L2_SHAPE_K,
           uint32_t kNumSMs,
-          uint32_t kNumExpertsPerRank = 0, uint32_t kNumRanks = 0>
+          uint32_t kNumExpertsPerRank = 0, uint32_t kNumRanks = 0,
+          uint32_t L1_BLOCK_N = 0>
 struct MegaMoEScheduler {
+    // L1 and L2 may use different tile widths: the W12-P L1 pass is 768
+    // columns wide while the L2 groupwise GEMM keeps BLOCK_N.  L1_BLOCK_N == 0
+    // keeps both at BLOCK_N (production default).
+    static constexpr uint32_t kL1BlockN = (L1_BLOCK_N != 0) ? L1_BLOCK_N : BLOCK_N;
     // Compile-time constants from shapes
-    static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
+    static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / kL1BlockN;
     static constexpr uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N;
     static constexpr uint32_t kNumL1BlockKs = L1_SHAPE_K / BLOCK_K;
     static constexpr uint32_t kNumL2BlockKs = L2_SHAPE_K / BLOCK_K;
 
-    static_assert(L1_SHAPE_N % BLOCK_N == 0, "Invalid shape");
+    static_assert(L1_SHAPE_N % kL1BlockN == 0, "Invalid shape");
     static_assert(L2_SHAPE_N % BLOCK_N == 0, "Invalid shape");
     static_assert(L1_SHAPE_K % BLOCK_K == 0, "Invalid shape");
     static_assert(L2_SHAPE_K % BLOCK_K == 0, "Invalid shape");

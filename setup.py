@@ -798,6 +798,10 @@ def _get_megamoe_extension():
     if os.environ.get('DG_MEGA_BUILD_INT8', '0') != '1' or \
             os.environ.get('DG_MEGA_SKIP_INT8', '0') == '1':
         mega_nvcc.append('-DDG_MEGA_SKIP_INT8=1')
+    if os.environ.get('DG_MEGA_W12P_DBG', '0') == '1':
+        for flags in (mega_cxx, mega_nvcc):
+            flags.append('-DDG_MEGA_W12P_DBG=1')
+        print('[setup] MegaMoE L1 intermediate debug dump enabled (DG_MEGA_W12P_DBG=1)')
     if os.environ.get('DG_MEGA_PROF', '0') == '1' or \
             os.environ.get('DG_MEGA_PROF_BUILD', '0') == '1':
         mega_cxx.append('-DDG_MEGA_PROF=1')
