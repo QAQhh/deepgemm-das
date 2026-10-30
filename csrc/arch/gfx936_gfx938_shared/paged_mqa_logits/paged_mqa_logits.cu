@@ -1,7 +1,9 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "paged_mqa_logits/cta_schedule.h"
 #include "paged_mqa_logits/paged_mqa_logits.h"
 #include "paged_mqa_logits_dispatch.hpp"
 #include "paged_mqa_logits_impl.hpp"
+#include "paged_mqa_logits_fp4_impl.hpp"
 #include "paged_mqa_logits_int8_impl.hpp"
 
 #include "hip/hip_runtime.h"
@@ -329,5 +331,84 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
 
     return logits;
 }
+
+// Shape-fixed scan: device lengths may change on every graph replay.
+static __global__ void paged_mqa_fp4_metadata_kernel(const int* lens, int* schedule, int rows, int n, int ctas) {
+    // Two routes per uint64 node retain the 64 KB LDS ceiling while avoiding
+    // overflow when many long contexts contribute more than 2^32 splits.
+    extern __shared__ uint64_t prefix[];
+    const bool paired = n > 1 && rows / n >= 8;
+    const int routes = paired ? rows / n * ((n + 1) / 2) : rows;
+    const int pairs = (routes + 1) / 2;
+    int size = 1;
+    while (size < pairs)
+        size <<= 1;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < size; i += 256) {
+        uint64_t count = 0;
+        for (int route = 2 * i; route < ::min(2 * i + 2, routes); ++route)
+            count += (uint64_t(paged_fp4_route_length(lens, route, n, paired)) + 255) / 256;
+        prefix[i] = count;
+    }
+    __syncthreads();
+    for (int step = 1; step < size; step <<= 1) {
+        for (int i = (tid + 1) * 2 * step - 1; i < size; i += 512 * step)
+            prefix[i] += prefix[i - step];
+        __syncthreads();
+    }
+    const uint64_t total = prefix[size - 1];
+    __syncthreads();
+    if (tid == 0)
+        prefix[size - 1] = 0;
+    __syncthreads();
+    for (int step = size / 2; step; step >>= 1) {
+        for (int i = (tid + 1) * 2 * step - 1; i < size; i += 512 * step) {
+            const uint64_t left = prefix[i - step];
+            prefix[i - step] = prefix[i];
+            prefix[i] += left;
+        }
+        __syncthreads();
+    }
+    for (int i = tid; i <= ctas; i += 256) {
+        const uint64_t target = uint64_t(i) * (total / ctas) + ::min(uint64_t(i), total % ctas);
+        int lo = 0, hi = pairs;
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            const uint64_t end = mid + 1 < pairs ? prefix[mid + 1] : total;
+            if (end <= target)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        int route = routes;
+        uint64_t offset = 0;
+        if (lo < pairs) {
+            route = 2 * lo;
+            offset = target - prefix[lo];
+            const uint64_t first = (uint64_t(paged_fp4_route_length(lens, route, n, paired)) + 255) / 256;
+            if (offset >= first) {
+                ++route;
+                offset -= first;
+            }
+        }
+        schedule[2 * i] = route;
+        schedule[2 * i + 1] = offset;
+    }
+}
+
+void launch_paged_mqa_fp4_metadata(const int* lens, int* schedule, int rows, int n, int ctas, hipStream_t stream) {
+    const bool paired = n > 1 && rows / n >= 8;
+    const int routes = paired ? rows / n * ((n + 1) / 2) : rows;
+    int size = 1;
+    while (size < (routes + 1) / 2)
+        size <<= 1;
+    paged_mqa_fp4_metadata_kernel<<<1, 256, size * sizeof(uint64_t), stream>>>(lens, schedule, rows, n, ctas);
+}
+
+#if defined(DEEPGEMM_ENABLE_GFX936)
+void launch_paged_mqa_fp4_fp16(PagedMqaFp4Args a, int device, hipStream_t stream) {
+    launch_paged_mqa_fp4<PagedFp4Fp16>(a, device, stream);
+}
+#endif
 
 } // namespace deepgemm

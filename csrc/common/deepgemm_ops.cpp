@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 #if !defined(DEEPGEMM_BUILD_ONLY_W8A16) || defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
@@ -136,6 +137,26 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_int8(
     const torch::Tensor&, int64_t, bool, int64_t, int64_t, int64_t) {
     unsupported_unbuilt_op("page_mqa_logits_sparse_mask_grouped_int8");
 }
+
+torch::Tensor get_paged_mqa_logits_fp4_metadata(const torch::Tensor&, int64_t, std::optional<int64_t>, int64_t) {
+    unsupported_unbuilt_op("get_paged_mqa_logits_fp4_metadata");
+}
+
+torch::Tensor fp8_fp4_paged_mqa_logits(
+    const torch::Tensor&,
+    const torch::Tensor&,
+    const torch::Tensor&,
+    const torch::Tensor&,
+    const torch::Tensor&,
+    const torch::Tensor&,
+    const std::optional<torch::Tensor>&,
+    int64_t,
+    int64_t,
+    const std::optional<torch::Tensor>&,
+    int64_t) {
+    unsupported_unbuilt_op("fp8_fp4_paged_mqa_logits");
+}
+
 #endif
 
 namespace einsum {

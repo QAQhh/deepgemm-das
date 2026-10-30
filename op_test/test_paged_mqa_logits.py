@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Unified paged_mqa_logits decode/prefill/sparse cases and eager/Graph/API checks.
 
 Run all tests:
@@ -29,6 +30,7 @@ from deepgemm import (
     op, paged_mqa_logits, page_mqa_logits_sparse_mask,
     get_paged_sparse_mqa_logits_metadata, fp8_fp4_paged_sparse_mqa_logits,
     page_mqa_logits_sparse_mask_grouped, page_mqa_logits_sparse_mask_grouped_int8,
+    fp8_fp4_paged_mqa_logits, get_paged_mqa_logits_fp4_metadata,
 )
 
 
@@ -1360,6 +1362,291 @@ def test_sparse_mqa_logits_graph():
         print("  PASS | graph, reciprocal scales, strides and empty contexts", flush=True)
 
 
+def _bench_fp4_paged(call):
+    """NV bench_kineto protocol: 30 samples, 256 MB L2 flush per sample."""
+    call()
+    schedule = torch.profiler.schedule(wait=0, warmup=1, active=1, repeat=1)
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA], schedule=schedule, acc_events=True,
+    ) as profiler:
+        for _ in range(2):
+            for _ in range(30):
+                torch.empty(int(256e6 // 4), dtype=torch.int, device="cuda").zero_()
+                call()
+            torch.cuda.synchronize()
+            profiler.step()
+    # The HCU scorer has a main kernel and an exceptional-scale kernel.
+    # Sum their per-call times rather than averaging across kernel names.
+    events = [e for e in profiler.key_averages() if "paged_mqa_fp4_" in e.key]
+    assert events, "paged MXFP4 kernels missing from profiler"
+    return sum(e.self_device_time_total / e.count for e in events)
+
+
+def _make_fp4_inputs(rows, heads, length, block=64):
+    pages = _ceil_div(length, 64) + 1
+    qp = torch.randint(0, 256, (rows, 1, heads, 64), device="cuda", dtype=torch.uint8)
+    qs = torch.full((rows, 1, heads), 0x7f7f7f7f, device="cuda", dtype=torch.int32)
+    storage = torch.empty(pages, 4368, device="cuda", dtype=torch.uint8)
+    storage[:, :4096].random_(0, 256)
+    storage[:, 4096:4352].random_(118, 138)
+    cache = storage[:, :4352]
+    weights = torch.randn(rows, heads + 8, device="cuda")[:, :heads]
+    lens = torch.full((rows,), length, device="cuda", dtype=torch.int32)
+    table = torch.arange(_ceil_div(length, block), device="cuda", dtype=torch.int32)[None].repeat(rows, 1)
+    output = torch.full((rows, length + 32), 12345., device="cuda")[:, :length]
+    return (qp, qs), cache, weights, lens, table, output
+
+
+def _check_fp4_case(x, block=64, n=1):
+    q, cache, weights, lens, table, output = x
+    rows, heads = weights.shape
+    print(f"FP4 correctness R={rows} H={heads} D128 P64 TB={block} width={output.shape[1]} "
+          f"rows_per_request={n} seed=17 "
+          f"KV_stride={cache.stride()} weights_stride={weights.stride()} out_stride={output.stride()}", flush=True)
+    meta = get_paged_mqa_logits_fp4_metadata(lens, rows_per_request=n)
+    fp8_fp4_paged_mqa_logits(
+        q, cache, weights, lens, table, meta, output.shape[1],
+        table_block_size=block, out=output, rows_per_request=n,
+    )
+
+    def decode(p, sf):
+        codes = torch.stack((p & 15, p >> 4), -1).flatten(-2).long()
+        lut = torch.tensor(
+            [0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6],
+            device="cuda", dtype=torch.float64,
+        )
+        scales = sf.contiguous().view(torch.uint8).reshape(*p.shape[:-1], 4)
+        values = lut[codes] * torch.exp2(scales.double() - 127).repeat_interleave(32, -1)
+        valid = (scales != 255).repeat_interleave(32, -1) & (values.abs() < 2.**128)
+        return values.masked_fill(~valid, 0)
+
+    qref = decode(q[0].reshape(rows, heads, 64), q[1])
+    for row, length in enumerate(lens.tolist()):
+        length = max(0, min(length, output.shape[1], table.shape[1] * block))
+        if length:
+            tokens = torch.arange(length, device="cuda")
+            table_row = row - (row % n) % 2 if n > 1 and rows // n >= 8 else row
+            slots = table[table_row, tokens // block].long() * block + tokens % block
+            payload = cache[:, :4096].reshape(-1, 64, 64)[slots // 64, slots % 64]
+            scales = cache[:, 4096:4352].reshape(-1, 64, 4)[slots // 64, slots % 64]
+            key = decode(payload, scales)
+            want = ((qref[row] @ key.T).relu() * weights[row].double()[:, None]).sum(0)
+            mag = ((qref[row].abs() @ key.abs().T) * weights[row].double().abs()[:, None]).sum(0)
+            got = output[row, :length].double()
+            assert torch.isfinite(got).all()
+            assert ((got - want).abs() <= 4 * (128 + heads) * 2**-24 * mag + 2**-148).all()
+        assert (output[row, length:] == 12345.).all()
+    print("  PASS", flush=True)
+
+
+def test_fp4_paged_mqa_logits(benchmark=True):
+    """NV paged MXFP4 loop in LightOp's supported subset, then LightOp shapes.
+
+    NV 5081f851: page64, D128, H16/32/64, varlen queries, growing contexts,
+    random pages and a 32M-token pool. Repeat request tables in place of NV's
+    indices; weights/logits remain FP32 as required by the HCU interface.
+    """
+    _arch()
+    torch.manual_seed(0)
+    torch.backends.cuda.matmul.allow_tf32 = False
+
+    def cases():
+        for requests, max_queries, heads, average in itertools.product(
+                (64, 256), (6, 8), (16, 32, 64), (8192, 65536, 262144)):
+            if requests * average <= 32 * 1024 * 1024:
+                yield requests, max_queries, heads, average, 64, True
+        for heads, (block, length) in itertools.product(
+                (16, 32, 64), ((64, 1), (64, 63), (64, 257), (8, 1), (8, 63), (8, 4097))):
+            yield 3, 1, heads, length, block, False
+        for heads, length in itertools.product((16, 32), (2049, 49152)):
+            yield 1, 1, heads, length, 64, False
+
+    def calc_diff(x, y):
+        x, y = x.double(), y.double()
+        denominator = (x.square() + y.square()).sum()
+        return (1 - 2 * (x * y).sum() / denominator).item() if denominator else 0.
+
+    for case_id, (requests, max_queries, heads, average, block, official) in enumerate(cases()):
+        counts = (torch.randint(1, max_queries + 1, (requests,), device="cuda", dtype=torch.int32)
+                  if official else torch.ones(requests, device="cuda", dtype=torch.int32))
+        ids = torch.arange(requests, device="cuda").repeat_interleave(counts)
+        rows = ids.numel()
+        q_float = torch.randn(rows, 1, heads, D, device="cuda", dtype=torch.bfloat16)
+        weights = torch.randn(rows, heads, device="cuda")
+        lengths = (torch.randint(int(.7 * average), int(1.3 * average), (requests,), device="cuda", dtype=torch.int32)
+                   if official else torch.full((requests,), average, device="cuda", dtype=torch.int32))
+        offsets = torch.cat([torch.arange(int(n), device="cuda", dtype=torch.int32) for n in counts])
+        lens = lengths[ids] + offsets
+        sizes = (lengths + counts - 1 + block - 1) // block
+        width, units = int(sizes.max()) * block, int(sizes.sum())
+        pages = _ceil_div(units * block, 64)
+        kv_float = torch.randn(pages * 64, D, device="cuda", dtype=torch.bfloat16)
+        table = torch.zeros(requests, width // block, device="cuda", dtype=torch.int32)
+        order = torch.randperm(units, device="cuda", dtype=torch.int32)
+        cursor = 0
+        for request, size in enumerate(sizes.tolist()):
+            table[request, :size] = order[cursor:cursor + size]
+            cursor += size
+        table = table[ids].contiguous()
+        reference, valid = ref_paged_mqa_logits(
+            q_float, kv_float.reshape(-1, block, 1, D), weights, lens, table, width)
+        qp, qs = _sparse_mx_quantize(q_float, "mxfp4")
+        kp, ks = _sparse_mx_quantize(kv_float, "mxfp4")
+        q = (qp.reshape(rows, 1, heads, 64), qs.reshape(rows, 1, heads))
+        cache = torch.cat((kp.byte().reshape(pages, 4096), ks.contiguous().view(torch.uint8).reshape(pages, 256)), 1)
+        cache = cache.reshape(pages, 64, 1, 68)
+        simulated, _ = ref_paged_mqa_logits(
+            _sparse_mx_dequantize(qp, qs, "mxfp4").to(torch.bfloat16).reshape(rows, 1, heads, D),
+            _sparse_mx_dequantize(kp, ks, "mxfp4").to(torch.bfloat16).reshape(-1, block, 1, D),
+            weights, lens, table, width)
+        del q_float, kv_float
+        print(f"FP4 case={case_id} official={official} requests={requests} max_queries={max_queries} "
+              f"R={rows} H={heads} D128 P64 TB={block} avgKV={average} width={width} "
+              f"seed=0 rows_per_request=1 FP32 weights/logits", flush=True)
+        meta = get_paged_mqa_logits_fp4_metadata(lens)
+        output = torch.full((rows, width), 12345., device="cuda")
+        call = lambda schedule: fp8_fp4_paged_mqa_logits(
+            q, cache, weights, lens, table, schedule, width, table_block_size=block, out=output)
+        call(meta)
+        masked = output.masked_fill(~valid, 0)
+        for _ in range(20):
+            call(meta)
+            assert torch.equal(
+                masked.contiguous().view(torch.uint8),
+                output.masked_fill(~valid, 0).contiguous().view(torch.uint8),
+            ), "paged MXFP4 self-consistency"
+        diff = calc_diff(masked, reference.masked_fill(~valid, 0))
+        simulated_diff = calc_diff(masked, simulated.masked_fill(~valid, 0))
+        # NV's original-input tolerance applies to its random matrix; tiny
+        # LightOp layout cases validate the actual stored MXFP4 arithmetic.
+        assert not official or diff < .02, f"case={case_id} diff={diff}"
+        assert simulated_diff < 3e-5, f"case={case_id} simulated_diff={simulated_diff}"
+        assert (output[~valid] == 12345.).all()
+        output.fill_(12345.)
+        call(None)
+        assert calc_diff(output.masked_fill(~valid, 0), simulated.masked_fill(~valid, 0)) < 3e-5
+        assert (output[~valid] == 12345.).all()
+        message = f"  PASS diff={diff:.3e} simulated_diff={simulated_diff:.3e}"
+        if benchmark:
+            meta_us = _bench_fp4_paged(lambda: get_paged_mqa_logits_fp4_metadata(lens))
+            us = _bench_fp4_paged(lambda: call(meta))
+            valid_tokens = int(lens.sum())
+            # NV's effective-byte convention: KV once per request, packed Q,
+            # FP32 weights and valid FP32 logits. This is not an HBM counter.
+            effective_bytes = rows * heads * 72 + int(lengths.sum()) * 68 + valid_tokens * 4
+            message += (f" {us:.3f} us metadata={meta_us:.3f} us "
+                        f"{2 * valid_tokens * heads * D / us / 1e6:.3f} TFLOPS "
+                        f"effective={effective_bytes / us / 1000:.3f} GB/s")
+        print(message, flush=True)
+        del reference, simulated, valid, masked, output, cache, qp, qs, kp, ks
+        torch.cuda.empty_cache()
+
+
+    torch.manual_seed(17)
+    for heads in (16, 32, 64):
+        x = _make_fp4_inputs(2, heads, 1025)
+        x[0][1].view(torch.uint8).random_(100, 110)
+        x[1][:, 4096:4352].random_(0, 4)
+        _check_fp4_case(x)
+    for weight_exponent in (-64, -48, 48, 64):
+        x = _make_fp4_inputs(2, 32, 257)
+        x[0][1].view(torch.uint8).fill_(140)
+        x[1][:, 4096:4352].fill_(110)
+        x[2].mul_(2.**weight_exponent)
+        print(f"FP4 weight scale 2**{weight_exponent}, Q scale140 K scale110", flush=True)
+        _check_fp4_case(x)
+    for low, high in ((110, 146), (120, 133), (100, 156)):
+        x = _make_fp4_inputs(2, 32, 4097)
+        x[1][:, 4096:4352].random_(low, high)
+        print(f"FP4 K scale range=[{low},{high})", flush=True)
+        _check_fp4_case(x)
+    for span, group, sign in itertools.product((0, 1, 5, 6, 10, 11, 12), range(4), (2, 10)):
+        x = _make_fp4_inputs(1, 16, 64)
+        x[0][0].zero_()
+        x[0][0][0, 0, 0, group * 16] = sign
+        x[0][1].view(torch.uint8).fill_(127 + span)
+        x[0][1].view(torch.uint8).reshape(1, 16, 4)[:, :, group] = 127
+        x[1][:, :4096].zero_()
+        x[1][:, :4096].reshape(-1, 64, 64)[0, :, group * 16] = torch.arange(64, device="cuda", dtype=torch.uint8) % 16
+        x[1][:, 4096:4352].fill_(127 + span)
+        x[1][:, 4096:4352].reshape(-1, 64, 4)[:, :, group] = 127
+        x[2].zero_()
+        x[2][0, 0] = 1
+        _check_fp4_case(x)
+    for heads in (16, 32):
+        x = _make_fp4_inputs(1, heads, 4096)
+        x[0][0].zero_()
+        x[0][0][0, 0, 0, 0] = 2
+        x[1][:, :4096].zero_()
+        x[1][:, :4096].reshape(-1, 64, 64)[:64, :, 0] = torch.arange(4096, device="cuda", dtype=torch.uint8).reshape(64, 64) % 16
+        x[1][:64, 4096:4352].copy_((torch.arange(4096, device="cuda") // 16).byte().repeat_interleave(4).reshape(64, 256))
+        x[2].zero_()
+        x[2][0, 0] = 1
+        _check_fp4_case(x)
+    x = list(_make_fp4_inputs(1, 16, 128))
+    x[4] = x[4][:, :1]
+    _check_fp4_case(x)
+    x = list(_make_fp4_inputs(2, 16, 257))
+    x[1] = x[1][:1].expand(x[1].shape[0], -1)
+    _check_fp4_case(x)
+    x = _make_fp4_inputs(1, 16, 1)
+    x[0][0].zero_()
+    x[0][0][0, 0, 0, 0], x[0][0][0, 0, 0, 16], x[0][0][0, 0, 0, 32] = 2, 1, 10
+    x[0][1].view(torch.uint8).reshape(1, 16, 4)[0, 0] = torch.tensor([147, 120, 147, 127], device="cuda", dtype=torch.uint8)
+    x[1][:, :4096].fill_(0x22)
+    x[1][:, 4096:4352].fill_(127)
+    x[2].zero_()
+    x[2][0, 0] = 1
+    _check_fp4_case(x)
+
+
+def test_fp4_paged_mqa_logits_graph():
+    """Capture metadata and compute; replay with live inputs and lengths."""
+    torch.manual_seed(17)
+    cases = [(requests * n, heads, 2049, 64, n) for requests, n, heads in
+             itertools.product((4, 8), (2, 3, 4, 6, 7), (16, 32))]
+    cases += [(3, 32, 4097, block, 1) for block in (8, 64)]
+    for rows, heads, length, block, n in cases:
+        x = _make_fp4_inputs(rows, heads, length, block)
+        q, cache, weights, lens, table, output = x
+
+        def call():
+            meta = get_paged_mqa_logits_fp4_metadata(lens, rows_per_request=n)
+            return fp8_fp4_paged_mqa_logits(
+                q, cache, weights, lens, table, meta, length,
+                table_block_size=block, out=output, rows_per_request=n,
+            )
+
+        call()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            call()
+        for replay in range(2):
+            lens.copy_((torch.arange(rows, device="cuda", dtype=torch.int32) * 521 + replay * 257) % length)
+            q[0].bitwise_xor_(0x88)
+            cache[:, :4096].bitwise_xor_(0x11)
+            if replay == 0:
+                q[1].view(torch.uint8).fill_(127)
+                cache[:, 4096:4352].fill_(127)
+            else:
+                q[1].view(torch.uint8).reshape(rows, heads, 4).copy_(
+                    torch.tensor([100, 112, 100, 112], device="cuda", dtype=torch.uint8),
+                )
+                cache[:, 4096:4352].fill_(150)
+            weights.neg_()
+            table.copy_(table.flip(1))
+            output.fill_(12345.)
+            graph.replay()
+            captured = output.clone()
+            _check_fp4_case(x, block, n)
+            assert torch.equal(
+                captured.contiguous().view(torch.uint8), output.contiguous().view(torch.uint8),
+            ), "paged MXFP4 Graph/eager mismatch"
+        print(f"FP4 Graph R={rows} H={heads} D128 P64 TB={block} width={length} "
+              f"rows_per_request={n} seed=17 replays=2 Qsf=127/[100,112,100,112] Ksf=127/150 "
+              f"lens=(row*521+replay*257)%width PASS", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-benchmark", action="store_true", help="run the same complete matrix without timing")
@@ -1371,6 +1658,8 @@ def main():
         test_paged_mqa_logits_api(clean)
     test_sparse_mqa_logits(benchmark=not args.no_benchmark)
     test_sparse_mqa_logits_graph()
+    test_fp4_paged_mqa_logits(benchmark=not args.no_benchmark)
+    test_fp4_paged_mqa_logits_graph()
     print("\nAll paged_mqa_logits tests passed.", flush=True)
 
 

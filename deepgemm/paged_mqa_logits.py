@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Dense and sparse paged MQA logits on gfx936/gfx938."""
 
 from typing import Optional
@@ -162,3 +163,53 @@ def fp8_fp4_paged_sparse_mqa_logits(
 
 
 sparse_fp8_fp4_paged_mqa_logits = fp8_fp4_paged_sparse_mqa_logits
+
+
+def get_paged_mqa_logits_fp4_metadata(
+    context_lens: torch.Tensor,
+    block_kv: int = 64,
+    num_sms: Optional[int] = None,
+    rows_per_request: int = 1,
+) -> torch.Tensor:
+    """Build the fp8_fp4_paged_mqa_logits schedule with graph-live lengths.
+
+    num_sms, if supplied, is the physical CU count; the persistent CTA count
+    is selected internally. Requests contain rows_per_request consecutive rows.
+    """
+    return op.get_paged_mqa_logits_fp4_metadata(context_lens, block_kv, num_sms, rows_per_request)
+
+
+def fp8_fp4_paged_mqa_logits(
+    q: tuple[torch.Tensor, torch.Tensor],
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    schedule_meta: Optional[torch.Tensor] = None,
+    max_context_len: Optional[int] = None,
+    *,
+    table_block_size: int = 64,
+    out: Optional[torch.Tensor] = None,
+    rows_per_request: int = 1,
+) -> torch.Tensor:
+    """FP32 logits for packed MXFP4 Q/K, H16/32/64, D128, page64.
+
+    q=(payload, packed UE8M0 scales). This LightOp-compatible subset currently
+    excludes NV MXFP8, other head dimensions/pages and varlen indices. Weights
+    and logits are FP32. A KV page stores 4096 payload bytes followed by 256
+    scale bytes, viewed as uint8 [pages,64,1,68] or [pages,4352]. A table entry
+    addresses 64 physical slots (dense) or 8 slots (candidates). Grouping with
+    rows_per_request>1 requires table_block_size=64 and H<=32; rows within a
+    request share the table. Columns beyond the visible context/table are
+    left untouched. Graph replay may update tensor values; request grouping
+    and tensor shapes stay fixed. Schedule metadata must be generated for the
+    same row grouping; shapes fitting one CTA per CU use a direct grid instead.
+    """
+    if not isinstance(q, (tuple, list)) or len(q) != 2:
+        raise TypeError("q must be (packed FP4 payload, UE8M0 scales)")
+    if max_context_len is None:
+        max_context_len = block_table.shape[1] * table_block_size
+    return op.fp8_fp4_paged_mqa_logits(
+        q[0], q[1], kv_cache, weights, context_lens, block_table,
+        schedule_meta, max_context_len, table_block_size, out, rows_per_request,
+    )

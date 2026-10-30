@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 
 #include "../../gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_int8_impl.hpp"

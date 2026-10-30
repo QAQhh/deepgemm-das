@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "paged_mqa_logits/paged_mqa_logits_sparse.h"
 #include "paged_mqa_logits_grouped_native_fp8_impl.hpp"
 
