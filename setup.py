@@ -49,11 +49,19 @@ GFX936_GFX938_SHARED_SOURCES = [
 ]
 
 GFX92a_SOURCES = [
+    # grouped gemm
     './csrc/arch/gfx92a/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx92a/wfp4a16_masked_launch.cu',
+    './csrc/arch/gfx92a/m_grouped_w4a8_gemm_nt_contiguous_hipc.cu',
+    './csrc/arch/gfx92a/m_grouped_w4a8_gemm_nt_masked_hipc.cu',
     './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_contiguous.cu',
+    './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_maksed_low_latency.cu',
+    './csrc/arch/gfx92a/m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu',
     './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_contiguous_pair32.cu',
-    './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_masked_pair32.cu'
+    './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_masked_pair32.cu',
+
+    # else
+    './csrc/arch/gfx92a/w8a16_linear.cu',
 ]
 
 
@@ -111,7 +119,7 @@ SOURCE_GROUPS: Dict[str, List[str]] = {
 
 SOURCE_GROUP_ARCHS: Dict[str, Optional[Sequence[str]]] = {
     'common': None,
-    'gfx936_gfx938_shared': ('gfx92a', 'gfx936', 'gfx938'),
+    'gfx936_gfx938_shared': ('gfx936', 'gfx938'),
     'gfx936': ('gfx936',),
     'gfx938': ('gfx938',),
     'gfx92a': ('gfx92a',),
