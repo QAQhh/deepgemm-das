@@ -15,6 +15,8 @@
 #include "m_grouped_gemm_nt_masked.h"
 #include "hipc_w4a8/w4a8_intrinsics.h"
 
+#include "m_grouped_w4a8_gemm_nt_masked_pair32/bm128_bn256_bk128.inc.cuh"
+
 using half_t = __half;
 using bhalf_t = __hip_bfloat16;
 
@@ -1317,6 +1319,11 @@ std::pair<int, int> launch_w4a8_hipc_masked_prefill(
         experts, size_m, size_n, size_k, persistent_multiplier,
         enable_overlap, signal);
     return {64, DIVIDE(size_n, 128 * 2)};
+  } else if (mode == 1070){
+    m_grouped_w4a8_gemm_nt_masked_pair32_bm128_bn256_bk128::launch(
+            input, b_qweight, a_scale, b_scale, masked_m, output,
+            enable_overlap, signal);
+    return {128, DIVIDE(size_n, 256)};
   } else {
     TORCH_CHECK(false, mode, " mode error.");
   }
@@ -1370,10 +1377,10 @@ std::tuple<int64_t, int64_t> m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
   TORCH_CHECK(
       mode == 1002 || mode == 1003 || mode == 1016 || mode == 1017 ||
           mode == 1031 || mode == 1032 || mode == 1034 ||
-          mode == 1061 || mode == 1062 ||
+          mode == 1061 || mode == 1062 || mode == 1070 ||
           mode == 1161 || mode == 1162 || mode == 1164 ||
           mode == 1321 || mode == 1322 || mode == 1324 ||
-          mode == 1641 || mode == 1642 || mode == 1644 || mode == 2282,
+          mode == 1641 || mode == 1642 || mode == 1644 || mode == 2282 ,
       mode, " mode error.");
 
   int32_t* signal_ptr = nullptr;

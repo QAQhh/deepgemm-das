@@ -2,23 +2,23 @@
     "configs": {
         "1": {
             "MODE": 1161,
-            "PERSISTENT_MULTIPLIER": 16
+            "PERSISTENT_MULTIPLIER": 12
         },
         "2": {
-            "MODE": 1162,
+            "MODE": 1161,
             "PERSISTENT_MULTIPLIER": 4
         },
         "4": {
-            "MODE": 1162,
-            "PERSISTENT_MULTIPLIER": 24
+            "MODE": 1161,
+            "PERSISTENT_MULTIPLIER": 4
         },
         "6": {
             "MODE": 1161,
-            "PERSISTENT_MULTIPLIER": 16
+            "PERSISTENT_MULTIPLIER": 8
         },
         "8": {
             "MODE": 1161,
-            "PERSISTENT_MULTIPLIER": 4
+            "PERSISTENT_MULTIPLIER": 12
         },
         "14": {
             "MODE": 1162,
@@ -26,43 +26,40 @@
         },
         "16": {
             "MODE": 1162,
-            "PERSISTENT_MULTIPLIER": 2
+            "PERSISTENT_MULTIPLIER": 4
         },
         "32": {
-            "MODE": 1322,
-            "PERSISTENT_MULTIPLIER": 2
+            "MODE": 1642,
+            "PERSISTENT_MULTIPLIER": 12
         },
         "56": {
             "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 4
+            "PERSISTENT_MULTIPLIER": 12
         },
         "64": {
             "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 2
+            "PERSISTENT_MULTIPLIER": 12
         },
         "84": {
-            "MODE": 1322,
-            "PERSISTENT_MULTIPLIER": 4
+            "MODE": 1070
         },
         "112": {
-            "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 6
+            "MODE": 1070
         },
         "128": {
-            "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 4
+            "MODE": 1070
         },
         "256": {
-            "MODE": 1644
+            "MODE": 2282
         },
         "512": {
-            "MODE": 1644
+            "MODE": 2282
         },
         "1024": {
-            "MODE": 1644
+            "MODE": 2282
         },
         "2048": {
-            "MODE": 1644
+            "MODE": 2282
         }
     }
 }

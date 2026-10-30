@@ -2,7 +2,7 @@
     "configs": {
         "1": {
             "MODE": 1161,
-            "PERSISTENT_MULTIPLIER": 4
+            "PERSISTENT_MULTIPLIER": 3
         },
         "2": {
             "MODE": 1161,
@@ -10,35 +10,35 @@
         },
         "4": {
             "MODE": 1161,
-            "PERSISTENT_MULTIPLIER": 5
+            "PERSISTENT_MULTIPLIER": 4
         },
         "6": {
             "MODE": 1161,
-            "PERSISTENT_MULTIPLIER": 16
+            "PERSISTENT_MULTIPLIER": 3
         },
         "8": {
             "MODE": 1161,
-            "PERSISTENT_MULTIPLIER": 4
+            "PERSISTENT_MULTIPLIER": 3
         },
         "14": {
             "MODE": 1161,
-            "PERSISTENT_MULTIPLIER": 3
+            "PERSISTENT_MULTIPLIER": 4
         },
         "16": {
             "MODE": 1161,
-            "PERSISTENT_MULTIPLIER": 4
-        },
-        "32": {
-            "MODE": 1161,
-            "PERSISTENT_MULTIPLIER": 5
-        },
-        "56": {
-            "MODE": 1322,
             "PERSISTENT_MULTIPLIER": 3
         },
-        "64": {
+        "32": {
             "MODE": 1321,
-            "PERSISTENT_MULTIPLIER": 5
+            "PERSISTENT_MULTIPLIER": 3
+        },
+        "56": {
+            "MODE": 1321,
+            "PERSISTENT_MULTIPLIER": 8
+        },
+        "64": {
+            "MODE": 1642,
+            "PERSISTENT_MULTIPLIER": 2
         },
         "84": {
             "MODE": 1322,
@@ -46,25 +46,25 @@
         },
         "112": {
             "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 12
+            "PERSISTENT_MULTIPLIER": 4
         },
         "128": {
             "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 11
+            "PERSISTENT_MULTIPLIER": 4
         },
         "256": {
             "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 4
+            "PERSISTENT_MULTIPLIER": 3
         },
         "512": {
             "MODE": 1642,
-            "PERSISTENT_MULTIPLIER": 5
+            "PERSISTENT_MULTIPLIER": 32
         },
         "1024": {
-            "MODE": 1644
+            "MODE": 2282
         },
         "2048": {
-            "MODE": 1644
+            "MODE": 2282
         }
     }
 }
