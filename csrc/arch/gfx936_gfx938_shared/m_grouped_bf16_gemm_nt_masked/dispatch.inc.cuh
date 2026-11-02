@@ -1,7 +1,7 @@
 #pragma once
 
-#include "m_grouped_bf16_gemm_nt_masked/bm64_bn256_bk128_small_m.inc.cuh"
-#include "m_grouped_bf16_gemm_nt_masked/bm64_bn256_bk128_prefetch.inc.cuh"
+#include "bm64_bn256_bk128_small_m.inc.cuh"
+#include "bm64_bn256_bk128_prefetch.inc.cuh"
 
 namespace deepgemm::grouped_bf16_gemm_nt_masked_bm64_bn256_bk128 {
 

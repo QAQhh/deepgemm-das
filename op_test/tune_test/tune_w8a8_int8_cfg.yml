@@ -54,7 +54,7 @@ out: w8a8_int8_masked_sweep_stable.csv
 resume: false
 
 # 跑完 tuning 后是否顺便根据 CSV 产出 JSON 配置
-emit_config: false
+emit_config: true
 
 # 是否只根据现有 CSV 产出 JSON,不再跑 kernel
 emit_only: false
