@@ -1111,6 +1111,12 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // carry the same bf16 precision the GMEM staging used.  N-fragments are
     // processed in two halves so acc[m][first-half] dies early.
     constexpr int kFragHalf = (kNFragments + 1) / 2;
+    // Row-round count of the fused epilogue.  2 (historical) keeps
+    // silu_pk[kMSubtiles/2][kNFragments] live (32 VGPR for BM128/BN512); 4
+    // cuts that to 16 VGPR -- the headroom that removes the last VGPR spills
+    // of the 12-wave instantiation -- at the cost of 2 extra row-amax
+    // barriers per tile.
+    constexpr int kEpilogueMRounds = (kMSubtiles > 4) ? 2 : 1;
     // Process the epilogue in two row-half rounds when the tile
     // has many M-subtiles: each round keeps only
     // kMHalf*kNFragments packed BF16 silu values live
@@ -1118,7 +1124,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // roughly halving epilogue peak VGPR pressure at the cost of
     // one extra row-amax barrier per tile.  Tiles with <=4
     // M-subtiles (BM64) keep a single round.
-    constexpr int kMHalf = (kMSubtiles > 4) ? (kMSubtiles / 2) : kMSubtiles;
+    constexpr int kMHalf = (kMSubtiles > 4) ? (kMSubtiles / kEpilogueMRounds) : kMSubtiles;
     // smem_amax is overlaid on the (dead) a_lds region when NUM_WARPS >
     // kMSubtiles or the caller uses a 4-stage pipeline -- wait for every
     // warp's stage reads to land before writing it.
@@ -2129,7 +2135,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const float* __restrict__ smem_scale,
     char* a_lds,
     volatile uint32_t* p_bar_count,
-    volatile uint32_t* p_bar_sense)
+    volatile uint32_t* p_bar_sense,
+    const int32_t n_block_base = -1)
 {
     constexpr int kMmacRows = 16;
     constexpr int kMmacCols = 16;
@@ -2209,7 +2216,11 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
 
-    const int n_block_start = tile_n * BLOCK_N;
+    // Tile column base: n_block_base >= 0 carries an absolute column (used
+    // when L2_SHAPE_N is not an exact multiple of BLOCK_N and the last tile
+    // is shifted back so it overlaps its predecessor instead of running past
+    // the end of the row).
+    const int n_block_start = (n_block_base >= 0) ? n_block_base : tile_n * BLOCK_N;
     const int m_block_start = tile_m * BLOCK_M;
     const int k_tiles = K / BLOCK_K;
     const int b_n_tiles = N / kMmacCols;
@@ -2338,21 +2349,26 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // Compute one K-tile: stage (KT % kAStages), B regs via B_SEL.  When
     // GW_BOUNDARY is true the per-row boundary ratios in gw_rg[] rescale
     // acc[m] just before the row's MMAs.
+    // A-operand pipeline: same 4-slot rotation / prefetch distance 2 /
+    // lgkmcnt(1) as the L1 pass -- the read for subtile m+2 stays in flight
+    // while the MMAs for m issue, instead of one full LDS round-trip per
+    // subtile.  Slot (m+2)&3 was last read by mma(m-2), two iterations back,
+    // so the DS_READ writeback cannot collide with an in-flight fetch.
     #define COMPUTE_TILE_GW_HT(KT, B_SEL, GW_BOUNDARY)                         \
         do {                                                                   \
             const int a_stage_base_c =                                         \
                 a_lds_base_addr + (((KT) % kAStages) * kAStageBytes);          \
-            AOperandHT a_regs[2];                                              \
+            AOperandHT a_regs[4];                                              \
             DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 0, a_regs[0]);           \
-            wait_lgkmcnt_zero_ht();                                            \
+            DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 1, a_regs[1]);           \
+            wait_lgkmcnt_one_ht();                                             \
             wait_vmcnt7_zero_ht();                                             \
             _Pragma("unroll")                                                  \
             for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {              \
-                const int compute_slot = m_loop & 1;                           \
-                const int load_slot = compute_slot ^ 1;                        \
-                if (m_loop + 1 < kMSubtiles) {                                 \
-                    DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, m_loop + 1,      \
-                                              a_regs[load_slot]);              \
+                const int compute_slot = m_loop & 3;                           \
+                if (m_loop + 2 < kMSubtiles) {                                 \
+                    DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, m_loop + 2,      \
+                                              a_regs[(m_loop + 2) & 3]);       \
                 }                                                              \
                 if (GW_BOUNDARY) {                                             \
                     RESCALE_GW_M(m_loop, gw_rg[m_loop]);                       \
@@ -2367,7 +2383,9 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                         a_regs[compute_slot].fp8x8[1], b_reg.fp8x8[1],         \
                         acc[m_loop][n_frag]);                                  \
                 }                                                              \
-                if (m_loop + 1 < kMSubtiles) {                                 \
+                if (m_loop + 2 < kMSubtiles) {                                 \
+                    wait_lgkmcnt_one_ht();                                     \
+                } else if (m_loop + 1 < kMSubtiles) {                          \
                     wait_lgkmcnt_zero_ht();                                    \
                 }                                                              \
             }                                                                  \

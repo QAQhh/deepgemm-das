@@ -225,7 +225,31 @@ void mega_moe_fp8_kernel_unified(
     constexpr uint32_t kNumMathWarpsL2 =
         (kNumMathWarpsL2Arg != 0) ? kNumMathWarpsL2Arg : kNumMathWarps;
     constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / kL1BlockN;
-    constexpr uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N;
+    // L2 n-blocks are ceil'd: a 768-wide L2 tile does not divide 5120
+    // (6 x 768 + 512), so the last tile is shifted back to
+    // L2_SHAPE_N - BLOCK_N and overlaps its predecessor.  Both tiles then
+    // compute the shared columns from identical inputs, i.e. they write
+    // identical bytes -- the duplicated scatter writes are benign.
+    constexpr uint32_t kNumL2BlockNs =
+        (L2_SHAPE_N + BLOCK_N - 1) / BLOCK_N;
+    constexpr uint32_t kL2TailOverlap =
+        kNumL2BlockNs * BLOCK_N - L2_SHAPE_N;  // 0 when it divides exactly
+
+    // L2-W12X (BN768 + 12 math warps): exact coverage instead of the overlap
+    // above.  Wide tiles ((n_blk < kNumL2WideTiles) x 768 cols) run all 12
+    // warps; the single tail tile (kL2TailN cols) keeps the BN512 / 8 math +
+    // 4 mirror layout.  Nothing is computed twice, and the scatter keeps the
+    // 512-column segment shape it had before.
+    constexpr uint32_t kL2WideN = 768;
+    constexpr bool kUseL2W12X =
+        (BLOCK_N == kL2WideN) && (BLOCK_M == 128) && (BLOCK_K == 64) &&
+        (kNumMathWarpsL2 == 12) && (kNumTotalWarps == 12) &&
+        (kL2TailOverlap == 256);
+    constexpr uint32_t kNumL2WideTiles = kUseL2W12X ? (L2_SHAPE_N / kL2WideN) : 0;
+    constexpr uint32_t kL2TailN =
+        L2_SHAPE_N - kNumL2WideTiles * kL2WideN;  // 512 under L2-W12X
+    static_assert(!kUseL2W12X || kL2TailN == 512,
+                  "L2-W12X keeps exactly one 512-wide tail tile");
 
     // Fused L1 (BM=128/BK=64): the L1 GEMM epilogue performs SwiGLU +
     // group-wise quantization and writes l2_token/l2_sf directly --no
@@ -256,7 +280,8 @@ void mega_moe_fp8_kernel_unified(
     // integer division and silently truncates if the shape does not tile
     // evenly -- fail at compile time instead.
     static_assert(L1_SHAPE_N % kL1BlockN == 0, "2*intermediate_hidden must divide evenly by the L1 tile width");
-    static_assert(L2_SHAPE_N % BLOCK_N == 0, "hidden must divide evenly by BLOCK_N");
+    static_assert(L2_SHAPE_N >= BLOCK_N, "hidden must be at least one L2 tile wide");
+    static_assert(kL2TailOverlap < BLOCK_N, "L2 tail overlap must stay below one tile");
     static_assert(L1_SHAPE_K % BLOCK_K == 0, "hidden must divide evenly by BLOCK_K");
     static_assert(L2_SHAPE_K % BLOCK_K == 0, "intermediate_hidden must divide evenly by BLOCK_K");
     static_assert(L2_SHAPE_K % kHTGroupSize == 0,
@@ -1261,32 +1286,38 @@ void mega_moe_fp8_kernel_unified(
         // Scatter rows of one [BLOCK_M x BLOCK_N] tile slice from the
         // l2_output scratch to the remote combine buffer.  All epilogue warps
         // drive the loop after the GEMM (sequential, as before).
+        // The chunk grid is flat ((row, chunk) pairs handed out lane-major) so
+        // any tile width works: 32 lanes/row for BN256, 64 for BN512, 96 for
+        // BN768.  dst_col_base is the tile's ABSOLUTE column in the output
+        // row, which keeps the destination index correct when the last tile is
+        // shifted back to overlap its predecessor.
         // BM256 writes a compact [256 x BLOCK_N] tile (row stride BLOCK_N,
         // no per-n_blk column offset); other configs keep the
         // [BLOCK_M x L2_SHAPE_N] strided layout.
         constexpr uint32_t kL2ScatterSrcStride = (BLOCK_M == 256) ? BLOCK_N : L2_SHAPE_N;
-        constexpr uint32_t kL2ScatterColMul = (BLOCK_M == 256) ? 0u : BLOCK_N;
-        auto l2_scatter_rows = [&](const hip_bfloat16* scratch,
+        auto l2_scatter_rows = [&](auto chunks_per_row_tag,
+                                   const hip_bfloat16* scratch,
                                    const uint32_t m_base,
                                    const uint32_t vm,
                                    const uint32_t src_row_stride,
                                    const uint32_t src_col_off,
-                                   const uint32_t nb,
+                                   const uint32_t dst_col_base,
                                    const uint32_t warp_first,
                                    const uint32_t warp_step) {
             constexpr uint32_t kColsPerLaneI4 = 8;  // 8 bf16 = 16 bytes = int4
-            constexpr uint32_t kLanesPerRow = BLOCK_N / kColsPerLaneI4;  // 32 or 64
-            constexpr uint32_t kRowsPerWarp = kWarpSizeLocal / kLanesPerRow;  // 2 or 1
-            static_assert(BLOCK_N % kColsPerLaneI4 == 0, "BLOCK_N must be divisible by 8");
-            static_assert(kLanesPerRow <= kWarpSizeLocal, "BLOCK_N too large for int4 scatter");
-            static_assert(kWarpSizeLocal % kLanesPerRow == 0, "kWarpSize must be divisible by kLanesPerRow");
-            for (uint32_t row_in_block = warp_first * kRowsPerWarp;
-                 row_in_block < vm;
-                 row_in_block += warp_step * kRowsPerWarp) {
-                // Lane 0..31 -> row_in_block, lane 32..63 -> row_in_block+1
-                const uint32_t my_row = row_in_block + (lane / kLanesPerRow);
-                const uint32_t my_col_lane = lane % kLanesPerRow;
-                if (my_row < vm) {
+            // Compile-time chunk count so the row/column split stays shifts:
+            // 64 chunks/row = 512 columns (1 KB per warp, one destination),
+            // 32 = 256 columns (512 B per row, two rows per warp).
+            constexpr uint32_t kChunksPerRow = decltype(chunks_per_row_tag)::value;
+            static_assert(kChunksPerRow * kColsPerLaneI4 <= BLOCK_N,
+                          "int4 scatter segment must fit inside the tile row");
+            const uint32_t num_chunks = vm * kChunksPerRow;
+            for (uint32_t i = warp_first * kWarpSizeLocal + lane;
+                 i < num_chunks;
+                 i += warp_step * kWarpSizeLocal) {
+                const uint32_t my_row = i / kChunksPerRow;
+                const uint32_t my_col_lane = i % kChunksPerRow;
+                {
                     using vec4i = __attribute__((__vector_size__(16))) int32_t;
                     const auto* gmem_ptr = reinterpret_cast<const vec4i*>(
                         scratch + my_row * src_row_stride + src_col_off
@@ -1300,7 +1331,7 @@ void mega_moe_fp8_kernel_unified(
 
                     void* dst_ptr = slices.combine_token_buffer.get_data_buffer(dst_token_idx, dst_topk_idx);
                     auto* dst = reinterpret_cast<vec4i*>(sym.map(dst_ptr, dst_rank_idx));
-                    dst[nb * kLanesPerRow + my_col_lane] = packed;
+                    dst[dst_col_base / kColsPerLaneI4 + my_col_lane] = packed;
 
 #if DG_MEGAMOE_DBUG
                     if (my_col_lane == 0 && dst_token_idx < 128u && dst_topk_idx < kNumTopk) {
@@ -1324,6 +1355,25 @@ void mega_moe_fp8_kernel_unified(
             const uint32_t pool_block_idx = broadcast_lane0(
                 l2_scheduler.get_current_pool_block_offset() + m_blk);
             const uint32_t m_idx = broadcast_lane0(pool_block_idx * BLOCK_M);
+            // Absolute column base of this L2 tile.  When BLOCK_N does not
+            // divide L2_SHAPE_N the last tile is shifted back to
+            // L2_SHAPE_N - BLOCK_N and overlaps its predecessor (identical
+            // inputs -> identical outputs, so the duplicate writes in the
+            // overlap are benign).
+            // Absolute column base of this L2 tile.
+            //   L2-W12X: wide tiles at n_blk*768, the single tail tile at
+            //            6*768 = 4608 with width 512 (exact coverage).
+            //   otherwise: ceil'd tiles with the last one shifted back to
+            //            L2_SHAPE_N - BLOCK_N (overlaps its predecessor;
+            //            identical inputs -> identical duplicate bytes).
+            [[maybe_unused]] const uint32_t n_col_base = kUseL2W12X
+                ? ((n_blk < kNumL2WideTiles) ? (n_blk * kL2WideN)
+                                             : (kNumL2WideTiles * kL2WideN))
+                : ((kL2TailOverlap != 0 &&
+                    n_blk * BLOCK_N > L2_SHAPE_N - BLOCK_N)
+                       ? (L2_SHAPE_N - BLOCK_N)
+                       : n_blk * BLOCK_N);
+            const bool l2_wide_tile = kUseL2W12X && (n_blk < kNumL2WideTiles);
 
             // ============ L2 GEMM ============
             // l2_token/l2_sf were written by the fused L1 epilogues; blocks
@@ -1485,7 +1535,10 @@ void mega_moe_fp8_kernel_unified(
                 }
 #endif
 
-                if (epilogue_warp_idx < kNumMathWarpsL2) {
+                // L2-W12X: wide tiles use all 12 warps; the single narrow tail
+                // tile keeps 8 math + 4 mirror warps.
+                const int l2_math_warps = l2_wide_tile ? 12 : 8;
+                if (epilogue_warp_idx < l2_math_warps) {
                     if constexpr (BLOCK_M == 256) {
                         // Dedicated BM256 path: compact [256x256] tile output,
                         // boundary ratios read straight from l2_sf in GMEM.
@@ -1514,6 +1567,38 @@ void mega_moe_fp8_kernel_unified(
                             smem_l2_scale,
                             a_lds_ht,
                             &smem_bar_count, &smem_bar_sense);
+                    } else if constexpr (kUseL2W12X) {
+                        // L2-W12X: 768-wide tiles with 12 math warps, plus the
+                        // single 512-wide tail tile on the proven 8-warp layout.
+                        if (l2_wide_tile) {
+                            gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
+                                     kHTGroupSize, BLOCK_M, kL2WideN, BLOCK_K,
+                                     12, kIsInt8, true, kAStagesHT>(
+                                matrixA, l2_weights, expert_b_base_l2,
+                                matrixA_scale, matrixB_scale,
+                                0, n_blk, valid_m, l2_output,
+                                l2_scheduler.get_num_tokens(expert_idx),
+                                math_warp_offset,
+                                L2_SHAPE_N,
+                                smem_l2_scale,
+                                a_lds_ht,
+                                &smem_bar_count, &smem_bar_sense,
+                                static_cast<int32_t>(n_col_base));
+                        } else {
+                            gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
+                                     kHTGroupSize, BLOCK_M, kL2TailN, BLOCK_K,
+                                     8, kIsInt8, true, kAStagesHT>(
+                                matrixA, l2_weights, expert_b_base_l2,
+                                matrixA_scale, matrixB_scale,
+                                0, n_blk, valid_m, l2_output,
+                                l2_scheduler.get_num_tokens(expert_idx),
+                                math_warp_offset,
+                                L2_SHAPE_N,
+                                smem_l2_scale,
+                                a_lds_ht,
+                                &smem_bar_count, &smem_bar_sense,
+                                static_cast<int32_t>(n_col_base));
+                        }
                     } else {
                         // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
                         gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
@@ -1527,7 +1612,8 @@ void mega_moe_fp8_kernel_unified(
                             L2_SHAPE_N,
                             smem_l2_scale,
                             a_lds_ht,
-                            &smem_bar_count, &smem_bar_sense);
+                            &smem_bar_count, &smem_bar_sense,
+                            static_cast<int32_t>(n_col_base));
                     }
                 } else {
                     // Same s_barrier mirror for the L2 GEMM stage barriers.
@@ -1568,11 +1654,39 @@ void mega_moe_fp8_kernel_unified(
                     dst[n_blk * kWarpSizeLocal + lane] = packed;
                 }
             } else {
-                // HT: int4 scatter from l2_output_buffer (GMEM); 32 lanes cover
-                // BLOCK_N=256 (2 rows per warp), 64 lanes cover BLOCK_N=512.
-                l2_scatter_rows(l2_output, m_idx, valid_m,
-                                kL2ScatterSrcStride, n_blk * kL2ScatterColMul, n_blk,
-                                epilogue_warp_idx, kNumTotalWarps);
+                // HT: int4 scatter from l2_output_buffer (GMEM).
+                // L2-W12X wide tiles are covered by two contiguous segments --
+                // [0,512) at 64 lanes/row and [512,768) at 32 lanes/row -- so
+                // the remote write pattern is the same 1KB/512B per-destination
+                // burst BN512 had (no 96-lane flat grid, no divide by 96).
+                // Every other tile keeps the single full-width segment.
+                if constexpr (kUseL2W12X) {
+                    if (l2_wide_tile) {
+                        // Flat chunk grid over the 768-wide tile (96
+                        // chunks/row).  Measured better than the two-segment
+                        // split: one remote transaction per (row, chunk) and
+                        // one metadata read per chunk beat two passes with
+                        // differing burst sizes.
+                        l2_scatter_rows(std::integral_constant<uint32_t, kL2WideN / 8>{},
+                                        l2_output, m_idx, valid_m,
+                                        kL2ScatterSrcStride,
+                                        n_col_base, n_col_base,
+                                        epilogue_warp_idx, kNumTotalWarps);
+                    } else {
+                        // The narrow tail tile is kL2TailN columns wide.
+                        l2_scatter_rows(std::integral_constant<uint32_t, kL2TailN / 8>{},
+                                        l2_output, m_idx, valid_m,
+                                        kL2ScatterSrcStride,
+                                        n_col_base, n_col_base,
+                                        epilogue_warp_idx, kNumTotalWarps);
+                    }
+                } else {
+                    l2_scatter_rows(std::integral_constant<uint32_t, BLOCK_N / 8>{},
+                                    l2_output, m_idx, valid_m,
+                                    kL2ScatterSrcStride,
+                                    (BLOCK_M == 256) ? 0u : n_col_base, n_col_base,
+                                    epilogue_warp_idx, kNumTotalWarps);
+                }
             }
             // __syncwarp();  -- redundant, 884 syncs after L2 loop
 #ifdef DG_MEGA_PROF

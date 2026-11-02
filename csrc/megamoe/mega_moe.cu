@@ -687,6 +687,17 @@ static void fp8_mega_moe_launch(
     // BN512 default for BM64/BM128; BN256 for the env-only BM144/160/256.
     int block_n_ht = std::getenv("DG_MEGA_HT_BN")
         ? std::atoi(std::getenv("DG_MEGA_HT_BN")) : 512;
+    // L2-W12X: BN768 + 12 math warps for the L2 groupwise GEMM (L1 keeps the
+    // 768-column W12-P pass).  Default-on where the shape fits exactly --
+    // hidden % 768 == 512 gives 6 wide tiles plus one 512-wide tail tile and
+    // 2*ih % 768 == 0 keeps the L1 pass tileable.  DG_MEGA_HT_L2W12=0 falls
+    // back to the BN512 / 8-warp L2 for A/B.
+    const char* l2w12_env = std::getenv("DG_MEGA_HT_L2W12");
+    const bool use_l2w12 = (l2w12_env != nullptr)
+        ? (std::atoi(l2w12_env) != 0) : true;
+    if (block_m_ht == 128 && use_l2w12 && hidden % 768 == 512 &&
+        (2 * intermediate_hidden) % 768 == 0)
+        block_n_ht = 768;
     if (block_m_ht != 128 && block_m_ht != 64) block_n_ht = 256;
     // The pull/ring paths divide the pool capacity by BLOCK_M; the capacity
     // is aligned to the candidate-BM LCM, so catch env-chosen tiles that fall
@@ -940,8 +951,25 @@ static void fp8_mega_moe_launch(
             LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
             LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
+    // L2-W12X: BN768 / 12 math warps for the L2 groupwise GEMM; the L1 pass
+    // keeps its 768-column W12-P tile.  5120 = 6x768 + 512, so each m-block
+    // runs six 12-warp tiles plus one 512-wide tile on the proven 8-warp +
+    // 4-mirror layout -- exact coverage, nothing computed twice.
+    // Default-on for fitting shapes; DG_MEGA_HT_L2W12=0 reverts to BN512.
+    #define LAUNCH_BN768_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 12, 12, 2, 2, 768, IS_INT8, EPR, NR, DG_MEGA_KRING, 768, 12><<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_BN768_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN768_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN768_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
     #define LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        if (block_m_ht == 128 && block_n_ht == 512) { \
+        if (block_m_ht == 128 && block_n_ht == 768) { \
+            /* L2-W12X: BN768 everywhere (L1 pass also 768 columns). */ \
+            if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
+                LAUNCH_BN768_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+            else { TORCH_CHECK(false, "L2W12 BN768 requires 2*ih % 768 == 0"); } } \
+        else if (block_m_ht == 128 && block_n_ht == 512) { \
             /* The 768-column L1 pass only tiles ih=2304/3072 (2*ih % 768 == 0). \
                Other shapes must not even instantiate it -- a runtime if() would \
                still instantiate both sides and trip the tile asserts. */ \
