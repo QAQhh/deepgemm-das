@@ -213,15 +213,12 @@ def m_grouped_i8_gemm_nt_contiguous(
     shuffle_unique: int = 1,
 ) -> torch.Tensor:
     arch = _get_current_gfx_arch()
-    shuffle_unique = _resolve_shuffle_unique(shuffle_unique)
-    if arch == "gfx936":
-        if shuffle_unique == 1:
-            return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
-        # return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
-        return _m_grouped_i8_gemm_nt_contiguous_gfx936_masked_layout_impl(a, b, output, m_indices)
-                       
+
     if arch == "gfx92a":
         return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
+
+    if arch == "gfx936":
+        return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
         
     if arch == "gfx938":
         return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
