@@ -1,19 +1,25 @@
 import argparse
 import csv
 import json
+import math
 import os
+import re
 import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
 
 import yaml
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 OP_TEST = os.path.dirname(SCRIPT_DIR)
 ROOT = os.path.dirname(OP_TEST)
-# if ROOT not in sys.path:
-#     sys.path.insert(0, ROOT)
+if ROOT not in sys.path and os.path.isdir(os.path.join(ROOT, "deepgemm")) and any(
+    name.startswith("op.") and name.endswith(".so")
+    for name in os.listdir(os.path.join(ROOT, "deepgemm"))
+):
+    sys.path.insert(0, ROOT)
 if OP_TEST not in sys.path:
     sys.path.insert(0, OP_TEST)
 
@@ -24,7 +30,7 @@ MODES = []
 PERSISTENT_MODES = set()
 MODE_DEFAULT_MULT = {}
 
-DEFAULT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "tune_w8a8_int8_shuffle_unique_hipc_layout_cfg.yml")
+DEFAULT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "tune_w8a8_int8_cfg.yml")
 DEFAULT_CASES_PATH = "masked_cases.yml"
 CASES_KEYS = ("e_list", "shapes", "expected")
 CONFIG_DEFAULTS = {
@@ -37,15 +43,30 @@ CONFIG_DEFAULTS = {
     "warmup": 8,
     "iters": 40,
     "repeats": 3,
-    "shuffle_unique": 1,
-    "out": "w8a8_int8_shuffle_unique_masked_sweep_stable.csv",
+    "shuffle_unique": 0,
+    "out": "w8a8_int8_masked_sweep_stable.csv",
     "resume": False,
     "emit_config": False,
     "emit_only": False,
-    "arch": "gfx938",
+    "aggregate_only": False,
+    "arch": None,
+    "layout": "",
     "config_root": None,
 }
 ARCH_CHOICES = ("gfx936", "gfx938", "gfx92a")
+# 只有这些架构才区分 CU（文件名带 _CU 后缀、聚合时按 CU 分组），其余架构忽略 CU
+CU_DISTINGUISH_ARCHS = ("gfx938",)
+
+W8A8_INT8_MASKED_CONFIG_DIR = "w8a8_masked"
+W8A8_INT8_MASKED_CONFIG_PREFIX = "DEEPGEMM_W8A8_INT8_MASKED"
+EXPERT_CONFIG_PATTERN = re.compile(
+    rf"^{W8A8_INT8_MASKED_CONFIG_PREFIX}_E(?P<e>\d+)_N(?P<n>\d+)_K(?P<k>\d+)"
+    r"(?:_CU(?P<cus>\d+))?\.json$"
+)
+SHAPE_CONFIG_PATTERN = re.compile(
+    rf"^{W8A8_INT8_MASKED_CONFIG_PREFIX}_N(?P<n>\d+)_K(?P<k>\d+)"
+    r"(?:_CU(?P<cus>\d+))?\.json$"
+)
 
 torch = None
 triton = None
@@ -114,7 +135,7 @@ def load_config(config_path: str):
 
     merged = {**CONFIG_DEFAULTS, **raw}
 
-    if merged["arch"] not in ARCH_CHOICES:
+    if merged["arch"] and merged["arch"] not in ARCH_CHOICES:
         raise ValueError(f"arch must be one of {ARCH_CHOICES}, got {merged['arch']!r}")
 
     base_dir = os.path.dirname(os.path.abspath(config_path))
@@ -173,12 +194,50 @@ def wait_gpu_idle(device: int, timeout_s: int = 600) -> None:
         time.sleep(5)
 
 
+def detect_arch() -> str:
+    override = os.environ.get("DEEPGEMM_W8A8_INT8_MASKED_ARCH")
+    if override:
+        return override.lower()
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+            arch = arch.split(":", 1)[0].lower()
+            if arch:
+                return arch
+    except Exception:
+        pass
+    return "unknown"
+
+
+def current_num_cus() -> int | None:
+    try:
+        override = int(os.environ.get("DEEPGEMM_GPU_CUS", "0"))
+        if override > 0:
+            return override
+    except ValueError:
+        pass
+
+    try:
+        if torch.cuda.is_available():
+            return int(
+                torch.cuda.get_device_properties(
+                    torch.cuda.current_device()
+                ).multi_processor_count
+            )
+    except Exception:
+        pass
+    return None
+
+
 def alloc_case(e: int, m: int, n: int, k: int, shuffle_unique: int):
     torch.manual_seed(1)
     q_a = torch.randint(-4, 5, (e, m, k), device="cuda", dtype=torch.int8).contiguous()
-    a_scale = torch.rand((e, m), device="cuda", dtype=torch.float32).mul_(0.02).add_(0.001)
+    a_scale = torch.rand((e, m, 1), device="cuda", dtype=torch.float32).mul_(0.02).add_(0.001)
     weight = torch.randint(-4, 5, (e, n, k), device="cuda", dtype=torch.int8)
-    w_scale = torch.rand((e, n), device="cuda", dtype=torch.float32).mul_(0.02).add_(0.001)
+    w_scale = torch.rand((e, n, 1), device="cuda", dtype=torch.float32).mul_(0.02).add_(0.001)
     packed_w = marlin_i8_masked_weight(weight, shuffle_unique=shuffle_unique)
     out = torch.zeros((e, m, n), device="cuda", dtype=torch.bfloat16)
     return q_a, a_scale, packed_w, w_scale, out
@@ -197,7 +256,7 @@ def run_once(
 ):
     q_a, a_scale, packed_w, w_scale, out = tensors
     masked_m = torch.full((e,), expected, device="cuda", dtype=torch.int32)
-    cfg = {"MODE": mode}
+    cfg = config_for_mode(mode)
     m_grouped_i8_gemm_nt_masked(
         (q_a, a_scale),
         (packed_w, w_scale),
@@ -248,12 +307,26 @@ def config_for_mode(mode: int):
     return config
 
 
-def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
+def config_output_dir(config_root: str, arch: str, layout: str) -> str:
+    path = os.path.join(config_root, arch, W8A8_INT8_MASKED_CONFIG_DIR)
+    if layout:
+        path = os.path.join(path, layout)
+    return path
+
+
+def emit_configs_from_csv(csv_path: str, arch: str, config_root: str, layout: str) -> None:
+    use_cu = arch in CU_DISTINGUISH_ARCHS
+    output_dir = config_output_dir(config_root, arch, layout)
     best_by_case = {}
     with open(csv_path, newline="") as file:
-        for row in csv.DictReader(file):
+        reader = csv.DictReader(file)
+        if use_cu and "num_cus" not in (reader.fieldnames or []):
+            raise ValueError("CSV requires a num_cus column for this arch; rerun tuning")
+        for row in reader:
             try:
+                num_cus = int(row["num_cus"]) if use_cu else 0
                 key = (
+                    num_cus,
                     int(row["E"]),
                     int(row["N"]),
                     int(row["K"]),
@@ -263,19 +336,18 @@ def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
                 median_cost = float(row["median_cost_us"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if median_cost == float("inf"):
+            if (use_cu and num_cus <= 0) or not math.isfinite(median_cost):
                 continue
             previous = best_by_case.get(key)
             if previous is None or median_cost < previous[0]:
                 best_by_case[key] = (median_cost, mode)
 
     configs_by_file = {}
-    for (e, n, k, expected), (_, mode) in best_by_case.items():
+    for (num_cus, e, n, k, expected), (_, mode) in best_by_case.items():
+        suffix = f"_CU{num_cus}" if use_cu else ""
         path = os.path.join(
-            config_root,
-            arch,
-            "w8a8_int8_masked",
-            f"DEEPGEMM_W8A8_INT8_MASKED_E{e}_N{n}_K{k}.json",
+            output_dir,
+            f"{W8A8_INT8_MASKED_CONFIG_PREFIX}_E{e}_N{n}_K{k}{suffix}.json",
         )
         configs_by_file.setdefault(path, {})[str(expected)] = config_for_mode(mode)
 
@@ -288,6 +360,129 @@ def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
         print(f"WRITE {path}", flush=True)
 
 
+def load_config_file(config_path: str) -> dict:
+    with open(config_path) as file:
+        data = json.load(file)
+    configs = data.get("configs", data) if isinstance(data, dict) else {}
+    return configs if isinstance(configs, dict) else {}
+
+
+def modal_value(values):
+    counts = Counter(values)
+    return min(counts, key=lambda value: (-counts[value], value))
+
+
+def modal_config(configs) -> dict | None:
+    modes = []
+    for config in configs:
+        if not isinstance(config, dict):
+            continue
+        try:
+            modes.append(int(config["MODE"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not modes:
+        return None
+
+    mode = modal_value(modes)
+    multipliers = []
+    for config in configs:
+        if not isinstance(config, dict):
+            continue
+        try:
+            if int(config["MODE"]) != mode:
+                continue
+            multipliers.append(int(config["PERSISTENT_MULTIPLIER"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    result = {"MODE": mode}
+    if multipliers:
+        result["PERSISTENT_MULTIPLIER"] = modal_value(multipliers)
+    return result
+
+
+def merge_configs(configs_list) -> dict:
+    by_expected = {}
+    for configs in configs_list:
+        for key, config in configs.items():
+            try:
+                expected = int(key)
+            except (TypeError, ValueError):
+                continue
+            by_expected.setdefault(expected, []).append(config)
+
+    merged = {}
+    for expected, configs in by_expected.items():
+        picked = modal_config(configs)
+        if picked is not None:
+            merged[str(expected)] = picked
+    return {key: merged[key] for key in sorted(merged, key=int)}
+
+
+def write_config_file(config_path: str, configs: dict) -> None:
+    os.makedirs(os.path.dirname(config_path), exist_ok=True)
+    with open(config_path, "w") as file:
+        json.dump({"configs": configs}, file, indent=4)
+        file.write("\n")
+    print(f"WRITE {config_path}", flush=True)
+
+
+def emit_aggregate_configs(arch: str, config_root: str, layout: str) -> None:
+    use_cu = arch in CU_DISTINGUISH_ARCHS
+    config_dir = config_output_dir(config_root, arch, layout)
+    if not os.path.isdir(config_dir):
+        print(f"SKIP aggregate configs, directory not found: {config_dir}", flush=True)
+        return
+
+    expert_files = {}
+    for name in sorted(os.listdir(config_dir)):
+        match = EXPERT_CONFIG_PATTERN.match(name)
+        if not match:
+            continue
+        if not use_cu and match["cus"] is not None:
+            continue
+        key = (int(match["n"]), int(match["k"]), match["cus"])
+        expert_files.setdefault(key, []).append(os.path.join(config_dir, name))
+
+    # XXXX_Nn_Kk.json: 同形状、同 CU 下的各 E 配置文件逐 expected_m 取众数
+    for (n, k, cus), paths in sorted(
+        expert_files.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "")
+    ):
+        merged = merge_configs([load_config_file(path) for path in paths])
+        if not merged:
+            continue
+        suffix = f"_CU{cus}" if cus else ""
+        write_config_file(
+            os.path.join(
+                config_dir, f"{W8A8_INT8_MASKED_CONFIG_PREFIX}_N{n}_K{k}{suffix}.json"
+            ),
+            merged,
+        )
+
+    shape_files = {}
+    for name in sorted(os.listdir(config_dir)):
+        match = SHAPE_CONFIG_PATTERN.match(name)
+        if not match:
+            continue
+        if not use_cu and match["cus"] is not None:
+            continue
+        shape_files.setdefault(match["cus"], []).append(os.path.join(config_dir, name))
+
+    # XXXX_DEFAULT.json: 同 CU 下的各 Nn_Kk 配置文件逐 expected_m 取众数
+    for cus, paths in sorted(shape_files.items(), key=lambda item: item[0] or ""):
+        merged = merge_configs([load_config_file(path) for path in paths])
+        if not merged:
+            continue
+        suffix = f"_CU{cus}" if cus else ""
+        write_config_file(
+            os.path.join(
+                config_dir, f"{W8A8_INT8_MASKED_CONFIG_PREFIX}_DEFAULT{suffix}.json"
+            ),
+            merged,
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -298,6 +493,13 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    if not cfg.arch:
+        cfg.arch = detect_arch()
+    if cfg.arch not in ARCH_CHOICES:
+        raise ValueError(
+            f"unsupported arch {cfg.arch!r} (supported: {ARCH_CHOICES}); "
+            "set DEEPGEMM_W8A8_INT8_MASKED_ARCH to override"
+        )
     print(f"CONFIG {cfg.config_path}", flush=True)
     print(f"  cases={cfg.cases}", flush=True)
     print(
@@ -306,19 +508,34 @@ def main() -> None:
     )
     print(f"  shuffle_unique={cfg.shuffle_unique}", flush=True)
     print(f"  out={cfg.out}", flush=True)
-    print(f"  arch={cfg.arch} config_root={cfg.config_root}", flush=True)
     print(
-        f"  resume={cfg.resume} emit_config={cfg.emit_config} emit_only={cfg.emit_only}",
+        f"  arch={cfg.arch} layout={cfg.layout or '(none)'} config_root={cfg.config_root}",
+        flush=True,
+    )
+    print(
+        f"  resume={cfg.resume} emit_config={cfg.emit_config} "
+        f"emit_only={cfg.emit_only} aggregate_only={cfg.aggregate_only}",
         flush=True,
     )
 
+    if cfg.aggregate_only:
+        emit_aggregate_configs(cfg.arch, cfg.config_root, cfg.layout)
+        return
+
     if cfg.emit_only:
-        emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root)
+        emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root, cfg.layout)
+        emit_aggregate_configs(cfg.arch, cfg.config_root, cfg.layout)
         return
 
     import_runtime_deps()
+    torch.cuda.set_device(cfg.gpu)
+    num_cus = current_num_cus() if cfg.arch in CU_DISTINGUISH_ARCHS else 0
+    if cfg.arch in CU_DISTINGUISH_ARCHS and (num_cus is None or num_cus <= 0):
+        raise RuntimeError("could not determine the CU count for tuning")
+    print(f"  num_cus={num_cus}", flush=True)
 
     fields = [
+        "num_cus",
         "E",
         "N",
         "K",
@@ -334,9 +551,13 @@ def main() -> None:
     completed = set()
     if cfg.resume and os.path.exists(cfg.out):
         with open(cfg.out, newline="") as file:
-            for row in csv.DictReader(file):
+            reader = csv.DictReader(file)
+            if "num_cus" not in (reader.fieldnames or []):
+                raise ValueError("resume CSV is missing the num_cus column; use a new output file")
+            for row in reader:
                 try:
                     key = (
+                        int(row["num_cus"]),
                         int(row["E"]),
                         int(row["N"]),
                         int(row["K"]),
@@ -358,7 +579,7 @@ def main() -> None:
                 print(f"ALLOC E={e} N={n} K={k}", flush=True)
                 tensors = alloc_case(e, cfg.m, n, k, cfg.shuffle_unique)
                 for expected in EXPECTED:
-                    if (e, n, k, expected) in completed:
+                    if (num_cus, e, n, k, expected) in completed:
                         print(f"SKIP E={e} N={n} K={k} exp={expected}", flush=True)
                         continue
                     wait_gpu_idle(cfg.gpu)
@@ -379,15 +600,15 @@ def main() -> None:
                                     cfg.iters,
                                     cfg.shuffle_unique,
                                 )
-                            except Exception as exc:
+                            except Exception as error:
                                 print(
-                                    f"ERR E={e} N={n} K={k} exp={expected} mode={mode} "
-                                    f"repeat={repeat}: {type(exc).__name__}: {exc}",
+                                    f"FAIL E={e} N={n} K={k} exp={expected} mode={mode} "
+                                    f"repeat={repeat}: {error}",
                                     flush=True,
                                 )
                                 cost_us, bandwidth = float("inf"), 0.0
                             runs.append((repeat, cost_us, bandwidth))
-                        finite_costs = [cost for _, cost, _ in runs if cost != float("inf")]
+                        finite_costs = [cost for _, cost, _ in runs if math.isfinite(cost)]
                         median_cost = statistics.median(finite_costs) if finite_costs else float("inf")
                         finite_bws = [bw for _, _, bw in runs if bw > 0.0]
                         median_bw = statistics.median(finite_bws) if finite_bws else 0.0
@@ -404,6 +625,7 @@ def main() -> None:
                         for repeat, cost_us, bandwidth in runs:
                             writer.writerow(
                                 {
+                                    "num_cus": num_cus,
                                     "E": e,
                                     "N": n,
                                     "K": k,
@@ -414,7 +636,9 @@ def main() -> None:
                                     "bandwidth": bandwidth,
                                     "median_cost_us": median_cost,
                                     "median_bandwidth": median_bw,
-                                    "best": int(mode == best_mode),
+                                    "best": int(
+                                        mode == best_mode and math.isfinite(best_cost)
+                                    ),
                                 }
                             )
                     file.flush()
@@ -422,7 +646,8 @@ def main() -> None:
                 torch.cuda.empty_cache()
     print(f"DONE {cfg.out}", flush=True)
     if cfg.emit_config:
-        emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root)
+        emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root, cfg.layout)
+        emit_aggregate_configs(cfg.arch, cfg.config_root, cfg.layout)
 
 
 if __name__ == "__main__":

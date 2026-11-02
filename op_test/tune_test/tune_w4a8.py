@@ -49,7 +49,8 @@ CONFIG_DEFAULTS = {
     "emit_config": False,
     "emit_only": False,
     "aggregate_only": False,
-    "arch": "gfx938",
+    "arch": None,
+    "layout": "",
     "config_root": None,
 }
 ARCH_CHOICES = ("gfx936", "gfx938", "gfx92a")
@@ -140,7 +141,7 @@ def load_config(config_path: str):
 
     merged = {**CONFIG_DEFAULTS, **raw}
 
-    if merged["arch"] not in ARCH_CHOICES:
+    if merged["arch"] and merged["arch"] not in ARCH_CHOICES:
         raise ValueError(f"arch must be one of {ARCH_CHOICES}, got {merged['arch']!r}")
 
     base_dir = os.path.dirname(os.path.abspath(config_path))
@@ -177,6 +178,24 @@ def load_config(config_path: str):
         setattr(cfg, key, value)
     cfg.config_path = os.path.abspath(config_path)
     return cfg
+
+
+def detect_arch() -> str:
+    override = os.environ.get("DEEPGEMM_W4A8_MASKED_HIPC_ARCH")
+    if override:
+        return override.lower()
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+            arch = arch.split(":", 1)[0].lower()
+            if arch:
+                return arch
+    except Exception:
+        pass
+    return "unknown"
 
 
 def gpu_use(device: int):
@@ -266,8 +285,16 @@ def tuning_candidates(multipliers):
             for multiplier in (multipliers if mode in PERSISTENT_MODES else [0])]
 
 
-def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
+def config_output_dir(config_root: str, arch: str, layout: str) -> str:
+    path = os.path.join(config_root, arch, W4A8_HIPC_CONFIG_DIR)
+    if layout:
+        path = os.path.join(path, layout)
+    return path
+
+
+def emit_configs_from_csv(csv_path: str, arch: str, config_root: str, layout: str) -> None:
     use_cu = arch in CU_DISTINGUISH_ARCHS
+    output_dir = config_output_dir(config_root, arch, layout)
     latest_by_candidate = {}
     with open(csv_path, newline="") as file:
         reader = csv.DictReader(file)
@@ -304,9 +331,7 @@ def emit_configs_from_csv(csv_path: str, arch: str, config_root: str) -> None:
     for (num_cus, e, n, k, expected), (_, mode, multiplier) in best_by_case.items():
         suffix = f"_CU{num_cus}" if use_cu else ""
         path = os.path.join(
-            config_root,
-            arch,
-            W4A8_HIPC_CONFIG_DIR,
+            output_dir,
             f"{W4A8_HIPC_CONFIG_PREFIX}_E{e}_N{n}_K{k}{suffix}.json",
         )
         configs_by_file.setdefault(path, {})[str(expected)] = config_for_mode(mode, multiplier)
@@ -388,9 +413,9 @@ def write_config_file(config_path: str, configs: dict) -> None:
     print(f"WRITE {config_path}", flush=True)
 
 
-def emit_aggregate_configs(arch: str, config_root: str) -> None:
+def emit_aggregate_configs(arch: str, config_root: str, layout: str) -> None:
     use_cu = arch in CU_DISTINGUISH_ARCHS
-    config_dir = os.path.join(config_root, arch, W4A8_HIPC_CONFIG_DIR)
+    config_dir = config_output_dir(config_root, arch, layout)
     if not os.path.isdir(config_dir):
         print(f"SKIP aggregate configs, directory not found: {config_dir}", flush=True)
         return
@@ -447,6 +472,13 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    if not cfg.arch:
+        cfg.arch = detect_arch()
+    if cfg.arch not in ARCH_CHOICES:
+        raise ValueError(
+            f"unsupported arch {cfg.arch!r} (supported: {ARCH_CHOICES}); "
+            "set DEEPGEMM_W4A8_MASKED_HIPC_ARCH to override"
+        )
     print(f"CONFIG {cfg.config_path}", flush=True)
     print(f"  cases={cfg.cases}", flush=True)
     print(
@@ -454,7 +486,10 @@ def main() -> None:
         flush=True,
     )
     print(f"  out={cfg.out}", flush=True)
-    print(f"  arch={cfg.arch} config_root={cfg.config_root}", flush=True)
+    print(
+        f"  arch={cfg.arch} layout={cfg.layout or '(none)'} config_root={cfg.config_root}",
+        flush=True,
+    )
     print(
         f"  resume={cfg.resume} emit_config={cfg.emit_config} "
         f"emit_only={cfg.emit_only} aggregate_only={cfg.aggregate_only}",
@@ -462,12 +497,12 @@ def main() -> None:
     )
 
     if cfg.aggregate_only:
-        emit_aggregate_configs(cfg.arch, cfg.config_root)
+        emit_aggregate_configs(cfg.arch, cfg.config_root, cfg.layout)
         return
 
     if cfg.emit_only:
-        emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root)
-        emit_aggregate_configs(cfg.arch, cfg.config_root)
+        emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root, cfg.layout)
+        emit_aggregate_configs(cfg.arch, cfg.config_root, cfg.layout)
         return
 
     if int(os.environ.get("DEEPGEMM_W4A8_MASKED_PERSISTENT_MULT", "0")) > 0:
@@ -605,8 +640,8 @@ def main() -> None:
                 torch.cuda.empty_cache()
     print(f"DONE {cfg.out}", flush=True)
     if cfg.emit_config:
-        emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root)
-        emit_aggregate_configs(cfg.arch, cfg.config_root)
+        emit_configs_from_csv(cfg.out, cfg.arch, cfg.config_root, cfg.layout)
+        emit_aggregate_configs(cfg.arch, cfg.config_root, cfg.layout)
 
 
 if __name__ == "__main__":

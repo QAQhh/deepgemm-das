@@ -72,13 +72,20 @@ emit_only: false
 # emit_only: True
 
 # 是否只执行 emit_aggregate_configs 聚合逻辑
-#   - 读取 config_root/arch/w4a8_masked_hipc 下已有的 *_E*_N*_K*.json,
+#   - 读取 {config_root}/{arch}/w4a8_masked_hipc/{layout} 下已有的 *_E*_N*_K*.json,
 #     按众数汇总出 *_N*_K*.json 与 *_DEFAULT*.json, 不解析 CSV、不跑 kernel
 #   - 为 True 时优先级高于 emit_only
 aggregate_only: false
 
-# JSON 配置输出的架构子目录
-arch: gfx936        # 可选: gfx936 / gfx938
+# 架构号: 留空 / null 则自动识别(同 w4a8_masked_hipc.py 的 _current_gfx_arch)
+#   - 环境变量 DEEPGEMM_W4A8_MASKED_HIPC_ARCH 优先
+#   - 也可显式指定: gfx936 / gfx938 / gfx92a
+arch: null
+
+# JSON 配置输出的布局子目录(可选)
+#   - 留空: 直接输出到 {config_root}/{arch}/w4a8_masked_hipc/
+#   - 填写: 输出到 {config_root}/{arch}/w4a8_masked_hipc/{layout}/
+layout: ""
 
 # JSON 配置输出根目录
 #   - 留空 / null: 默认为本 yml 同目录(即输出到脚本同目录)
