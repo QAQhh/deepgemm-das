@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: MIT
 #include "paged_mqa_logits/paged_sparse_mqa.h"
 #include <ATen/hip/HIPContext.h>

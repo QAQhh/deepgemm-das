@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #define M_GROUP_GEMM_NT_CONTIGUOUS_PYBIND \
     m.def("m_grouped_w8a8_gemm_nt_nopad_contiguous", &deepgemm::m_grouped_w8a8_gemm_nt_nopad_contiguous, "m_grouped_w8a8_gemm_nt_nopad_contiguous", \
         py::arg("input"), \
@@ -259,7 +260,15 @@
         py::arg("q"), py::arg("packed_kv_cache"), py::arg("weights"), \
         py::arg("context_lens"), py::arg("block_table"), py::arg("max_model_len"), \
         py::arg("clean_logits") = true, py::arg("num_warps") = 4, py::arg("persistent_ctas") = 0, \
-        py::arg("group_size") = 5);
+        py::arg("group_size") = 5); \
+    m.def("get_paged_mqa_logits_fp4_metadata", &deepgemm::get_paged_mqa_logits_fp4_metadata, \
+        "FP4 paged MQA persistent schedule", py::arg("context_lens"), py::arg("block_kv") = 64, \
+        py::arg("num_sms") = std::nullopt, py::arg("rows_per_request") = 1); \
+    m.def("fp8_fp4_paged_mqa_logits", &deepgemm::fp8_fp4_paged_mqa_logits, \
+        "MXFP4 paged MQA logits", py::arg("q"), py::arg("q_sf"), py::arg("kv_cache"), \
+        py::arg("weights"), py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"), \
+        py::arg("max_context_len"), py::arg("table_block_size") = 64, py::arg("out") = std::nullopt, \
+        py::arg("rows_per_request") = 1);
 
 #define PAGED_SPARSE_MQA_LOGITS_PYBIND \
     m.def("get_paged_sparse_mqa_logits_metadata", &deepgemm::get_paged_sparse_mqa_logits_metadata, \

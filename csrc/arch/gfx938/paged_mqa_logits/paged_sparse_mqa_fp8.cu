@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: MIT
 #include "paged_mqa_logits/cta_schedule.h"
 #include "paged_sparse_mqa_fp8_impl.hpp"

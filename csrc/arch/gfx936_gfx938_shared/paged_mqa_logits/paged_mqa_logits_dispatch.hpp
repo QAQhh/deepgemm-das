@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 
 #include <torch/extension.h>
