@@ -628,23 +628,4 @@ namespace deepgemm
                                     actual_tokens, matrix_c, max_tokens, experts, cu_s,
                                     b_block_wise, b_overlap, signal, mode);
       }
-
-      void masked_fp8_gemm_tensor_wise(
-          const torch::Tensor &matrix_a,
-          const torch::Tensor &matrix_b,
-          const torch::Tensor &matri_a_scale,
-          const torch::Tensor &matrixb_scale,
-          const torch::Tensor &actual_tokens,
-          torch::Tensor &matrix_c,
-          int64_t max_tokens,
-          int64_t experts,
-          int64_t cu_s,
-          bool b_overlap,
-          const c10::optional<torch::Tensor> &signal,
-          int64_t mode)
-      {
-        masked_fp8_gemm_impl<true>(matrix_a, matrix_b, matri_a_scale, matrixb_scale,
-                                   actual_tokens, matrix_c, max_tokens, experts, cu_s,
-                                   false, b_overlap, signal, mode);
-      }
 } // end namespace deepgemm

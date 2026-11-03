@@ -328,7 +328,8 @@ bool pair32_wasp_is_gfx936_gfx938() {
                 "failed to query HIP device properties");
     const std::string arch_name(prop.gcnArchName);
     return arch_name.rfind("gfx936", 0) == 0 ||
-           arch_name.rfind("gfx938", 0) == 0;
+           arch_name.rfind("gfx938", 0) == 0 ||
+           arch_name.rfind("gfx92a", 0) == 0;
 }
 
 torch::Tensor run(

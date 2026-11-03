@@ -109,19 +109,6 @@
         py::arg("b_overlap"),  \
         py::arg("signal"),  \
         py::arg("mode"));  \
-    m.def("low_latency_grouped_gemm_tensor_wise", &deepgemm::group_gemm_fp8_masked_tensor_wise, "group_gemm_fp8_masked_tensor_wise", \
-        py::arg("matrix_a"), \
-        py::arg("matrix_b"), \
-        py::arg("matrix_a_scale"), \
-        py::arg("matrix_b_scale"), \
-        py::arg("actual_tokens"), \
-        py::arg("matrix_c"),  \
-        py::arg("max_tokens"),  \
-        py::arg("experts"),  \
-        py::arg("cu_s"),  \
-        py::arg("b_overlap"),  \
-        py::arg("signal"),  \
-        py::arg("mode"));  \
     m.def("m_grouped_bf16_gemm_nt_masked", &deepgemm::m_grouped_bf16_gemm_nt_masked, "m_grouped_bf16_gemm_nt_masked", \
         py::arg("input"), \
         py::arg("b_qweight"), \
@@ -281,3 +268,54 @@
         py::arg("context_lens") = std::nullopt, py::arg("sparse_kv_block_indices") = std::nullopt, \
         py::arg("output") = std::nullopt, py::arg("block_table") = std::nullopt, py::arg("mask_tail") = std::nullopt); \
     m.attr("PAGED_SPARSE_MQA_METADATA_FORMAT") = "hcu_paged_sparse_v2";
+
+#define GROUPED_GEMM_GFX92A_PYBIND \
+    m.def("low_latency_grouped_gemm", &deepgemm::group_gemm_fp8_masked, "group_gemm_fp8_masked", \
+        py::arg("matrix_a"), \
+        py::arg("matrix_b"), \
+        py::arg("matrix_a_scale"), \
+        py::arg("matrix_b_scale"), \
+        py::arg("actual_tokens"), \
+        py::arg("matrix_c"),  \
+        py::arg("max_tokens"),  \
+        py::arg("experts"),  \
+        py::arg("cu_s"),  \
+        py::arg("block_wise"),  \
+        py::arg("b_overlap"),  \
+        py::arg("signal"),  \
+        py::arg("mode"));  \
+    m.def("m_grouped_bf16_gemm_nt_masked", &deepgemm::m_grouped_bf16_gemm_nt_masked, "m_grouped_bf16_gemm_nt_masked", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("masked_m"), \
+        py::arg("expected_m_per_group"), \
+        py::arg("mode"));  \
+    m.def("m_grouped_w16a16_gemm_nt_contiguous", &deepgemm::m_grouped_w16a16_gemm_nt_contiguous, "m_grouped_w16a16_gemm_nt_contiguous", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("m_indices"), \
+        py::arg("mode"));  \
+    m.def("m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc", &deepgemm::m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc, "m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("m_indices"), \
+        py::arg("mode"));  \
+m.def("m_grouped_marlin_w4a8_gemm_nt_masked_hipc", &deepgemm::m_grouped_marlin_w4a8_gemm_nt_masked_hipc, "m_grouped_marlin_w4a8_gemm_nt_masked_hipc", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("masked_m"), \
+        py::arg("expected_m_per_group"), \
+        py::arg("mode"), \
+        py::arg("persistent_multiplier") = 0, \
+        py::arg("enable_overlap") = false, \
+        py::arg("signal") = py::none());
