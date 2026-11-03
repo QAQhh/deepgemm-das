@@ -601,26 +601,31 @@ static void fp8_mega_moe_launch(
             num_max_tokens_per_rank >= 32768;
         if (num_sms == 72 && cu72_enabled) {
             if (light_shape) {
-                n_disp_sms = ring_wants_8 ? 8
+                // ndisp=8 was pruned from the instantiation set (never wins on
+                // V4.1); the v4@64K ring case that preferred 8 producers now
+                // falls back to 3 -- re-measure if that shape matters again.
+                n_disp_sms = ring_wants_8 ? 3
                                           : (sel_tokens <= 512 ? 2 : 4);
             } else {
-                n_disp_sms = (ring_wants_8 || sel_tokens < 2048) ? 8 : 4;
+                n_disp_sms = (ring_wants_8 || sel_tokens < 2048) ? 3 : 4;
             }
         } else if (light_shape && num_sms == 64 && num_ranks >= 8) {
-            // 64CU V4.1 sweep (DG_MEGA_HT_72CU=0, log ndisp_sweep_v41_64cu_1021_1255):
-            //   <2048 -> ndisp=2 (1.284/1.976/3.182 @256-1024); >=2048 -> 4
-            //   (5.149/9.127 vs nd8 5.31/9.33).  ndisp=8 never wins on V4.1;
-            //   smaller light shapes share the dispatch-cost structure.
-            n_disp_sms = (sel_tokens < 2048) ? 2 : 4;
+            // Post-12-wave sweep (2026-10-31/31(2), see megamoe/perf_history.md):
+            // ndisp=2 wins the tiny band, 4 wins from 512 tokens/rank up at
+            // every wave count; 3/5-8 never beat the winner outside noise and
+            // stay instantiated (env-reachable) for re-sweeps only.
+            n_disp_sms = (sel_tokens <= 256) ? 2 : 4;
         } else if (num_ranks >= 8 ? (sel_tokens < 512) : (sel_tokens <= 128 * num_ranks)) {
             n_disp_sms = 2;
         } else if (num_sms == 64 && num_ranks >= 8 && sel_tokens < 2048) {
-            // 64-CU 8-card sweep: t=1024 best at ndisp=8 (5.84 vs 5.89 @4).
-            n_disp_sms = 8;
+            // 64-CU 8-card sweep previously preferred ndisp=8 here; 8 is
+            // pruned, 3 is the runner-up in that band.
+            n_disp_sms = 3;
         } else if (sel_tokens <= 512 * num_ranks) {
             n_disp_sms = 4;
         } else {
-            n_disp_sms = ring_wants_8 ? 8 : (num_ranks >= 8) ? 4 : 10;
+            // 8/10 pruned: ndisp=4 measured best (or tied) in every band.
+            n_disp_sms = 4;
         }
     } else {
         // 72-CU kineto sweep (ndisp_sweep_full_8card):
@@ -657,13 +662,14 @@ static void fp8_mega_moe_launch(
     // HT GEMM tile: expected <= bm64_max_expected -> BM64, else BM128.
     // BM64 uses the V2 path (BM=64 tile through the proven BM128/BK64 GEMM
     // pipeline); DG_MEGA_HT_BM64_V1=1 falls back to the original BK=128
-    // GEMM.  The crossover is shape dependent -- measured on 64CU with V2:
-    //   V4.1 (5120/2304): BM64-V2 wins up to expected~=64, loses 72-120;
-    //   other shapes keep the legacy 56 default.
+    // GEMM.  The crossover is shape dependent; with the 12-wave L1 pass the
+    // weight-stream-bound band crosses over to BM128 earlier, hence the
+    // lowered 32 for V4.1 (other shapes keep the legacy 56; crossover data
+    // in megamoe/perf_history.md, 2026-10-31).
     // Env overrides: DG_MEGA_HT_BM=64/128 picks the tile directly;
     // DG_MEGA_HT_BM64_MAX re-tunes the crossover in expected units.
     const float bm64_max_expected_default =
-        (hidden == 5120 && intermediate_hidden == 2304) ? 64.0f : 56.0f;
+        (hidden == 5120 && intermediate_hidden == 2304) ? 32.0f : 56.0f;
     const float bm64_max_expected = std::getenv("DG_MEGA_HT_BM64_MAX")
         ? std::atof(std::getenv("DG_MEGA_HT_BM64_MAX"))
         : bm64_max_expected_default;
@@ -693,6 +699,26 @@ static void fp8_mega_moe_launch(
     bool use_4warp_gemm = std::getenv("DG_MEGA_HT_4W") &&
         std::atoi(std::getenv("DG_MEGA_HT_4W")) != 0;
     if (block_m_ht != 128 || block_n_ht != 256) use_4warp_gemm = false;
+    // W12-P (ht_gemm_12wave_plan.md §3, single-pass form): the L1 fused GEMM
+    // runs all 12 warps over a 768-column window (kNFragments = 768/(12*16) = 4,
+    // so each wave keeps the proven acc[8][4] shape and acc VGPR count), while
+    // the L2 groupwise GEMM keeps BN512 with 8 math warps + 4 mirror warps.
+    // The quant group becomes kL1BlockN/2 = 384 columns: still a multiple of
+    // kGroupQuantSize=128, K_IN_ITERS = 384/64 = 6 (even) and l2_sf rows keep
+    // their 18-float allocation (6 used).  Needs the 768-thread (12W) launch
+    // bound; instantiated for every kept dispatch count {2,4,6} (BM128 and
+    // BM64) and default-on for all of them.  Shapes whose 2*IH does not tile
+    // by 768
+    // automatically fall back to the BN512/8-warp instance.  BM64 uses the
+    // same pass on its 64-row tile (acc[4][4] = 64 VGPR, A-LDS 48KB/k-tile).
+    // DG_MEGA_HT_W12P=0 falls back to the 8-warp L1 everywhere (A/B escape).
+    const char* w12p_env = std::getenv("DG_MEGA_HT_W12P");
+    bool use_w12p = (w12p_env != nullptr)
+        ? (std::atoi(w12p_env) != 0)
+        : true;
+    if ((block_m_ht != 128 && block_m_ht != 64) ||
+        block_n_ht != 512 || ht_lb != 768 || is_int8)
+        use_w12p = false;
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
     // only when the table outgrows it (BM256's dedicated 2048-entry scratch).
     const size_t ht_static_capacity = (block_m_ht == 256)
@@ -783,8 +809,8 @@ static void fp8_mega_moe_launch(
                 intermediate_hidden, static_cast<int>(is_int8),
                 activation_clamp, static_cast<int>(fast_math),
                 use_ht ? "HT" : "LL", cfg_bm,
-                (use_ht && cfg_bm == 64 && cfg_bn == 512 && !ht_bm64_v1)
-                    ? "v2" : "",
+                (use_ht && cfg_bm == 64 && cfg_bn == 512 && !ht_bm64_v1 &&
+                 !use_w12p) ? "v2" : (use_w12p ? "w12p" : ""),
                 cfg_bn, n_disp_sms, num_sms,
                 cfg_lb, cfg_math, cfg_smem);
         if (cfg_out != stderr) fflush(cfg_out);
@@ -819,6 +845,18 @@ static void fp8_mega_moe_launch(
             LAUNCH_MEGA_MOE_HT_SPLIT_BM64V2_BN512_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
             LAUNCH_MEGA_MOE_HT_SPLIT_BM64V2_BN512_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
+    // BM64 + W12-P: the same 768-column / 12-math-warp L1 pass on the 64-row M
+    // tile.  kMSubtiles = 4 -> acc[4][4] = 64 VGPR (half of BM128's), A-LDS
+    // reads 48KB/k-tile instead of 96KB, and the L1/L2 weight stream is
+    // unchanged, so the small-batch band (one m-block per expert) keeps BM64's
+    // cheaper L2 while still giving L1 the 3-waves-per-SIMD shape.
+    #define LAUNCH_BN512_BM64_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 64, 64, NUM_SMS, NDISP_SMS, 12, 12, 2, 2, 512, IS_INT8, EPR, NR, DG_MEGA_KRING, 768, 8><<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_BN512_BM64_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN512_BM64_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN512_BM64_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
     #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
         mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 16, 8, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, num_threads, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
     #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
@@ -844,6 +882,17 @@ static void fp8_mega_moe_launch(
     #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
         if (ht_lb == 768) { LAUNCH_BN512_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 12, 768, 8, EPR, NR); } \
         else { TORCH_CHECK(false, "Unsupported (or commented-out) ht_lb: ", ht_lb); }
+
+    // W12-P: L1 tile width 768 / 12 math warps; L2 stays BN512 / 8 math warps
+    // (kNumMathWarpsL2Arg = 8, the remaining 4 warps mirror L2's stage bars).
+    #define LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 12, 12, 2, 2, 512, IS_INT8, EPR, NR, DG_MEGA_KRING, 768, 8><<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_BN512_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+    #define LAUNCH_W12P_SEL(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        LAUNCH_BN512_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR)
 
     // BM=144/BK=64 (mult-of-16 M tiles >128): BN256, selectable launch bounds.
     // SMEM: NTW12 = ~57KB, NTW16 = ~62KB (amax scratch overlaid on silu_result).
@@ -892,7 +941,17 @@ static void fp8_mega_moe_launch(
             LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
     #define LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        if (block_m_ht == 128 && block_n_ht == 512) { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+        if (block_m_ht == 128 && block_n_ht == 512) { \
+            /* The 768-column L1 pass only tiles ih=2304/3072 (2*ih % 768 == 0). \
+               Other shapes must not even instantiate it -- a runtime if() would \
+               still instantiate both sides and trip the tile asserts. */ \
+            /* W12P is default-on for every dispatch count LAUNCH_HT_FOR_SMS \
+               uses ({2,4,6}); no per-NDISP gate is needed here -- the \
+               caller macro is the only source of NDISP values. */ \
+            if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
+                if (use_w12p) { LAUNCH_W12P_SEL(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+            else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
         /* env-only variants (DG_MEGA_HT_BM / DG_MEGA_HT_4W / DG_MEGA_HT_BN), */ \
         /* never auto-selected -- commented out to cut template instantiations: */ \
         /* else if (block_m_ht == 128 && use_4warp_gemm) { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
@@ -902,26 +961,29 @@ static void fp8_mega_moe_launch(
         /* else if (block_m_ht == 160) { LAUNCH_MEGA_MOE_HT_SPLIT_BM160(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
         /* else if (block_m_ht == 256) { LAUNCH_MEGA_MOE_HT_SPLIT_BM256(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
         else if (block_m_ht == 64 && block_n_ht == 512) { \
-            if (ht_bm64_v1) { LAUNCH_MEGA_MOE_HT_SPLIT_BM64_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+            /* BM64 also gets the 768-column / 12-warp L1 pass where it tiles \
+               (default-on for every dispatch count, same as BM128). */ \
+            if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
+                if (use_w12p && !ht_bm64_v1) { LAUNCH_BN512_BM64_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if (ht_bm64_v1) { LAUNCH_MEGA_MOE_HT_SPLIT_BM64_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else { LAUNCH_MEGA_MOE_HT_SPLIT_BM64V2_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+            else if (ht_bm64_v1) { LAUNCH_MEGA_MOE_HT_SPLIT_BM64_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
             else { LAUNCH_MEGA_MOE_HT_SPLIT_BM64V2_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
         /* else if (block_m_ht == 64) { LAUNCH_MEGA_MOE_HT_SPLIT_BM64(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
         else { TORCH_CHECK(false, "HT compiled config is BM128/BN512 or BM64/BN512; got bm=", block_m_ht, " bn=", block_n_ht); }
 
-    // HT dispatch SM counts kept instantiated: {2, 4, 8, 10} -- the only
-    // values auto-selection can produce; env-only counts commented out.
+    // HT dispatch SM counts kept instantiated: {2, 4, 6} (post-12-wave sweep
+    // in megamoe/perf_history.md: the heuristic auto-selects 2/4; 6 is kept
+    // as the env-reachable runner-up band; 3/5/7/8 never beat 4 outside
+    // noise and are pruned).  Every kept value has BOTH the BN512/8-warp
+    // instance and (where the 768-column pass tiles) the W12P/12-wave one.
+    // Values outside {2,4,6} TORCH_CHECK.
     #define LAUNCH_HT_FOR_SMS(NUM_SMS, TOPK, HIDDEN, IH, EPR, NR) \
         do { \
             if (n_disp_sms == 2) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 2, EPR, NR); } \
             else if (n_disp_sms == 4) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 4, EPR, NR); } \
-            else if (n_disp_sms == 8) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 8, EPR, NR); } \
-            else if (n_disp_sms == 10) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 10, EPR, NR); } \
-            /* env-only counts, never auto-selected on 64/72-CU: */ \
-            /* else if (n_disp_sms == 12) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 12, EPR, NR); } */ \
-            /* else if (n_disp_sms == 16) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 16, EPR, NR); } */ \
-            /* else if (n_disp_sms == 18) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 18, EPR, NR); } */ \
-            /* else if (n_disp_sms == 20) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 20, EPR, NR); } */ \
-            /* else if (n_disp_sms == 1) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 1, EPR, NR); } */ \
-            else { TORCH_CHECK(false, "Unsupported (or commented-out) HT dispatch SM count: ", n_disp_sms); } \
+            else if (n_disp_sms == 6) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 6, EPR, NR); } \
+            else { TORCH_CHECK(false, "HT dispatch SM count not instantiated (kept: 2/4/6): ", n_disp_sms); } \
         } while (0)
 #endif // DG_MEGA_SKIP_HT
 
@@ -1083,6 +1145,7 @@ static void fp8_mega_moe_launch(
         fflush(stdout);
     }
 #endif
+
     // Shape x topology dispatch table.  Rows compile the listed combos plus a
     // generic <0,0> topology fallback per shape (runtime epr/nr args).  The
     // (8,7168,2048) shape carries two expert totals -> two specialized rows.
@@ -1091,33 +1154,17 @@ static void fp8_mega_moe_launch(
     // kernel's kUseRingBuffer template argument.
     #define DG_MEGA_DISPATCH_TABLE() \
         do { \
-            if (num_topk == 6 && hidden == 7168 && intermediate_hidden == 3072) { \
-                DG_MEGA_DISPATCH_SHAPE(6, 7168, 3072, 48);   /* 384 experts / 8 ranks */ \
-            /* } else if (num_topk == 8 && hidden == 7168 && intermediate_hidden == 2048) { */ \
-            /*     if (num_experts_per_rank == 32 && num_ranks == 8) { */ \
-            /*         DG_MEGA_LAUNCH_KERNELS(8, 7168, 2048, 32, 8); */   /* 256 experts */ \
-            /*     } else if (num_experts_per_rank == 48 && num_ranks == 8) { */ \
-            /*         DG_MEGA_LAUNCH_KERNELS(8, 7168, 2048, 48, 8); */   /* 384 experts */ \
-            /*     } else { */ \
-            /*         DG_MEGA_LAUNCH_KERNELS(8, 7168, 2048, 0, 0); */ \
-            /*     } */ \
-            } else if (num_topk == 6 && hidden == 4096 && intermediate_hidden == 2048) { \
-                DG_MEGA_DISPATCH_SHAPE(6, 4096, 2048, 32);   /* deepseek-v4: 256 experts / 8 ranks */ \
-            } else if (num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304) { \
-                DG_MEGA_DISPATCH_SHAPE(6, 5120, 2304, 48);   /* deepseek-v4.1: 384 experts / 8 ranks */ \
+            if (num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304) { \
+                DG_MEGA_DISPATCH_SHAPE(6, 5120, 2304, 48);   /* deepseek-v4.1 */ \
             } else if (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304) { \
                 DG_MEGA_DISPATCH_SHAPE(3, 5120, 2304, 16);   /* 128 experts / 8 ranks */ \
-            /* } else if (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) { */ \
-            /*     DG_MEGA_DISPATCH_SHAPE(8, 4096, 1536, 16); */   /* 128 experts / 8 ranks */ \
-            /* } else if (num_topk == 8 && hidden == 6144 && intermediate_hidden == 2560) { */ \
-            /*     DG_MEGA_DISPATCH_SHAPE(8, 6144, 2560, 20); */   /* 160 experts / 8 ranks */ \
-            /* } else if (num_topk == 8 && hidden == 5120 && intermediate_hidden == 1536) { */ \
-            /*     DG_MEGA_DISPATCH_SHAPE(8, 5120, 1536, 20); */   /* 160 experts / 8 ranks */ \
+            } else if (num_topk == 6 && hidden == 7168 && intermediate_hidden == 3072) { \
+                DG_MEGA_DISPATCH_SHAPE(6, 7168, 3072, 48);   /* 384 experts / 8 ranks */ \
+            } else if (num_topk == 6 && hidden == 4096 && intermediate_hidden == 2048) { \
+                DG_MEGA_DISPATCH_SHAPE(6, 4096, 2048, 32);   /* deepseek-v4: 256 experts / 8 ranks */ \
             } else { \
-                TORCH_CHECK(false, "Unsupported (topk, hidden, intermediate_hidden) = (", \
-                            num_topk, ", ", hidden, ", ", intermediate_hidden, \
-                            "); compiled rows: (6,7168,3072) (6,4096,2048) ", \
-                            "(6,5120,2304) (3,5120,2304)"); \
+                TORCH_CHECK(false, "Unsupported (topk, hidden, ih) = (", \
+                            num_topk, ", ", hidden, ", ", intermediate_hidden, ")"); \
             } \
         } while (0)
 

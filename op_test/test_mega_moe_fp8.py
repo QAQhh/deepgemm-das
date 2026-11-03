@@ -1189,6 +1189,33 @@ def test(
     torch.cuda.empty_cache()
     topk_idx = topk_idx.to(torch.int64)
     topk_weights = topk_weights.to(torch.float32)
+    # DG_HOT_RANK="<r1,r2,...>": force ALL tokens' topk onto the listed ranks'
+    # experts by REGENERATING topk_idx directly (not masking scores to -1e30).
+    # This produces a true single-rank hot-expert load imbalance (every rank
+    # sends its traffic to the same owning rank). Combined with DG_HOT_EXPERTS=N,
+    # restrict to the first N experts of those ranks.
+    _hot_ranks_env = os.environ.get("DG_HOT_RANK", "").strip()
+    if _hot_ranks_env:
+        _epr = num_experts // num_ranks
+        _he = int(os.environ.get("DG_HOT_EXPERTS", "0"))
+        _allowed = []
+        for _r in [int(v) for v in _hot_ranks_env.split(",") if v.strip() != ""]:
+            _nn = min(_he, _epr) if _he > 0 else _epr
+            _allowed.extend(range(_r * _epr, _r * _epr + _nn))
+        _allowed = torch.tensor(_allowed, dtype=torch.int64,
+                                device=torch.cuda.current_device())
+        _A = int(_allowed.numel())
+        assert _A >= num_topk, f"DG_HOT_RANK allows {_A} experts < topk {num_topk}"
+        # per-token selection of num_topk DISTINCT experts (no replacement)
+        _cols = torch.rand(tokens_local, _A, device=torch.cuda.current_device()) \
+                    .topk(num_topk, dim=-1).indices
+        topk_idx = _allowed[_cols].contiguous().to(torch.int64)
+        topk_weights = torch.softmax(
+            torch.randn(tokens_local, num_topk, device=torch.cuda.current_device()),
+            dim=-1).float()
+        print(f"[rank {rank_idx}] DG_HOT_RANK={_hot_ranks_env}: forced all topk onto "
+              f"{_A} experts [{int(_allowed.min())},{int(_allowed.max())}] "
+              f"(actual idx {int(topk_idx.min())}-{int(topk_idx.max())})", flush=True)
     # DG_TOPK1=1: route each token to only its first expert (rest = -1/0),
     # isolating a single-expert path for precision debugging.
     if os.environ.get("DG_TOPK1", "0") == "1":
@@ -1456,6 +1483,18 @@ def test(
     t_mega_median = t_mega["median"]
     print(f"---------------- fused_mega_moe total (including GPU execution): {t_mega}ms, rank_idx:{rank_idx}")
 
+    # DG_TEST_DUMP=<dir>: save this rank's fused output so two builds (or two
+    # kernel variants run with the same DG_SEED) can be compared bit-exactly.
+    _dump_dir = os.environ.get("DG_TEST_DUMP", "").strip()
+    if _dump_dir:
+        try:
+            os.makedirs(_dump_dir, exist_ok=True)
+            torch.save({"rank": rank_idx, "y": out.detach().cpu()},
+                       os.path.join(_dump_dir, f"y_rank{rank_idx}.pt"))
+            print(f"[rank {rank_idx}] dumped fused output -> {_dump_dir}", flush=True)
+        except Exception as e:
+            print(f"[rank {rank_idx}] dump failed: {e}", flush=True)
+
     # Speedup comparison (median latency, more stable than mean against outliers)
     speedup = t_ref_median / t_mega_median if t_mega_median > 0 else 0.0
     t_ref_min = t_ref["min"]
@@ -1642,10 +1681,13 @@ if __name__ == "__main__":
     local_tokens = int(sys.argv[2]) if len(sys.argv) > 2 else 512
     print_recv_counts = "--print-recv-counts" in sys.argv[3:]
 
+    # Default shape = the deployed V4.1 MoE (48 experts/rank), so a plain
+    # `python3 op_test/test_mega_moe_fp8.py 8 4096` runs the production config
+    # without any environment variable.
     num_experts = num_ranks * 48
     num_topk = 6
-    hidden = 7168
-    intermediate_hidden = 3072
+    hidden = 5120
+    intermediate_hidden = 2304
     # Shape override: DG_TEST_SHAPE="hidden,intermediate_hidden,num_topk,num_experts"
     _shape_env = os.environ.get("DG_TEST_SHAPE", "").strip()
     if _shape_env:
