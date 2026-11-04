@@ -301,13 +301,15 @@ std::vector<torch::Tensor> sparse_mqa_logits(
                         q.scalar_type() == at::kBFloat16 && cache.scalar_type() == at::kBFloat16 &&
                         is_one_of(q.size(0), {8, 40}) && q.size(2) == 64;
     const bool native_fp8 = !int8_kv && device.gfx938 && is_one_of(device.compute_units, {64, 72}) &&
-                            q.scalar_type() == at::ScalarType::Float8_e4m3fn && q.size(2) == 32 &&
+                            q.scalar_type() == at::ScalarType::Float8_e4m3fn &&
+                            is_one_of(q.size(2), {8, 16, 32, 64}) &&
                             cache.scalar_type() == at::kByte;
     const bool fp8_q = q.scalar_type() == at::ScalarType::Float8_e4m3fn ||
                        q.scalar_type() == at::ScalarType::Float8_e4m3fnuz;
     const torch::Tensor compute_q = cache.scalar_type() == at::kByte && fp8_q && !native_fp8
                                        ? q.to(at::kBFloat16) : q;
-    if (native_fp8 && group_size == 6 && q.size(0) == 30 && persistent_ctas == 0) {
+    // Tuned for 32 heads at this batch; measured slower for 8, 16 and 64 heads.
+    if (native_fp8 && group_size == 6 && q.size(0) == 30 && q.size(2) == 32 && persistent_ctas == 0) {
         persistent_ctas = 128;
     }
     std::vector<torch::Tensor> result;
