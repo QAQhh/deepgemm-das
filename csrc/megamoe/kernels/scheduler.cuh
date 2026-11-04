@@ -31,12 +31,19 @@ struct MegaMoEScheduler {
     static constexpr uint32_t kL1BlockN = (L1_BLOCK_N != 0) ? L1_BLOCK_N : BLOCK_N;
     // Compile-time constants from shapes
     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / kL1BlockN;
-    static constexpr uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N;
+    // L2 tiles are counted with ceil: a 768-wide tile does not divide 5120
+    // (6x768 + 512), so the kernel maps the last tile back to
+    // L2_SHAPE_N - BLOCK_N and lets it overlap its predecessor. Exact
+    // multiples keep their old count.
+    static constexpr uint32_t kNumL2BlockNs =
+        (L2_SHAPE_N + BLOCK_N - 1) / BLOCK_N;
     static constexpr uint32_t kNumL1BlockKs = L1_SHAPE_K / BLOCK_K;
     static constexpr uint32_t kNumL2BlockKs = L2_SHAPE_K / BLOCK_K;
 
     static_assert(L1_SHAPE_N % kL1BlockN == 0, "Invalid shape");
-    static_assert(L2_SHAPE_N % BLOCK_N == 0, "Invalid shape");
+    static_assert(L2_SHAPE_N >= BLOCK_N, "Invalid shape");
+    static_assert(kNumL2BlockNs * BLOCK_N - L2_SHAPE_N < BLOCK_N,
+                  "L2 tail overlap must stay below one tile");
     static_assert(L1_SHAPE_K % BLOCK_K == 0, "Invalid shape");
     static_assert(L2_SHAPE_K % BLOCK_K == 0, "Invalid shape");
 
