@@ -165,54 +165,6 @@ def m_grouped_fp8_gemm_nt_masked_ll(
     )
     return d
 
-def m_grouped_fp8_gemm_nt_masked_ll_tensor_wise(
-    a: tuple[torch.Tensor, torch.Tensor],
-    b: tuple[torch.Tensor, torch.Tensor],
-    d: torch.Tensor,
-    masked_m: torch.Tensor,
-    expected_m_per_group: int,
-    enable_overlap: bool = False,
-    signal: Optional[torch.Tensor] = None,
-    config: Optional[Dict[str, Any]] = None,
-    *,
-    cu: Optional[int] = None,
-) -> torch.Tensor:
-    cu = _resolve_masked_ll_cu(cu)
-
-    experts = int(a[0].shape[0])
-
-    matrix_a, a_scale = a
-    matrix_b, b_scale = b
-
-    masked_m_i32 = masked_m
-
-    if config is not None and 'MODE' in config:
-        mode = config['MODE']
-    else:
-        mode = select_w8a8_masked_mode(
-            expected_m_per_group, d.shape[2], a[0].shape[2], a[0].shape[0], "hipc"
-        )
-
-    expected_m_per_group = int(expected_m_per_group)
-
-    op.low_latency_grouped_gemm_tensor_wise(
-        matrix_a,
-        matrix_b,
-        a_scale,
-        b_scale,
-        masked_m_i32,
-        d,
-        expected_m_per_group,
-        experts,
-        cu,
-        enable_overlap,
-        signal,
-        mode,
-    )
-    return d
-
-
-
 def grouped_gemm_w4a16_nt_masked_entry(
     matrix_a: torch.Tensor,
     matrix_b: torch.Tensor,
@@ -647,21 +599,3 @@ def pack_int8_weight_enk_to_w6_low_latency_inplace(weight_enk: torch.Tensor) -> 
         _CUSTOMER_K_TILE,
     )
 
-
-
-def m_grouped_fp8_gemm_nt_masked_tensor_wise(
-    a: tuple[torch.Tensor, torch.Tensor],
-    b: tuple[torch.Tensor, torch.Tensor],
-    d: torch.Tensor,
-    masked_m: torch.Tensor,
-    expected_m_per_group: int,
-    enable_overlap: bool = False,
-    signal: Optional[torch.Tensor] = None,
-    config: Optional[Dict[str, Any]] = None,
-    *,
-    cu: Optional[int] = None,
-) -> torch.Tensor:
-    return m_grouped_fp8_gemm_nt_masked_ll_tensor_wise(
-        a, b, d, masked_m, expected_m_per_group,
-        enable_overlap=enable_overlap, signal=signal, config=config, cu=cu
-    )

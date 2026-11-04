@@ -29,181 +29,28 @@
 #include <tuple>
 #include <utility>
 
-#ifndef DEEPGEMM_ENABLE_GFX938
-namespace deepgemm {
-namespace {
-[[noreturn]] void unsupported_unbuilt_op(const char* op_name) {
-    TORCH_CHECK(false, op_name, " was not built for this DeepGEMM extension; "
-                       "rebuild with PYTORCH_ROCM_ARCH including the matching source group");
-}
-}  // namespace
-
-void fp8_gemm(
-    torch::Tensor mat_a,
-    torch::Tensor mat_b,
-    torch::Tensor scale_a,
-    torch::Tensor scale_b,
-    torch::Tensor output,
-    const int64_t m,
-    const int64_t n,
-    const int64_t k,
-    const int64_t batch,
-    const std::string& transpose_flag,
-    const torch::Tensor& alpha,
-    const torch::Tensor& beta,
-    const std::optional<torch::Tensor>& bias) {
-    (void)mat_a; (void)mat_b; (void)scale_a; (void)scale_b; (void)output;
-    (void)m; (void)n; (void)k; (void)batch; (void)transpose_flag;
-    (void)alpha; (void)beta; (void)bias;
-    unsupported_unbuilt_op("fp8_gemm");
-}
-
-void fp8_gemm_hipc(
-    torch::Tensor mat_a,
-    torch::Tensor mat_b,
-    torch::Tensor scale_a,
-    torch::Tensor scale_b,
-    torch::Tensor output,
-    const int64_t m,
-    const int64_t n,
-    const int64_t k,
-    const int64_t batch,
-    const std::string& transpose_flag,
-    const torch::Tensor& alpha,
-    const torch::Tensor& beta,
-    const std::optional<torch::Tensor>& bias) {
-    (void)mat_a; (void)mat_b; (void)scale_a; (void)scale_b; (void)output;
-    (void)m; (void)n; (void)k; (void)batch; (void)transpose_flag;
-    (void)alpha; (void)beta; (void)bias;
-    unsupported_unbuilt_op("fp8_gemm_hipc");
-}
-
-torch::Tensor m_grouped_fp8_gemm_nt_contiguous(
-    torch::Tensor input,
-    torch::Tensor b_qweight,
-    torch::Tensor output,
-    torch::Tensor a_scale,
-    torch::Tensor b_scale,
-    torch::Tensor m_indices,
-    int mode) {
-    (void)input; (void)b_qweight; (void)output; (void)a_scale;
-    (void)b_scale; (void)m_indices; (void)mode;
-    unsupported_unbuilt_op("m_grouped_fp8_gemm_nt_contiguous");
-}
-
-void tf32_hc_pernorm_gemm(
-    const torch::Tensor& A,
-    const torch::Tensor& B,
-    const torch::Tensor& D,
-    const torch::Tensor& sqr_sum,
-    const std::optional<int>& num_splits) {
-    (void)A; (void)B; (void)D; (void)sqr_sum; (void)num_splits;
-    unsupported_unbuilt_op("tf32_hc_pernorm_gemm");
-}
-
-#ifndef DEEPGEMM_ENABLE_GFX936
-torch::Tensor paged_mqa_logits(
-    const torch::Tensor& q,
-    const torch::Tensor& fused_kv_cache,
-    const torch::Tensor& weights,
-    const torch::Tensor& context_lens,
-    const torch::Tensor& block_table,
-    int64_t max_model_len,
-    std::optional<torch::Tensor> out,
-    bool clean_logits,
-    const std::string& implementation,
-    int64_t kernel_id,
-    bool is_prefill) {
-    (void)q; (void)fused_kv_cache; (void)weights; (void)context_lens; (void)block_table;
-    (void)max_model_len; (void)out; (void)clean_logits; (void)implementation; (void)kernel_id;
-    (void)is_prefill;
-    unsupported_unbuilt_op("paged_mqa_logits");
-}
-
-std::vector<torch::Tensor> page_mqa_logits_sparse_mask(
-    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
-    const torch::Tensor&, int64_t, bool, int64_t, int64_t) {
-    unsupported_unbuilt_op("page_mqa_logits_sparse_mask");
-}
-
-std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped(
-    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
-    const torch::Tensor&, int64_t, bool, int64_t, int64_t, int64_t) {
-    unsupported_unbuilt_op("page_mqa_logits_sparse_mask_grouped");
-}
-
-std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_int8(
-    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
-    const torch::Tensor&, int64_t, bool, int64_t, int64_t, int64_t) {
-    unsupported_unbuilt_op("page_mqa_logits_sparse_mask_grouped_int8");
-}
-
-torch::Tensor get_paged_mqa_logits_fp4_metadata(const torch::Tensor&, int64_t, std::optional<int64_t>, int64_t) {
-    unsupported_unbuilt_op("get_paged_mqa_logits_fp4_metadata");
-}
-
-torch::Tensor fp8_fp4_paged_mqa_logits(
-    const torch::Tensor&,
-    const torch::Tensor&,
-    const torch::Tensor&,
-    const torch::Tensor&,
-    const torch::Tensor&,
-    const torch::Tensor&,
-    const std::optional<torch::Tensor>&,
-    int64_t,
-    int64_t,
-    const std::optional<torch::Tensor>&,
-    int64_t) {
-    unsupported_unbuilt_op("fp8_fp4_paged_mqa_logits");
-}
-
-#endif
-
-namespace einsum {
-void einsum(
-    const std::string& expr,
-    const torch::Tensor& a,
-    const torch::Tensor& b,
-    const torch::Tensor& d,
-    const std::optional<torch::Tensor>& c) {
-    (void)expr; (void)a; (void)b; (void)d; (void)c;
-    unsupported_unbuilt_op("einsum");
-}
-
-void fp8_einsum(
-    const std::string& expr,
-    const std::pair<torch::Tensor, torch::Tensor>& a,
-    const std::pair<torch::Tensor, torch::Tensor>& b,
-    const torch::Tensor& d,
-    const std::optional<torch::Tensor>& c,
-    const std::tuple<int, int, int>& recipe) {
-    (void)expr; (void)a; (void)b; (void)d; (void)c; (void)recipe;
-    unsupported_unbuilt_op("fp8_einsum");
-}
-}  // namespace einsum
-}  // namespace deepgemm
-#endif
-
+// NOTE: this file is the MAIN library. It defines no kernels and keeps no
+// per-arch stubs - every bound symbol stays undefined at link time and
+// resolves at load time against the per-arch kernel library preloaded via
+// dlopen(RTLD_GLOBAL) by deepgemm/__init__.py. Stubs for operators missing on
+// a given architecture live in csrc/common/kernel_stubs_*.cpp inside the
+// corresponding kernel library.
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
-#if !defined(DEEPGEMM_BUILD_ONLY_W8A16) && !defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
+#if defined(DEEPGEMM_BUILD_ONLY_W8A16)
+    W8A16_LINEAR_PYBIND;
+#elif defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
+    M_GROUP_GEMM_NT_MASKED_W4A8_ONLY_PYBIND;
+#else
     M_GROUP_GEMM_NT_CONTIGUOUS_PYBIND;
     M_GROUP_GEMM_NT_MASKED_PYBIND;
     GEMM_NT;
     FP8_GEMM_HIPC_PYBIND;
-#elif defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
-    M_GROUP_GEMM_NT_MASKED_W4A8_ONLY_PYBIND;
-#endif
-#ifndef DEEPGEMM_BUILD_ONLY_W4A8_MASKED
     W8A16_LINEAR_PYBIND;
-#endif
-#if !defined(DEEPGEMM_BUILD_ONLY_W8A16) && !defined(DEEPGEMM_BUILD_ONLY_W4A8_MASKED)
     TF32_HC_PERNORM_GEMM_PYBIND;
     EINSUM_PYBIND;
     PAGED_MQA_LOGITS_PYBIND;
-#if defined(DEEPGEMM_ENABLE_GFX936) || defined(DEEPGEMM_ENABLE_GFX938)
     PAGED_SPARSE_MQA_LOGITS_PYBIND;
-#endif
 #endif
 }

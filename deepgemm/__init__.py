@@ -19,6 +19,49 @@ def get_dtk_version(ROCM_HOME):
     return dtk_version
 
 dtk_version = get_dtk_version(ROCM_HOME)
+def _preload_kernel_library():
+    """dlopen the per-arch kernel library with RTLD_GLOBAL *before* the main
+    ``deepgemm.op`` library is imported.
+
+    The main library keeps every ``deepgemm::*`` kernel symbol undefined; with
+    the matching kernel library already in the global symbol namespace, those
+    references resolve to the implementation compiled for the current GPU
+    architecture (missing ops resolve to stubs that raise TORCH_CHECK).
+    """
+    import ctypes
+    import glob as _glob
+
+    pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    build_only = (
+        os.environ.get('DEEPGEMM_BUILD_ONLY_W8A16') == '1'
+        or os.environ.get('DEEPGEMM_BUILD_ONLY_W4A8_MASKED') == '1'
+    )
+    candidates = []
+    if not build_only:
+        try:
+            import torch as _torch
+            if _torch.cuda.is_available():
+                arch = _torch.cuda.get_device_properties(0).gcnArchName.split(':')[0]
+                candidates = (
+                    sorted(_glob.glob(os.path.join(pkg_dir, f'_k_{arch}.*.so')))
+                    + sorted(_glob.glob(os.path.join(pkg_dir, f'_k_{arch}.so')))
+                )
+        except Exception:
+            pass
+    if not candidates:
+        # Fallback (e.g. build machines without a visible GPU): pick the
+        # first kernel library shipped in the package. Calls into ops that
+        # are unsupported on the actual GPU fail gracefully via stubs.
+        pattern = '_k_only*.so' if build_only else '_k_gfx*.so'
+        candidates = sorted(_glob.glob(os.path.join(pkg_dir, pattern)))
+    if not candidates:
+        raise ImportError(
+            f'No DeepGEMM kernel library found in {pkg_dir}; the package may '
+            'have been built or installed incorrectly.')
+    return ctypes.CDLL(candidates[0], mode=ctypes.RTLD_GLOBAL)
+
+
+_kernel_library = _preload_kernel_library()
 op = importlib.import_module('.op', __name__)
 from .print_size import install_op_size_printer
 install_op_size_printer(op)
@@ -28,9 +71,8 @@ from .m_group_gemm_nt_contiguous import (
     m_grouped_i8_gemm_nt_contiguous, 
     m_grouped_i8_gemm_nt_contiguous_nopad,
     m_grouped_bf16_gemm_nt_contiguous, 
-    m_grouped_fp8_gemm_nt_contiguous, 
-    m_grouped_fp8_gemm_nt_contiguous_tensor_wise, 
-    m_grouped_wfp4a16_gemm_nt_contiguous, 
+    m_grouped_fp8_gemm_nt_contiguous,
+    m_grouped_wfp4a16_gemm_nt_contiguous,
     m_grouped_w4a8_gemm_nt_contiguous_hipc, 
     get_m_grouped_fp8_contiguous_config
 ) 
@@ -73,7 +115,6 @@ from .gemm import (
     fp8_gemm,
     fp8_gemm_hipc,
 )
-from .m_group_gemm import m_grouped_fp8_gemm_nt_masked_tensor_wise
 if hasattr(op, "einsum") and hasattr(op, "fp8_einsum"):
     from .op import einsum, fp8_einsum
 from .tf32_hc_pernorm_gemm import tf32_hc_pernorm_gemm
@@ -132,7 +173,6 @@ else:
     fp8_gemm,
     fp8_gemm_hipc,
 )
-    from .m_group_gemm import m_grouped_fp8_gemm_nt_masked_tensor_wise
     from .w8a16_linear import (
         clear_w8a16_dequant_cache,
         get_w8a16_linear_config,

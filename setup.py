@@ -56,10 +56,12 @@ GFX92a_SOURCES = [
     './csrc/arch/gfx92a/m_grouped_w4a8_gemm_nt_masked_hipc.cu',
     './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_contiguous.cu',
     './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_maksed_low_latency.cu',
+    './csrc/arch/gfx92a/low_latency_grouped_gemm.cu',
     './csrc/arch/gfx92a/m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu',
     './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_contiguous_pair32.cu',
     './csrc/arch/gfx92a/m_grouped_fp8_gemm_nt_masked_pair32.cu',
-
+    './csrc/arch/gfx92a/m_grouped_w16a16_gemm_nt_contiguous.cu',
+    './csrc/arch/gfx92a/m_grouped_bf16_gemm_nt_masked.cu',
     # else
     './csrc/arch/gfx92a/w8a16_linear.cu',
 ]
@@ -92,6 +94,18 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32.cu'
 ]
 
+# Per-arch kernel libraries (deepgemm._k_gfx92a / _k_gfx936 / _k_gfx938):
+# each gets a dummy pybind module (kernel_module_main.cpp) plus the stub TU
+# for operators that architecture does not implement (kernel_stubs_*.cpp).
+# The main library references the full op symbol set and resolves them
+# against whichever kernel library was dlopen'ed with RTLD_GLOBAL at import.
+KERNEL_RUNTIME_SOURCES = [
+    './csrc/common/kernel_module_main.cpp',
+    './csrc/common/kernel_stubs_gfx92a.cpp',
+    './csrc/common/kernel_stubs_gfx936.cpp',
+    './csrc/common/kernel_stubs_gfx938.cpp',
+]
+
 
 SOURCE_SCAN_PATTERNS = [
     './csrc/*.cpp',
@@ -107,6 +121,7 @@ SOURCE_GROUP_ORDER = [
     'gfx92a',
     'gfx936',
     'gfx938',
+    'kernel_runtime',
 ]
 
 SOURCE_GROUPS: Dict[str, List[str]] = {
@@ -115,6 +130,7 @@ SOURCE_GROUPS: Dict[str, List[str]] = {
     'gfx936': GFX936_SOURCES,
     'gfx938': GFX938_SOURCES,
     'gfx92a': GFX92a_SOURCES,
+    'kernel_runtime': KERNEL_RUNTIME_SOURCES,
 }
 
 SOURCE_GROUP_ARCHS: Dict[str, Optional[Sequence[str]]] = {
@@ -123,6 +139,7 @@ SOURCE_GROUP_ARCHS: Dict[str, Optional[Sequence[str]]] = {
     'gfx936': ('gfx936',),
     'gfx938': ('gfx938',),
     'gfx92a': ('gfx92a',),
+    'kernel_runtime': ('gfx92a', 'gfx936', 'gfx938'),
 }
 
 SOURCE_EXCLUDED_ARCHS: Dict[str, Sequence[str]] = {
@@ -135,10 +152,19 @@ SOURCE_EXCLUDED_ARCHS: Dict[str, Sequence[str]] = {
     'csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_sparse.cu': ('gfx92a',),
     'csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_grouped_sparse.cu': ('gfx92a',),
     'csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/opus/paged_mqa_logits_opus.cu': ('gfx92a',),
+    # Kernel-runtime TUs: each stub file is exclusive to its own kernel lib.
+    'csrc/common/kernel_stubs_gfx92a.cpp': ('gfx936', 'gfx938'),
+    'csrc/common/kernel_stubs_gfx936.cpp': ('gfx92a', 'gfx938'),
+    'csrc/common/kernel_stubs_gfx938.cpp': ('gfx92a', 'gfx936'),
 }
 
 _SOURCE_ARCHS_BY_PATH: Dict[str, List[str]] = {}
 _SOURCE_GROUP_BY_PATH: Dict[str, str] = {}
+# Arch flags for the extension currently being built. The same shared source
+# file can appear in multiple kernel libraries (e.g. gfx936 and gfx938), each
+# compiled with a different --offload-arch, so the mapping must be swapped
+# per extension (see BuildReleaseExtension.build_extensions).
+_ACTIVE_SOURCE_ARCHS: Dict[str, List[str]] = {}
 
 
 def _find_rocm_home() -> Optional[str]:
@@ -356,34 +382,65 @@ def _build_op_sources_and_archs(
     build_only_w8a16: bool,
     build_only_w4a8_masked: bool,
     target_archs: List[str],
-) -> List[str]:
+) -> Dict[str, object]:
+    """Partition sources into the main library and per-arch kernel libraries.
+
+    The main library (deepgemm.op) contains only the pybind bindings and the
+    central torch-library registry; it keeps every kernel symbol UNDEFINED so
+    that they resolve at load time against the per-arch kernel library that
+    deepgemm/__init__.py dlopen's with RTLD_GLOBAL before importing .op.
+    """
     global _SOURCE_ARCHS_BY_PATH, _SOURCE_GROUP_BY_PATH
     _validate_source_groups(build_only_w8a16, build_only_w4a8_masked)
     _SOURCE_ARCHS_BY_PATH = {}
     _SOURCE_GROUP_BY_PATH = {}
 
+    main_sources: List[str] = []
+    kernel_libs: List[Dict[str, object]] = []
+
+    def _add_kernel_lib(name: str, sources: List[str], arch: List[str]) -> None:
+        archs_by_source: Dict[str, List[str]] = {}
+        for source in sources:
+            # kernel_runtime TUs are plain C++ (no device code) but keeping a
+            # uniform map is harmless; _get_source_archs is only consulted
+            # for CUDA sources.
+            archs_by_source[source] = list(arch)
+            for group in SOURCE_GROUP_ORDER:
+                if source in SOURCE_GROUPS.get(group, []):
+                    _remember_source_group(source, group, list(arch))
+                    break
+            else:
+                _remember_source_group(source, name, list(arch))
+        kernel_libs.append({
+            'name': name,
+            'sources': sources,
+            'archs': list(arch),
+            'archs_by_source': archs_by_source,
+        })
+
     if build_only_w8a16:
-        op_files = [
-            './csrc/arch/gfx936_gfx938_shared/w8a16_linear.cu',
-            './csrc/common/deepgemm_ops.cpp',
-        ]
-        for source in op_files:
+        kernel_sources = ['./csrc/arch/gfx936_gfx938_shared/w8a16_linear.cu',
+                          './csrc/common/kernel_module_main.cpp']
+        _add_kernel_lib('deepgemm._k_only', kernel_sources, list(target_archs))
+        main_sources = ['./csrc/common/deepgemm_ops.cpp']
+        for source in kernel_sources + main_sources:
             _remember_source_group(source, 'build_only_w8a16', list(target_archs))
-        return op_files
+        return {'main': main_sources, 'kernels': kernel_libs}
 
     if build_only_w4a8_masked:
-        op_files = [
+        kernel_sources = [
             './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked.cu',
             './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked_hipc.cu',
             './csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_contiguous_hipc.cu',
-            './csrc/common/deepgemm_ops.cpp',
+            './csrc/common/kernel_module_main.cpp',
         ]
-        for source in op_files:
+        _add_kernel_lib('deepgemm._k_only', kernel_sources, list(target_archs))
+        main_sources = ['./csrc/common/deepgemm_ops.cpp']
+        for source in kernel_sources + main_sources:
             _remember_source_group(source, 'build_only_w4a8_masked', list(target_archs))
-        return op_files
+        return {'main': main_sources, 'kernels': kernel_libs}
 
     _validate_requested_archs(target_archs)
-    op_files: List[str] = []
     for group in SOURCE_GROUP_ORDER:
         group_sources = SOURCE_GROUPS[group]
         if not group_sources:
@@ -395,13 +452,51 @@ def _build_op_sources_and_archs(
             source_archs = _resolve_source_archs(source, group_archs)
             if not source_archs:
                 continue
-            _append_unique(op_files, [source])
             _remember_source_group(source, group, source_archs)
-    return op_files
+
+    kernel_archs = [arch for arch in target_archs if arch in ('gfx92a', 'gfx936', 'gfx938')]
+    if not kernel_archs:
+        raise RuntimeError(
+            f'DeepGEMM kernel libraries require one of gfx92a/gfx936/gfx938; got {target_archs}.')
+    for arch in kernel_archs:
+        sources: List[str] = []
+        for group in SOURCE_GROUP_ORDER:
+            if group in ('common', 'kernel_runtime'):
+                continue
+            group_archs = _resolve_group_archs(group, [arch])
+            if not group_archs:
+                continue
+            for source in SOURCE_GROUPS[group]:
+                source_archs = _resolve_source_archs(source, group_archs)
+                if not source_archs:
+                    continue
+                _append_unique(sources, [source])
+        # Append the kernel-runtime TUs resolved for this arch (dummy pybind
+        # module + the stub file for ops missing on this arch).
+        for source in SOURCE_GROUPS['kernel_runtime']:
+            source_archs = _resolve_source_archs(source, [arch])
+            if source_archs:
+                _append_unique(sources, [source])
+        _add_kernel_lib(f'deepgemm._k_{arch}', sources, [arch])
+
+    main_sources = [
+        './csrc/common/deepgemm_ops.cpp',
+        './csrc/common/000_deep_gemm_torch_library_root.cu',
+    ]
+    return {'main': main_sources, 'kernels': kernel_libs}
+
+
+def _set_active_source_archs(source_archs: Dict[str, Sequence[str]]) -> None:
+    _ACTIVE_SOURCE_ARCHS.clear()
+    for source, archs in source_archs.items():
+        for variant in _source_path_variants(source):
+            _ACTIVE_SOURCE_ARCHS[variant] = list(archs)
 
 
 def _get_source_archs(path: str) -> List[str]:
     for variant in _source_path_variants(path):
+        if variant in _ACTIVE_SOURCE_ARCHS:
+            return _ACTIVE_SOURCE_ARCHS[variant]
         if variant in _SOURCE_ARCHS_BY_PATH:
             return _SOURCE_ARCHS_BY_PATH[variant]
     return _resolve_rocm_archs()
@@ -762,6 +857,16 @@ class BuildReleaseExtension(BuildExtension):
             return other_objects
 
         self.compiler.compile = unix_wrap_ninja_compile
+        # Swap the per-extension source->arch map right before each extension
+        # is built, so shared sources get the right --offload-arch in each
+        # kernel library.
+        orig_build_extension = self.build_extension
+
+        def build_extension_with_arch_map(extension):
+            _set_active_source_archs(getattr(extension, '_dg_source_archs', None) or {})
+            orig_build_extension(extension)
+
+        self.build_extension = build_extension_with_arch_map  # type: ignore[method-assign]
         build_ext.build_extensions(self)
 
 def torch_version_over110():
@@ -838,9 +943,6 @@ def get_extensions():
     extensions = []
     include_dirs = []
     library_dirs = []
-    define_macros = []
-    # 显式设置 TORCH_EXTENSION_NAME 宏，确保编译时正确设置
-    define_macros.append(('TORCH_EXTENSION_NAME', 'op'))
     build_only_w8a16 = os.environ.get("DEEPGEMM_BUILD_ONLY_W8A16") == "1"
     build_only_w4a8_masked = os.environ.get("DEEPGEMM_BUILD_ONLY_W4A8_MASKED") == "1"
     if build_only_w8a16 and build_only_w4a8_masked:
@@ -848,76 +950,84 @@ def get_extensions():
             "DEEPGEMM_BUILD_ONLY_W8A16 and "
             "DEEPGEMM_BUILD_ONLY_W4A8_MASKED are mutually exclusive"
         )
+    # TORCH_EXTENSION_NAME is set per-extension by BuildExtension
+    # (_define_torch_extension_name); the main library needs no per-arch
+    # macros since it binds the full op set unconditionally.
+    main_define_macros: List[tuple] = []
+    build_only_macros: List[tuple] = []
     if build_only_w8a16:
-        define_macros.append(("DEEPGEMM_BUILD_ONLY_W8A16", "1"))
+        build_only_macros.append(("DEEPGEMM_BUILD_ONLY_W8A16", "1"))
     if build_only_w4a8_masked:
-        define_macros.append(("DEEPGEMM_BUILD_ONLY_W4A8_MASKED", "1"))
+        build_only_macros.append(("DEEPGEMM_BUILD_ONLY_W4A8_MASKED", "1"))
 
     target_archs = _resolve_rocm_archs()
-    enabled_archs = set(target_archs) if build_only_w8a16 else set()
-    if not build_only_w8a16:
-        for group in SOURCE_GROUP_ORDER:
-            if SOURCE_GROUPS[group]:
-                enabled_archs.update(_resolve_group_archs(group, target_archs))
-    if "gfx92a" in enabled_archs:
-        define_macros.append(("DEEPGEMM_ENABLE_GFX92A", "1"))
-    if "gfx936" in enabled_archs:
-        define_macros.append(("DEEPGEMM_ENABLE_GFX936", "1"))
-    if "gfx938" in enabled_archs:
-        define_macros.append(("DEEPGEMM_ENABLE_GFX938", "1"))
+    specs = _build_op_sources_and_archs(
+        build_only_w8a16, build_only_w4a8_masked, target_archs)
+    main_sources = specs['main']
+    kernel_lib_specs = specs['kernels']
+    print(f'DeepGEMM target ROCm archs: {target_archs}')
+    for kernel_spec in kernel_lib_specs:
+        print(
+            f'DeepGEMM kernel library {kernel_spec["name"]}: '
+            f'archs={kernel_spec["archs"]}, sources={len(kernel_spec["sources"])}'
+        )
+
+    extension = CUDAExtension
+    rocm_home = _find_rocm_home()
+    include_dirs.append(rocm_home + '/hiprand/include')
+    include_dirs.append(rocm_home + '/rocrand/include')
+    include_dirs.append(os.path.abspath('./3rdparty/hipblaslt-install/include'))
+    include_dirs.append(rocm_home + '/hipblas/include')
+    include_dirs.append(os.path.abspath('./csrc/include/'))
+    include_dirs.append(os.path.abspath('./csrc/arch/gfx936_gfx938_shared/include/'))
+
+    # 添加库目录
+    library_dirs.append(os.path.abspath('./3rdparty/hipblaslt-install/include'))
+    if rocm_home:
+        library_dirs.append(rocm_home + '/lib')
+
     # 全局默认编译选项（移除链接选项，链接选项应该在 extra_link_args 中）
     extra_compile_args = {'cxx': ['-O3', '-w'], 'nvcc': ['-O3', '-w', '-mllvm', '-support-768-vgprs=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
     if torch_version_over110():
         extra_compile_args['nvcc'].append('-DTORCH_VERSION_OVER_110')
-    
-    # 链接选项
-    extra_link_args = ['-ldl', '-lrocblas', '-lhipblaslt', '-lhipblas']
-    
-    op_files = _build_op_sources_and_archs(
-        build_only_w8a16, build_only_w4a8_masked, target_archs)
-    print(f'DeepGEMM target ROCm archs: {target_archs}')
-    if build_only_w8a16:
-        print(f'DeepGEMM source group build_only_w8a16: archs={target_archs}, sources={len(op_files)}')
-    elif build_only_w4a8_masked:
-        print(f'DeepGEMM source group build_only_w4a8_masked: archs={target_archs}, sources={len(op_files)}')
-    else:
-        for group in SOURCE_GROUP_ORDER:
-            group_sources = SOURCE_GROUPS[group]
-            if not group_sources:
-                continue
-            group_archs = _resolve_group_archs(group, target_archs)
-            if not group_archs:
-                print(f'DeepGEMM source group {group}: skipped, sources={len(group_sources)}')
-                continue
-            print(
-                f'DeepGEMM source group {group}: '
-                f'archs={group_archs}, sources={len(group_sources)}'
-            )
-    extension = CUDAExtension
-    rocm_home=_find_rocm_home()
-    include_dirs.append(rocm_home+'/hiprand/include')
-    include_dirs.append(rocm_home+'/hiprand/include')
-    include_dirs.append(rocm_home+'/rocrand/include')
-    include_dirs.append(os.path.abspath('./3rdparty/hipblaslt-install/include'))
-    include_dirs.append(rocm_home+'/hipblas/include')
-    include_dirs.append(os.path.abspath('./csrc/include/'))
-    include_dirs.append(os.path.abspath('./csrc/arch/gfx936_gfx938_shared/include/'))
-    
-    # 添加库目录
-    library_dirs.append(os.path.abspath('./3rdparty/hipblaslt-install/include'))
-    if rocm_home:
-        library_dirs.append(rocm_home+'/lib')
-    
+
+    # Main library: pybind + central torch-library registry only. Every
+    # kernel symbol stays undefined here and resolves against the per-arch
+    # kernel library at import time (see deepgemm/__init__.py).
     ext_ops = extension(
         name="deepgemm.op",
-        sources=op_files,
+        sources=main_sources,
         include_dirs=include_dirs,
         library_dirs=library_dirs,
-        define_macros=define_macros,
+        define_macros=main_define_macros + build_only_macros,
         extra_compile_args=extra_compile_args,
-        extra_link_args=extra_link_args)
-
+        extra_link_args=['-ldl'])
+    ext_ops._dg_source_archs = {
+        source: list(target_archs) for source in main_sources
+    }
     extensions.append(ext_ops)
+
+    # Per-arch kernel libraries: deepgemm._k_gfx92a / _k_gfx936 / _k_gfx938
+    # (single deepgemm._k_only in build-only modes). Loaded with RTLD_GLOBAL
+    # before deepgemm.op at import time; each exports the full op symbol set
+    # (stubs raise TORCH_CHECK for ops absent on that arch).
+    for kernel_spec in kernel_lib_specs:
+        kernel_archs = kernel_spec['archs']
+        kernel_define_macros = list(build_only_macros)
+        if not build_only_w8a16 and not build_only_w4a8_masked:
+            for arch in kernel_archs:
+                kernel_define_macros.append((f'DEEPGEMM_ENABLE_{arch.upper()}', '1'))
+        ext_kernel = extension(
+            name=kernel_spec['name'],
+            sources=kernel_spec['sources'],
+            include_dirs=include_dirs,
+            library_dirs=library_dirs,
+            define_macros=kernel_define_macros,
+            extra_compile_args=extra_compile_args,
+            extra_link_args=['-ldl', '-lrocblas', '-lhipblaslt', '-lhipblas'])
+        ext_kernel._dg_source_archs = dict(kernel_spec['archs_by_source'])
+        extensions.append(ext_kernel)
+
     # MegaMoE kernels are gfx938-only: skip the deepgemm.mega._C extension
     # entirely on other archs (deepgemm.mega still imports, but SymmBuffer
     # creation raises a not-supported error).

@@ -14,7 +14,6 @@ from .group_gemm_weight_pack import (
 )
 from .m_group_gemm import (
     m_grouped_fp8_gemm_nt_masked_ll,
-    m_grouped_fp8_gemm_nt_masked_ll_tensor_wise,
     m_grouped_w8a8_gemm_nt_masked_ll,
     pack_int8_weight_w6_ll,
 )
@@ -58,7 +57,6 @@ __all__ = [
     "pack_i8_masked_weight",
     "pack_int8_weight_w6_ll",
     "m_grouped_fp8_gemm_nt_masked_ll",
-    "m_grouped_fp8_gemm_nt_masked_ll_tensor_wise",
     "m_grouped_w8a8_gemm_nt_masked",
     "m_grouped_w8a8_gemm_nt_masked_gfx936",
     "m_grouped_w8a8_gemm_nt_masked_gfx936_pack_permute",
