@@ -6,51 +6,69 @@ stages:
 variables:
   GIT_SUBMODULE_STRATEGY: "none"
   HARBOR_SITE: "10.16.1.152:5000"
-  PYPI_URL: "http://10.16.1.201:9929"
-  PIP_TRUSTED_HOST: "10.16.1.201"
   AICC_BASE_URL: "http://10.16.1.201:8000/ai_cc/Nightly"
-  TORCH_VERSION: "2.11.0"
+  DTK_VERSION: "26.10"
 
 quality-gate:
   stage: quality-gate
   allow_failure: true
   variables:
     GIT_DEPTH: "0"
-    GATE_PIP_INDEX_URL: "${PYPI_URL}/nightly/dtk2604/+simple/"
+    GIT_STRATEGY: "clone"
+    GIT_CLEAN_FLAGS: "-ffdx"
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "develop"'
   tags:
     - nmz
   script:
+    - PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname)')"
+    - export PIP_TRUSTED_HOST
+    - export GATE_PIP_INDEX_URL="${PYPI_URL}/open/deps/+simple/"
     - >-
       python -m pip install "hygon_quality_gate[scanners]"
       -i "${GATE_PIP_INDEX_URL}"
       --trusted-host "${PIP_TRUSTED_HOST}"
     - python -m hygon_pr_gate.install_tools
+    - echo "===== Git status before cleanup ====="
+    - git status --short --untracked-files=all
+    - git diff --stat
     - git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+    - git reset --hard "${CI_COMMIT_SHA}"
+    - git clean -ffdx
+    - |
+      if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+        echo "ERROR: Git workspace is still dirty after cleanup"
+        git status --short --untracked-files=all
+        exit 1
+      fi
     - quality-pr-scan --base "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --head "${CI_COMMIT_SHA}"
 
 build:deepgemm-wheel:
   stage: build
+  variables:
+    GIT_DEPTH: "0"
   image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_VERSION}-rockylinux8.6-py${PY_VERSION}"
   timeout: 3h
   parallel:
     matrix:
       - RUNNER_TAG: [nmz, bw]
-        DTK_VERSION: "26.04"
         PY_VERSION: "3.12"
-        DTK_PIP_INDEX_URL: "${PYPI_URL}/nightly/dtk2604/+simple/"
-      - RUNNER_TAG: [nmz, bw]
-        DTK_VERSION: "26.10"
-        PY_VERSION: "3.12"
-        DTK_PIP_INDEX_URL: "${PYPI_URL}/nightly/dtk2610/+simple/"
+        TORCH_VERSION: ["2.11.0", "2.13.0"]
   tags:
     - ${RUNNER_TAG}
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "develop"'
   before_script:
-    - python -m pip install "torch==${TORCH_VERSION}" triton -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST:-10.16.1.201}"
-    - source ci_script/prepare_environment.sh
+    - PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname)')"
+    - export PIP_TRUSTED_HOST
+    - export DTK_PIP_INDEX_URL="${PYPI_URL}/nightly/dtk${DTK_VERSION//./}/+simple/"
+    - PIP_CONSTRAINT="$(mktemp)"
+    - export PIP_CONSTRAINT
+    - export PYTHON=python
+    - >-
+      python -m pip install "torch==${TORCH_VERSION}" triton
+      -i "${DTK_PIP_INDEX_URL}"
+      --trusted-host "${PIP_TRUSTED_HOST}"
     # Configure non-interactive Git authentication without changing remote URL.
     - |
       cat > /tmp/git-askpass.sh << 'SCRIPT'
@@ -73,25 +91,27 @@ build:deepgemm-wheel:
     # identify the branch for its output directory.
     - git checkout -B _ci_mr
   script:
+    - curl -fsSL "${AICC_BASE_URL}/hcu_llvm_installer.sh" -o /tmp/hcu_llvm_installer.sh
+    - bash /tmp/hcu_llvm_installer.sh
     - bash ci_script/build_wheel_and_manylinux.sh
+    - python -m pip install optest -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
     - python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
     - |
       optest_status=0
       optest --op_name deepgemm --test_mode all --test_dir "${CI_PROJECT_DIR}" || optest_status=$?
-      python ci_script/optest_to_junit.py "${CI_PROJECT_DIR}" "${RUNNER_TAG}_dtk${DTK_VERSION}" || true
+      python ci_script/optest_to_junit.py "${CI_PROJECT_DIR}" "${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}" || optest_status=1
       exit "$optest_status"
   artifacts:
+    name: "deepgemm-${RUNNER_TAG}-dtk${DTK_VERSION}-torch${TORCH_VERSION}-py${PY_VERSION}"
     when: always
     paths:
       - dist/*manylinux*.whl
-      - op_tests/ci_tests/${RUNNER_TAG}_dtk${DTK_VERSION}_deepgemm_performance_output.xml
+      - op_tests/ci_tests/${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}_deepgemm_performance_output.xml
     reports:
-      junit: op_tests/ci_tests/${RUNNER_TAG}_dtk${DTK_VERSION}_deepgemm_performance_output.xml
+      junit: op_tests/ci_tests/${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}_deepgemm_performance_output.xml
     expire_in: 7 days
 
-# Publish torch 2.11 wheels for every supported DTK/CPython pair:
-#   dtk2610 | py3.12
-#   dtk2604 | py3.10, py3.12
+# Publish Python 3.12 wheels for DTK 26.10 / Torch 2.11 and 2.13.
 publish:
   stage: publish
   image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_VERSION}-rockylinux8.6-py${PY_VERSION}"
@@ -102,18 +122,19 @@ publish:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME == "develop"'
   parallel:
     matrix:
-      # DTK_PKG_NAME 只作为 CIUpload NIGHTLY 的解析输入，文件从不被读取。
-      - DTK_VERSION: "26.04"
-        PY_VERSION: ["3.10", "3.12"]
-        DTK_PKG_NAME: "DTK-26.04-rc4-centos8-x86_64.tar.gz"
-        DTK_PIP_INDEX_URL: "${PYPI_URL}/nightly/dtk2604/+simple/"
-      - DTK_VERSION: "26.10"
-        PY_VERSION: ["3.12"]
-        DTK_PKG_NAME: "DTK-26.10-Rocky8.6-x86_64.tar.gz"
-        DTK_PIP_INDEX_URL: "${PYPI_URL}/nightly/dtk2610/+simple/"
+      - PY_VERSION: "3.12"
+        TORCH_VERSION: ["2.11.0", "2.13.0"]
   before_script:
-    - python -m pip install "torch==${TORCH_VERSION}" -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST:-10.16.1.201}"
-    - source ci_script/prepare_environment.sh
+    - PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname)')"
+    - export PIP_TRUSTED_HOST
+    - export DTK_PIP_INDEX_URL="${PYPI_URL}/nightly/dtk${DTK_VERSION//./}/+simple/"
+    - PIP_CONSTRAINT="$(mktemp)"
+    - export PIP_CONSTRAINT
+    - export PYTHON=python
+    - >-
+      python -m pip install "torch==${TORCH_VERSION}"
+      -i "${DTK_PIP_INDEX_URL}"
+      --trusted-host "${PIP_TRUSTED_HOST}"
     - |
       cat > /tmp/git-askpass.sh << 'SCRIPT'
       #!/bin/sh
@@ -127,11 +148,18 @@ publish:
     - export GIT_TERMINAL_PROMPT=0
     - export GIT_TOKEN="${CI_JOB_TOKEN}"
   script:
+    - curl -fsSL "${AICC_BASE_URL}/hcu_llvm_installer.sh" -o /tmp/hcu_llvm_installer.sh
+    - bash /tmp/hcu_llvm_installer.sh
     - bash ci_script/build_wheel_and_manylinux.sh
+    - python -m pip install ciupload -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
     - COMMIT_ID="$(git rev-parse --short=6 HEAD)"
-    - CIUpload REPAIR --dtk_version ${DTK_VERSION//./} --torch_version ${TORCH_VERSION} --git_commit ${COMMIT_ID} --outputdir output -f dist/*manylinux*.whl
-    - CIUpload NIGHTLY --password ${devpi_nightly_password} --dtk_pkg_name "${DTK_PKG_NAME}" -f output/*.whl --record
+    - >-
+      CIUpload REPAIR --dtk_version "${DTK_VERSION//./}" --torch_version "${TORCH_VERSION}"
+      --git_commit ${COMMIT_ID} --outputdir output -f dist/*manylinux*.whl
+    - test -f output/*.whl
+    - CIUpload NIGHTLY --devpi_url "${PYPI_URL}" --password "${devpi_nightly_password}" --dtk_pkg_name "DTK-${DTK_VERSION}-Rocky8.6-x86_64.tar.gz" -f output/*.whl
   artifacts:
+    name: "deepgemm-dtk${DTK_VERSION}-torch${TORCH_VERSION}-py${PY_VERSION}"
     paths:
       - output/*.whl
     expire_in: 30 days
