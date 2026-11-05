@@ -41,19 +41,11 @@ namespace deepgemm {
 
 namespace mega_mhc {
 
-void mega_mhc_launch_gfx936(const MegaMhcLaunchArgs&) {
+void mega_mhc_launch(const MegaMhcLaunchArgs&) {
     unsupported_unbuilt_op("mega_mhc");
 }
 
-void mega_mhc_pack_fn_gfx936(const MegaMhcLaunchArgs&) {
-    unsupported_unbuilt_op("mega_mhc_prepare_fn");
-}
-
-void mega_mhc_launch_gfx938(const MegaMhcLaunchArgs&) {
-    unsupported_unbuilt_op("mega_mhc");
-}
-
-void mega_mhc_pack_fn_gfx938(const MegaMhcLaunchArgs&) {
+void mega_mhc_pack_fn(const MegaMhcLaunchArgs&) {
     unsupported_unbuilt_op("mega_mhc_prepare_fn");
 }
 

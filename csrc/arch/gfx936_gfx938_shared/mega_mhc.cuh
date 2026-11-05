@@ -1,6 +1,7 @@
 // mega_mhc 的 gfx936/gfx938 共用实现。
 // Python 接口在 deepgemm/mega_mhc.py；host 契约和 workspace 在 mega_mhc_dispatch.cu。
-// 本文件集中保存转换、投影、epilogue 与发射逻辑；两个架构入口选择各自的 MMAC。
+// 本文件集中保存转换、投影、epilogue 与发射逻辑；入口在 mega_mhc.cu，MMAC 的
+// 架构差异由下面的 __gfx936__ / __gfx938__ 预处理分支选择。
 // 默认计算路径为 main + reduce；MEGA_MHC_LAUNCH=fused 选择融合路径。
 #pragma once
 

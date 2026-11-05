@@ -51,13 +51,12 @@ struct MegaMhcLaunchArgs {
   void* stream;
 };
 
-// 每个目标架构各一个入口；由 dispatcher 按设备架构选择。
-void mega_mhc_launch_gfx936(const MegaMhcLaunchArgs& args);
-void mega_mhc_pack_fn_gfx936(const MegaMhcLaunchArgs& args);
-void mega_mhc_launch_gfx938(const MegaMhcLaunchArgs& args);
-void mega_mhc_pack_fn_gfx938(const MegaMhcLaunchArgs& args);
+// 共享实现入口（定义在 csrc/arch/gfx936_gfx938_shared/mega_mhc.cu，编译进
+// gfx936 / gfx938 kernel 库；gfx92a 由 kernel_stubs_gfx92a.cpp 提供同名 stub）。
+void mega_mhc_launch(const MegaMhcLaunchArgs& args);
+void mega_mhc_pack_fn(const MegaMhcLaunchArgs& args);
 
-// 面向 pybind 的入口（host 侧检查 + workspace + 架构分发）。
+// 面向 pybind 的入口（host 侧检查 + workspace）。
 void mega_mhc(const torch::Tensor& x,
               const torch::Tensor& residual,
               const std::optional<torch::Tensor>& shifted_prev_mix,
