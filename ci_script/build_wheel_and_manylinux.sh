@@ -66,6 +66,12 @@ print("torch:", torch.__version__)
 print("hip:", torch.version.hip)
 PY
 
+# BW uses the NMZ wheel after preparing the same environment.
+if [[ "${SKIP_WHEEL_BUILD:-0}" == "1" ]]; then
+  echo "Environment ready; reusing the NMZ wheel in dist/"
+  exit 0
+fi
+
 PYTORCH_ROCM_ARCH="gfx936;gfx938" "${PYTHON}" setup.py bdist_wheel
 
 wheel_count="$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)"
