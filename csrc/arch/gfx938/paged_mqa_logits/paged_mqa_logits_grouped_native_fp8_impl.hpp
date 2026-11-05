@@ -11,7 +11,6 @@ namespace deepgemm {
 namespace grouped_sparse_native_fp8 {
 
 constexpr int kHeadDim = 128;
-constexpr int kHeads = 32;
 constexpr int kPageSize = 64;
 constexpr int kTokenTile = 16;
 constexpr int kTokenWarps = 4;
@@ -21,7 +20,11 @@ constexpr int kTokensPerCta = kTokenWarps * kPageSize;
 // Each CTA caches rows of the same request and loops over its KV chunks
 // using the existing persistent CTA count. Each wave owns one page and
 // reuses its FP8 KV fragments for every cached Q row.
-template <int kGroupedRows, int kRowsPerCta = (kGroupedRows == 1 ? 1 : 2)>
+// kHeads is 8/16/32/64. The MMAC tile covers 16 heads, so H8 is padded to 16
+// in LDS and registers: padded Q rows and weights are written as zero and
+// never read from global memory.
+template <int kHeads, int kGroupedRows,
+          int kRowsPerCta = (kGroupedRows == 1 ? 1 : 2)>
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
 __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
     const at::Float8_e4m3fn* q,
@@ -35,6 +38,7 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
     const int* block_table,
     int16_t* sparse_mask,
     const int persistent_ctas_per_request) {
+    static_assert(kHeads == 8 || kHeads == 16 || kHeads == 32 || kHeads == 64);
     static_assert(kGroupedRows == 1 ||
                   (kGroupedRows >= 3 && kGroupedRows <= 6));
 #if defined(__gfx938__)
@@ -43,12 +47,15 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
         (kGroupedRows + kRowsPerCta - 1) / kRowsPerCta;
     constexpr int kTileK = 64;
     constexpr int kTileQ = 16;
-    constexpr int kQIterations = kHeads / kTileQ;
+    constexpr int kQIterations = (kHeads + kTileQ - 1) / kTileQ;
+    constexpr int kPaddedHeads = kQIterations * kTileQ;
     constexpr int kKBlocks = kHeadDim / kTileK;
     constexpr int kAlignment = 16;
-    constexpr int kQElements = kHeads * kHeadDim;
+    // LDS rows are padded to whole MMAC tiles; global rows hold kHeads heads.
+    constexpr int kQElements = kPaddedHeads * kHeadDim;
+    constexpr int kQSourceElements = kHeads * kHeadDim;
     constexpr int kGroupQBytes = kRowsPerCta * kQElements;
-    constexpr int kGroupWeightElements = kRowsPerCta * kHeads;
+    constexpr int kGroupWeightElements = kRowsPerCta * kPaddedHeads;
     constexpr int kKvStageBytes = kTokenWarps * kTokenTile * kHeadDim;
 
     const int tid = threadIdx.x;
@@ -86,19 +93,27 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
     extern __shared__ __align__(kHeadDim * 8) uint8_t smem_bytes[];
     auto* smem_q = smem_bytes;
     auto* smem_weights = reinterpret_cast<float*>(smem_q + kGroupQBytes);
-    const auto* group_q = q + pair_first_row * kQElements;
     for (int pos = tid * kAlignment; pos < kGroupQBytes;
          pos += blockDim.x * kAlignment) {
+        const int row = pos / kQElements;
+        const int column = pos - row * kQElements;
         f8x16_t value{};
-        if (pair * kRowsPerCta + pos / kQElements < kGroupedRows) {
-            value = *reinterpret_cast<const f8x16_t*>(group_q + pos);
+        if (pair * kRowsPerCta + row < kGroupedRows &&
+            column < kQSourceElements) {
+            value = *reinterpret_cast<const f8x16_t*>(
+                q + static_cast<int64_t>(pair_first_row + row) *
+                        kQSourceElements + column);
         }
         *reinterpret_cast<f8x16_t*>(smem_q + pos) = value;
     }
-    if (tid < kGroupWeightElements) {
-        smem_weights[tid] =
-            pair * kRowsPerCta + tid / kHeads < kGroupedRows
-            ? weights[pair_first_row * kHeads + tid] : 0.0f;
+    for (int index = tid; index < kGroupWeightElements; index += blockDim.x) {
+        const int row = index / kPaddedHeads;
+        const int head = index - row * kPaddedHeads;
+        smem_weights[index] =
+            pair * kRowsPerCta + row < kGroupedRows && head < kHeads
+            ? weights[static_cast<int64_t>(pair_first_row + row) * kHeads +
+                      head]
+            : 0.0f;
     }
     __syncthreads();
 
@@ -124,7 +139,7 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
                 const int head = q_iter * kTileQ + item * 4 + lane / kTileQ;
                 // The producer already folds the per-Q scale into weights.
                 reg_weights[row][q_iter * 4 + item] =
-                    smem_weights[row * kHeads + head];
+                    smem_weights[row * kPaddedHeads + head];
             }
         }
     }
@@ -256,7 +271,8 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
 #endif
 }
 
-template <int kGroupedRows, int kRowsPerCta = (kGroupedRows == 1 ? 1 : 2)>
+template <int kHeads, int kGroupedRows,
+          int kRowsPerCta = (kGroupedRows == 1 ? 1 : 2)>
 void launch_grouped_kernel(
     const torch::Tensor& q,
     const torch::Tensor& kv_cache,
@@ -271,7 +287,9 @@ void launch_grouped_kernel(
     constexpr int kPairsPerRequest =
         (kGroupedRows + kRowsPerCta - 1) / kRowsPerCta;
     constexpr int kThreads = kTokenWarps * WARP_SIZE_GPU;
-    constexpr int kQStagingBytes = kRowsPerCta * kHeads * (kHeadDim + sizeof(float));
+    constexpr int kPaddedHeads = ((kHeads + 15) / 16) * 16;
+    constexpr int kQStagingBytes =
+        kRowsPerCta * kPaddedHeads * (kHeadDim + sizeof(float));
     constexpr int kKvStagingBytes = 2 * kTokenWarps * kTokenTile * kHeadDim;
     constexpr int kSmemBytes =
         kQStagingBytes > kKvStagingBytes ? kQStagingBytes : kKvStagingBytes;
@@ -285,7 +303,8 @@ void launch_grouped_kernel(
     const dim3 grid(static_cast<unsigned int>(blocks), 1, 1);
     const dim3 block(kThreads, 1, 1);
 
-    paged_mqa_logits_grouped_native_fp8_kernel<kGroupedRows, kRowsPerCta><<<
+    paged_mqa_logits_grouped_native_fp8_kernel<kHeads, kGroupedRows,
+                                               kRowsPerCta><<<
         grid, block, kSmemBytes, stream>>>(
         q.data_ptr<at::Float8_e4m3fn>(),
         kv_cache.data_ptr<uint8_t>(),
@@ -303,7 +322,8 @@ void launch_grouped_kernel(
                 hipGetErrorString(error));
 }
 
-inline void dispatch_grouped_rows(
+template <int kHeads>
+void dispatch_grouped_rows_for_heads(
     const int group_size,
     const torch::Tensor& q,
     const torch::Tensor& kv_cache,
@@ -316,31 +336,31 @@ inline void dispatch_grouped_rows(
     cudaStream_t stream) {
     switch (group_size) {
         case 1:
-            launch_grouped_kernel<1>(q, kv_cache, weights, context_lens,
+            launch_grouped_kernel<kHeads, 1>(q, kv_cache, weights, context_lens,
                 block_table, logits, nonzero_mask, persistent_ctas, stream);
             return;
         case 3:
-            launch_grouped_kernel<3>(q, kv_cache, weights, context_lens,
+            launch_grouped_kernel<kHeads, 3>(q, kv_cache, weights, context_lens,
                 block_table, logits, nonzero_mask, persistent_ctas, stream);
             return;
         case 4:
-            launch_grouped_kernel<4>(q, kv_cache, weights, context_lens,
+            launch_grouped_kernel<kHeads, 4>(q, kv_cache, weights, context_lens,
                 block_table, logits, nonzero_mask, persistent_ctas, stream);
             return;
         case 5:
-            launch_grouped_kernel<5>(q, kv_cache, weights, context_lens,
+            launch_grouped_kernel<kHeads, 5>(q, kv_cache, weights, context_lens,
                 block_table, logits, nonzero_mask, persistent_ctas, stream);
             return;
         case 6: {
             const char* rows = std::getenv("DEEPGEMM_SPARSE_MQA_GROUP6_ROWS_PER_CTA");
             if (rows == nullptr || std::strcmp(rows, "2") == 0) {
-                launch_grouped_kernel<6, 2>(q, kv_cache, weights, context_lens,
+                launch_grouped_kernel<kHeads, 6, 2>(q, kv_cache, weights, context_lens,
                     block_table, logits, nonzero_mask, persistent_ctas, stream);
             } else if (std::strcmp(rows, "3") == 0) {
-                launch_grouped_kernel<6, 3>(q, kv_cache, weights, context_lens,
+                launch_grouped_kernel<kHeads, 6, 3>(q, kv_cache, weights, context_lens,
                     block_table, logits, nonzero_mask, persistent_ctas, stream);
             } else if (std::strcmp(rows, "6") == 0) {
-                launch_grouped_kernel<6, 6>(q, kv_cache, weights, context_lens,
+                launch_grouped_kernel<kHeads, 6, 6>(q, kv_cache, weights, context_lens,
                     block_table, logits, nonzero_mask, persistent_ctas, stream);
             } else {
                 TORCH_CHECK(false,
@@ -350,6 +370,43 @@ inline void dispatch_grouped_rows(
         }
         default:
             TORCH_CHECK(false, "native FP8 sparse MQA supports group_size 1/3/4/5/6");
+    }
+}
+
+inline void dispatch_grouped_rows(
+    const int group_size,
+    const torch::Tensor& q,
+    const torch::Tensor& kv_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    torch::Tensor& logits,
+    torch::Tensor& nonzero_mask,
+    const int persistent_ctas,
+    cudaStream_t stream) {
+    switch (q.size(2)) {
+        case 8:
+            dispatch_grouped_rows_for_heads<8>(
+                group_size, q, kv_cache, weights, context_lens, block_table,
+                logits, nonzero_mask, persistent_ctas, stream);
+            return;
+        case 16:
+            dispatch_grouped_rows_for_heads<16>(
+                group_size, q, kv_cache, weights, context_lens, block_table,
+                logits, nonzero_mask, persistent_ctas, stream);
+            return;
+        case 32:
+            dispatch_grouped_rows_for_heads<32>(
+                group_size, q, kv_cache, weights, context_lens, block_table,
+                logits, nonzero_mask, persistent_ctas, stream);
+            return;
+        case 64:
+            dispatch_grouped_rows_for_heads<64>(
+                group_size, q, kv_cache, weights, context_lens, block_table,
+                logits, nonzero_mask, persistent_ctas, stream);
+            return;
+        default:
+            TORCH_CHECK(false, "native FP8 sparse MQA supports heads 8/16/32/64");
     }
 }
 

@@ -478,7 +478,8 @@ def _sparse_cases(mode, *, graph=False):
     rows = []
     if graph:
         for value, group, heads, q_dtype in (("bf16", 1, 64, None), ("mixed", 3, 8, None),
-                ("fp8", 6, 32, None), ("int8", 5, 16, None),
+                ("fp8", 6, 32, None), ("fp8", 3, 8, None), ("fp8", 5, 16, None),
+                ("fp8", 4, 64, None), ("fp8", 1, 16, None), ("int8", 5, 16, None),
                 ("int8", 3, 8, torch.float8_e4m3fn), ("int8", 4, 64, torch.float8_e4m3fnuz)):
             if value == mode:
                 rows.append(dict(case="sparse_graph", heads=heads, group_size=group,
@@ -491,14 +492,18 @@ def _sparse_cases(mode, *, graph=False):
                                      max_model_len=4096, q_dtype=q_dtype,
                                      benchmark=q_dtype is None and heads == (32 if _arch() == "gfx938" else 64)))
         if mode == "fp8":
-            rows.append(dict(case="sparse_subnormal", heads=32, group_size=4,
-                             max_model_len=4096, data_pattern="fp8_subnormal"))
+            # Subnormal and signed-zero inputs must reach every head count's kernel.
+            for heads in (8, 16, 32, 64):
+                rows.append(dict(case="sparse_subnormal", heads=heads, group_size=4,
+                                 max_model_len=4096, data_pattern="fp8_subnormal"))
         if mode != "fp8_fnuz":
-            for group in (1, 3, 4, 5, 6):
-                for persistent in (0, 1, 32):
-                    rows.append(dict(case="sparse_edges", heads=32, group_size=group,
-                                     max_model_len=320, requests=5, grouped=True, persistent_ctas=persistent,
-                                     strided=True, context_pattern="sparse_boundary"))
+            # Native FP8 has a separate kernel instantiation per head count.
+            for heads in ((8, 16, 32, 64) if mode == "fp8" else (32,)):
+                for group in (1, 3, 4, 5, 6):
+                    for persistent in (0, 1, 32):
+                        rows.append(dict(case="sparse_edges", heads=heads, group_size=group,
+                                         max_model_len=320, requests=5, grouped=True, persistent_ctas=persistent,
+                                         strided=True, context_pattern="sparse_boundary"))
         if mode == "bf16":
             rows.append(dict(case="sparse_independent_b40", heads=64, group_size=1,
                              max_model_len=320, requests=40))
