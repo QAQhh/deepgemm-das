@@ -22,6 +22,7 @@
 #include "gemm.h"
 #include "tf32_hc_pernorm_gemm.h"
 #include "einsum.h"
+#include "mega_mhc.h"
 
 namespace {
 
@@ -33,6 +34,18 @@ namespace {
 }  // namespace
 
 namespace deepgemm {
+
+namespace mega_mhc {
+
+void mega_mhc_launch_gfx938(const MegaMhcLaunchArgs&) {
+    unsupported_unbuilt_op("mega_mhc");
+}
+
+void mega_mhc_pack_fn_gfx938(const MegaMhcLaunchArgs&) {
+    unsupported_unbuilt_op("mega_mhc_prepare_fn");
+}
+
+}
 
 // real definition: csrc/arch/gfx938/asm_m_grouped_fp8_gemm_nt_contiguous.cu
 torch::Tensor m_grouped_fp8_gemm_nt_contiguous(

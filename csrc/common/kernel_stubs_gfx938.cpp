@@ -3,11 +3,8 @@
 //
 // The main library references the full DeepGEMM op symbol set, so every
 // per-arch kernel library must export all of them. The gfx938 kernel library
-// is built from csrc/arch/gfx936_gfx938_shared + csrc/arch/gfx938; the only
-// symbol missing from that set is i8_contig_ll_v92::i8_contig_ll, whose real
-// definition (csrc/arch/gfx936_gfx938_shared/
-// m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu) is excluded from the gfx938
-// build via SOURCE_EXCLUDED_ARCHS in setup.py.
+// is built from csrc/arch/gfx936_gfx938_shared + csrc/arch/gfx938; symbols
+// missing from that set are supplied here as stubs.
 //
 // The stub signature is copied verbatim from the real definition site so the
 // C++ mangled name matches across shared objects. The stub body only raises a
@@ -15,6 +12,7 @@
 #include <torch/extension.h>
 
 #include "kernel_registry_decls.h"
+#include "mega_mhc.h"
 
 namespace {
 
@@ -24,6 +22,18 @@ namespace {
 }
 
 }  // namespace
+
+namespace deepgemm::mega_mhc {
+
+void mega_mhc_launch_gfx936(const MegaMhcLaunchArgs&) {
+    unsupported_unbuilt_op("mega_mhc");
+}
+
+void mega_mhc_pack_fn_gfx936(const MegaMhcLaunchArgs&) {
+    unsupported_unbuilt_op("mega_mhc_prepare_fn");
+}
+
+}
 
 // real definition: csrc/arch/gfx936_gfx938_shared/m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu
 namespace i8_contig_ll_v92 {
