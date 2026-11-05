@@ -19,6 +19,7 @@ dtk_version = get_dtk_version(ROCM_HOME)
 COMMON_SOURCES = [
     './csrc/common/deepgemm_ops.cpp',
     './csrc/common/000_deep_gemm_torch_library_root.cu',
+    './csrc/common/mega_mhc_dispatch.cu',
 ]
 
 GFX936_GFX938_SHARED_SOURCES = [
@@ -70,6 +71,7 @@ GFX92a_SOURCES = [
 GFX936_SOURCES = [
     './csrc/arch/gfx936/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx936/wfp4a16_masked_launch.cu',
+    './csrc/arch/gfx936/mega_mhc.cu',
 ]
 
 
@@ -91,7 +93,8 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx938/wfp4a16_masked_launch.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_pair32.cu',
-    './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32.cu'
+    './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32.cu',
+    './csrc/arch/gfx938/mega_mhc.cu',
 ]
 
 # Per-arch kernel libraries (deepgemm._k_gfx92a / _k_gfx936 / _k_gfx938):
@@ -482,6 +485,7 @@ def _build_op_sources_and_archs(
     main_sources = [
         './csrc/common/deepgemm_ops.cpp',
         './csrc/common/000_deep_gemm_torch_library_root.cu',
+        './csrc/common/mega_mhc_dispatch.cu',
     ]
     return {'main': main_sources, 'kernels': kernel_libs}
 
