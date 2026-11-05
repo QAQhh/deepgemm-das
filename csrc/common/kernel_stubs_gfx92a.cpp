@@ -26,6 +26,7 @@
 #include "einsum.h"
 #include "paged_mqa_logits/dispatch.h"
 #include "paged_mqa_logits/paged_sparse_mqa.h"
+#include "mega_mhc.h"
 
 namespace {
 
@@ -37,6 +38,26 @@ namespace {
 }  // namespace
 
 namespace deepgemm {
+
+namespace mega_mhc {
+
+void mega_mhc_launch_gfx936(const MegaMhcLaunchArgs&) {
+    unsupported_unbuilt_op("mega_mhc");
+}
+
+void mega_mhc_pack_fn_gfx936(const MegaMhcLaunchArgs&) {
+    unsupported_unbuilt_op("mega_mhc_prepare_fn");
+}
+
+void mega_mhc_launch_gfx938(const MegaMhcLaunchArgs&) {
+    unsupported_unbuilt_op("mega_mhc");
+}
+
+void mega_mhc_pack_fn_gfx938(const MegaMhcLaunchArgs&) {
+    unsupported_unbuilt_op("mega_mhc_prepare_fn");
+}
+
+}  // namespace mega_mhc
 
 // --- asm_m_grouped_w8a8_gemm_nt_contiguous.h
 // real definition: csrc/arch/gfx936_gfx938_shared/asm_m_grouped_w8a8_gemm_nt_contiguous.cu

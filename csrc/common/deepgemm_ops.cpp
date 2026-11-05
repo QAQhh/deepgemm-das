@@ -23,6 +23,7 @@
 #include "deepgemm_ops.hpp"
 #include "paged_mqa_logits/dispatch.h"
 #include "paged_mqa_logits/paged_sparse_mqa.h"
+#include "mega_mhc.h"
 
 #include <optional>
 #include <string>
@@ -52,5 +53,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     EINSUM_PYBIND;
     PAGED_MQA_LOGITS_PYBIND;
     PAGED_SPARSE_MQA_LOGITS_PYBIND;
+    MEGA_MHC_PYBIND;
 #endif
 }

@@ -202,6 +202,8 @@ from .m_group_gemm import (
     w4a16_marlin_weight,
 )
 
+from .mega_mhc import mega_mhc, mega_mhc_prepare_fn
+
 # Mega kernels
 try:
     from .mega import (
