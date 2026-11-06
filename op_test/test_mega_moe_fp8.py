@@ -1216,6 +1216,50 @@ def test(
         print(f"[rank {rank_idx}] DG_HOT_RANK={_hot_ranks_env}: forced all topk onto "
               f"{_A} experts [{int(_allowed.min())},{int(_allowed.max())}] "
               f"(actual idx {int(topk_idx.min())}-{int(topk_idx.max())})", flush=True)
+    # DG_HOT_MULT=<m>: make ONE rank receive m times the balanced-average
+    # amount of ROUTED ROWS. The unit is one (token, topk) slot = one pool row
+    # = one cross-rank transfer: if two topk slots of the same token land on
+    # two local experts of one rank, that is TWO rows and TWO transfers (no
+    # dedup). Under uniform routing each rank receives total_slots/num_ranks
+    # rows, so we place a fraction m/num_ranks of ALL slots on the hot rank
+    # and spread the rest uniformly over the other ranks.
+    _hot_mult = float(os.environ.get("DG_HOT_MULT", "0"))
+    if _hot_mult > 0:
+        _epr = num_experts // num_ranks
+        _hot_r = int(os.environ.get("DG_HOT_RECV_RANK", "0"))
+        assert 0 <= _hot_r < num_ranks, f"DG_HOT_RECV_RANK={_hot_r} out of range"
+        _p_slot = min(1.0, _hot_mult / num_ranks)
+        _dev = torch.cuda.current_device()
+        # Distinct candidate experts per token from the hot block and from the
+        # other blocks. The two sets are disjoint, so every token still has
+        # num_topk distinct experts no matter which slots are marked hot.
+        _hot_cand = torch.rand(tokens_local, _epr, device=_dev) \
+                        .topk(num_topk, dim=-1).indices + _hot_r * _epr
+        _cold_cand = torch.rand(tokens_local, num_experts - _epr, device=_dev) \
+                         .topk(num_topk, dim=-1).indices
+        _cold_cand = _cold_cand + (_cold_cand >= _hot_r * _epr).long() * _epr
+        _use_hot = torch.rand(tokens_local, num_topk, device=_dev) < _p_slot
+        topk_idx = torch.where(_use_hot, _hot_cand, _cold_cand) \
+                       .contiguous().to(torch.int64)
+        topk_weights = torch.softmax(
+            torch.randn(tokens_local, num_topk, device=_dev), dim=-1).float()
+        _local_share = ((topk_idx // _epr) == _hot_r).float().mean().item()
+        print(f"[rank {rank_idx}] DG_HOT_MULT={_hot_mult:g} hot_rank={_hot_r} "
+              f"target_slot_frac={_p_slot:.4f} (avg={1.0 / num_ranks:.4f}) "
+              f"local_slot_mult={_local_share * num_ranks:.4f}x", flush=True)
+        # Ground truth of the RECEIVED amount: sum the (token,topk) rows
+        # destined for each rank over all ranks. This includes duplicates,
+        # i.e. exactly what dispatch/pull has to transfer.
+        _dst = (topk_idx.clamp(min=0) // _epr).flatten()
+        _rows = torch.bincount(_dst, minlength=num_ranks).float()
+        dist.all_reduce(_rows, op=dist.ReduceOp.SUM)
+        _avg = _rows.sum() / num_ranks
+        if rank_idx == 0:
+            print(f"[HOT_RECV_VERIFY] rows_per_rank="
+                  f"{[int(v) for v in _rows.tolist()]} avg={_avg:.0f} "
+                  f"hot_rank={_hot_r} hot_rows={_rows[_hot_r]:.0f} "
+                  f"MULT={(_rows[_hot_r] / _avg).item():.4f}x "
+                  f"(target {_hot_mult:g}x)", flush=True)
     # DG_TOPK1=1: route each token to only its first expert (rest = -1/0),
     # isolating a single-expert path for precision debugging.
     if os.environ.get("DG_TOPK1", "0") == "1":
