@@ -12,7 +12,6 @@
 #include <torch/extension.h>
 
 #include "kernel_registry_decls.h"
-#include "mega_mhc.h"
 
 namespace {
 
@@ -22,18 +21,6 @@ namespace {
 }
 
 }  // namespace
-
-namespace deepgemm::mega_mhc {
-
-void mega_mhc_launch_gfx936(const MegaMhcLaunchArgs&) {
-    unsupported_unbuilt_op("mega_mhc");
-}
-
-void mega_mhc_pack_fn_gfx936(const MegaMhcLaunchArgs&) {
-    unsupported_unbuilt_op("mega_mhc_prepare_fn");
-}
-
-}
 
 // real definition: csrc/arch/gfx936_gfx938_shared/m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu
 namespace i8_contig_ll_v92 {

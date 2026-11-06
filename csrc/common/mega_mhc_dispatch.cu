@@ -1,6 +1,7 @@
-// mega_mhc 的 host 入口：输入契约检查、workspace、split 选择与架构分发。
-// 这里只放 host/dispatch 代码；device 侧的实现体在
-// csrc/arch/gfx936_gfx938_shared/mega_mhc.cuh。
+// mega_mhc 的 host 入口：输入契约检查、workspace 与 split 选择。
+// 这里只放 host 代码；device 侧的实现体在
+// csrc/arch/gfx936_gfx938_shared/mega_mhc.cuh，由各架构 kernel 库导出
+// mega_mhc_launch / mega_mhc_pack_fn。
 
 #include "mega_mhc.h"
 
@@ -42,17 +43,6 @@ int choose_splits(int hidden, int num_m_blocks, int num_sms) {
     if (d >= want) break;
   }
   return best;
-}
-
-std::string arch_string() {
-  int device = 0;
-  hipError_t err = hipGetDevice(&device);
-  TORCH_CHECK(err == hipSuccess, "mega_mhc: hipGetDevice failed: ", hipGetErrorString(err));
-  hipDeviceProp_t prop{};
-  err = hipGetDeviceProperties(&prop, device);
-  TORCH_CHECK(err == hipSuccess, "mega_mhc: hipGetDeviceProperties failed: ",
-              hipGetErrorString(err));
-  return std::string(prop.gcnArchName);
 }
 
 }  // namespace
@@ -110,7 +100,7 @@ void mega_mhc(const torch::Tensor& x,
   if (num_tokens == 0) return;
 
   // 在任何设备属性查询、workspace 或 stream 查询之前，先把输入所在设备设为当前设备，
-  // 这样架构探测、SM 数和 launch stream 都指向张量真正所在的设备。
+  // 这样 SM 数和 launch stream 都指向张量真正所在的设备。
   const c10::cuda::CUDAGuard device_guard(x.device());
 
   // ---- 形状契约 -------------------------------------------------------------
@@ -306,18 +296,8 @@ void mega_mhc(const torch::Tensor& x,
   args.flags = y_fp8.has_value() ? 1 : 0;
   args.stream = at::cuda::getCurrentCUDAStream(x.get_device()).stream();
 
-  // ---- 架构分发 -------------------------------------------------------------
-  const std::string arch = arch_string();
-  if (arch.rfind("gfx936", 0) == 0) {
-    mega_mhc_launch_gfx936(args);
-    return;
-  }
-  if (arch.rfind("gfx938", 0) == 0) {
-    mega_mhc_launch_gfx938(args);
-    return;
-  }
-  TORCH_CHECK(false, "mega_mhc: unsupported architecture ", arch,
-              " (only gfx936 / gfx938 are implemented)");
+  // ---- 发射（实现由当前加载的 kernel 库提供）--------------------------------
+  mega_mhc_launch(args);
 }
 
 // ---------------------------------------------------------------------------
@@ -343,14 +323,7 @@ torch::Tensor mega_mhc_prepare_fn(const torch::Tensor& fn) {
   args.fn_half = fn_half;
   args.pack_fn = 1;
   args.stream = at::cuda::getCurrentCUDAStream(fn.get_device()).stream();
-  const std::string arch = arch_string();
-  if (arch.rfind("gfx936", 0) == 0) {
-    mega_mhc_pack_fn_gfx936(args);
-  } else if (arch.rfind("gfx938", 0) == 0) {
-    mega_mhc_pack_fn_gfx938(args);
-  } else {
-    TORCH_CHECK(false, "mega_mhc_prepare_fn: unsupported architecture ", arch);
-  }
+  mega_mhc_pack_fn(args);
   return packed;
 }
 

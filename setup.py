@@ -47,6 +47,7 @@ GFX936_GFX938_SHARED_SOURCES = [
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/opus/paged_mqa_logits_opus.cu',
     'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32.cu',
     'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_contiguous_pair32.cu',
+    'csrc/arch/gfx936_gfx938_shared/mega_mhc.cu',
 ]
 
 GFX92a_SOURCES = [
@@ -71,7 +72,6 @@ GFX92a_SOURCES = [
 GFX936_SOURCES = [
     './csrc/arch/gfx936/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx936/wfp4a16_masked_launch.cu',
-    './csrc/arch/gfx936/mega_mhc.cu',
 ]
 
 
@@ -94,7 +94,6 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/wfp4a16_masked_launch.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_pair32.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32.cu',
-    './csrc/arch/gfx938/mega_mhc.cu',
 ]
 
 # Per-arch kernel libraries (deepgemm._k_gfx92a / _k_gfx936 / _k_gfx938):
