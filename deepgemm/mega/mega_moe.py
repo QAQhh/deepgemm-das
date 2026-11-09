@@ -1,8 +1,8 @@
 """Python interface for HCU gfx938 MegaMoE (FP8 W8A8).
 
 This module provides:
-  - SymmBuffer: HIP IPC symmetric buffer management
-  - get_symm_buffer_for_mega_moe: allocate + exchange IPC handles
+  - SymmBuffer: symmetric buffer management (HIP IPC or HIP fabric)
+  - get_symm_buffer_for_mega_moe: allocate + exchange peer handles
   - transform_fp8_weights_for_mega_moe: channel-wise FP8 quantization + permute
   - fp8_mega_moe: fused MegaMoE launch
 
@@ -67,14 +67,55 @@ def _align(x: int, alignment: int) -> int:
     return (x + alignment - 1) // alignment * alignment
 
 
-class SymmBuffer:
-    """HIP IPC symmetric buffer for MegaMoE.
+# ---------------------------------------------------------------------------
+# Peer-memory transport for the symmetric buffers.
+#
+# HIP IPC handles only reach GPUs of the same node. On an HCU supernode the
+# ranks are spread over several hosts, so the buffers must instead be exported
+# through DTK HIP fabric handles (hipHsaExtRpcMemoryCreate / AttachDevice).
+# Transport is an explicit, orthogonal choice: the EP/rank count never
+# switches the mode, so existing single-node runs keep the exact IPC path.
+# ---------------------------------------------------------------------------
+_PEER_MEMORY_IPC = "ipc"
+_PEER_MEMORY_FABRIC = "fabric"
+_PEER_MEMORY_ENV = "DG_MEGA_PEER_MEMORY"
+# Accept the HCU-named alias used by supernode launch scripts.
+_PEER_MEMORY_ENV_COMPAT = "MEGAMOE_HCU_PEER_MEMORY"
 
-    Allocates a shared IPC buffer across ranks, exchanges handles via
+
+def _peer_memory_mode(override: Optional[str] = None) -> str:
+    value = override
+    if value is None:
+        value = os.environ.get(_PEER_MEMORY_ENV) or os.environ.get(_PEER_MEMORY_ENV_COMPAT)
+    if value is None or value.strip().lower() in ("", "0", "false", "off", "no", "ipc"):
+        return _PEER_MEMORY_IPC
+    if value.strip().lower() in ("1", "true", "on", "yes", "rpc", "fabric", "mnvl"):
+        return _PEER_MEMORY_FABRIC
+    raise ValueError(
+        f"{_PEER_MEMORY_ENV} must be unset/ipc or one of "
+        "rpc/fabric/mnvl/1/true/on/yes"
+    )
+
+
+def _require_fabric_support() -> None:
+    """Fail loudly if the installed extension predates HIP fabric support."""
+    if not hasattr(_C, "allocate_hip_fabric_buffer"):
+        raise RuntimeError(
+            f"{_PEER_MEMORY_ENV}=rpc requires a MegaMoE extension with HIP "
+            "fabric peer-memory support. Rebuild and reinstall the wheel; "
+            "the installed _C extension has no fabric buffer bindings."
+        )
+
+
+class SymmBuffer:
+    """Symmetric buffer for MegaMoE (HIP IPC or HIP fabric peer memory).
+
+    Allocates a shared buffer across ranks, exchanges handles via
     dist.all_gather_object, and installs peer pointers. The buffer layout
     follows SM90 SM90Workspace + buffer slices (with per-token SF).
 
-    (only the IPC allocation flow is reused; buffer size/layout follows SM90).
+    HIP IPC is the default; DG_MEGA_PEER_MEMORY=rpc selects HIP fabric
+    handles for supernode runs. Both transports use uncached device memory.
     """
 
     def __init__(
@@ -88,10 +129,15 @@ class SymmBuffer:
         use_fp8_dispatch: bool = True,
         activation: str = "swiglu",
         cuda_graph_max_tokens_per_rank: Optional[int] = None,
+        peer_memory_mode: Optional[str] = None,
     ):
         _require_mega_support()
         if not _is_hip_backend():
             raise RuntimeError("deepgemm.mega is the HIP/HCU MegaMoE package")
+        peer_memory_mode = _peer_memory_mode(peer_memory_mode)
+        if peer_memory_mode == _PEER_MEMORY_FABRIC:
+            _require_fabric_support()
+        use_fabric = peer_memory_mode == _PEER_MEMORY_FABRIC
 
         self.group = group
         self.num_experts = num_experts
@@ -119,32 +165,50 @@ class SymmBuffer:
             activation,
         )
 
-        print(f"[rank {group.rank()}] SymmBuffer IPC: {ipc_bytes / 1024 / 1024:.2f} MB "
+        print(f"[rank {group.rank()}] SymmBuffer {peer_memory_mode}: "
+              f"{ipc_bytes / 1024 / 1024:.2f} MB "
               f"({ipc_bytes} bytes), Local: {local_bytes / 1024 / 1024:.2f} MB "
               f"({local_bytes} bytes), num_ranks={group.size()} num_experts={num_experts} "
               f"num_max_tokens={num_max_tokens_per_rank} num_topk={num_topk} "
               f"hidden={hidden} intermediate_hidden={intermediate_hidden}", flush=True)
 
-        # 2. Allocate IPC buffer (fine-grained, no L2 cache — for P2P access)
-        self.buffer, buffer_ptr, local_handle = _C.allocate_hip_ipc_buffer(ipc_bytes)
+        # 2. Allocate the symmetric buffer. Fabric/RPC handles travel through
+        #    the same all_gather_object as IPC handles; only the C++ code that
+        #    creates/attaches them differs.
+        if use_fabric:
+            self.buffer, buffer_ptr, local_handle = (
+                _C.allocate_hip_fabric_buffer(ipc_bytes)
+            )
+            open_handles = _C.open_hip_fabric_handles
+        else:
+            self.buffer, buffer_ptr, local_handle = _C.allocate_hip_ipc_buffer(ipc_bytes)
+            open_handles = _C.open_hip_ipc_handles
 
         # 2b. Allocate local buffer (regular hipMalloc, with L2 cache — for GEMM)
         self.local_buffer, local_buffer_ptr = _C.allocate_hip_local_buffer(local_bytes)
 
-        # 3. All-gather IPC handles
-        ipc_handles = [None] * group.size()
-        dist.all_gather_object(ipc_handles, local_handle, group)
-        buffer_ptrs = _C.open_hip_ipc_handles(ipc_handles, group.rank())
+        # 3. All-gather handles across ALL ranks, including the other nodes
+        handles = [None] * group.size()
+        dist.all_gather_object(handles, local_handle, group)
+        buffer_ptrs = open_handles(handles, group.rank())
         buffer_ptrs[group.rank()] = buffer_ptr
 
-        # 4. Allocate signal buffer (for rank barrier, independent of sym_buffer)
+        # 4. Signal buffer for the rank barrier: it must be remote-writable too,
+        #    so it follows the same transport as the data buffer.
         #    Need 4 independent barrier slots (dispatch pre-pull, epilogue
         #    pre-combine, post-cleanup, spare) × num_ranks int slots
         signal_num_bytes = _align(max(group.size(), 4) * 4 * 4, 128)
-        signal_ptr, signal_handle = _C.allocate_hip_ipc_signal_buffer(signal_num_bytes)
+        if use_fabric:
+            signal_ptr, signal_handle = (
+                _C.allocate_hip_fabric_signal_buffer(signal_num_bytes)
+            )
+        else:
+            signal_ptr, signal_handle = (
+                _C.allocate_hip_ipc_signal_buffer(signal_num_bytes)
+            )
         signal_handles = [None] * group.size()
         dist.all_gather_object(signal_handles, signal_handle, group)
-        signal_ptrs = _C.open_hip_ipc_handles(signal_handles, group.rank())
+        signal_ptrs = open_handles(signal_handles, group.rank())
         signal_ptrs[group.rank()] = signal_ptr
 
         # 5. Install peer pointers
@@ -154,6 +218,7 @@ class SymmBuffer:
             local_buffer_ptr=local_buffer_ptr,
             signal_ptrs=signal_ptrs,
             signal_buffer_ptr=signal_ptr,
+            peer_memory_mode=peer_memory_mode,
         )
 
         self.buffer.zero_()
@@ -178,6 +243,12 @@ class SymmBuffer:
     def destroy(self):
         if self.handle is not None:
             torch.cuda.synchronize()
+            close_handles = (
+                _C.close_hip_fabric_handles
+                if getattr(self.handle, "peer_memory_mode", _PEER_MEMORY_IPC)
+                == _PEER_MEMORY_FABRIC
+                else _C.close_hip_ipc_handles
+            )
             remote_ptrs = [
                 ptr if rank != self.group.rank() else 0
                 for rank, ptr in enumerate(self.handle.buffer_ptrs)
@@ -186,10 +257,11 @@ class SymmBuffer:
                 ptr if rank != self.group.rank() else 0
                 for rank, ptr in enumerate(self.handle.signal_ptrs)
             ]
-            _C.close_hip_ipc_handles(remote_ptrs)
-            _C.close_hip_ipc_handles(remote_signal_ptrs)
-            # Free local fine-grained buffer (allocated via hipExtMallocWithFlags,
-            # wrapped by torch::from_blob — tensor does NOT own the memory)
+            close_handles(remote_ptrs)
+            close_handles(remote_signal_ptrs)
+            # Both transports allocate the local buffer with
+            # hipExtMallocWithFlags and wrap it with torch::from_blob, so the
+            # tensor does NOT own the memory: free it explicitly with hipFree.
             _C.free_hip_ipc_buffer(self.handle.buffer_ptr)
             _C.free_hip_ipc_signal_buffer(self.handle.signal_buffer_ptr)
             # Free local GEMM buffer (allocated via hipMalloc, with L2 cache)
@@ -215,9 +287,14 @@ def get_symm_buffer_for_mega_moe(
     intermediate_hidden: int,
     use_fp8_dispatch: bool = True,
     activation: str = "swiglu",
+    peer_memory_mode: Optional[str] = None,
     **kwargs,
 ) -> SymmBuffer:
-    """Allocate a SymmBuffer for MegaMoE."""
+    """Allocate a SymmBuffer for MegaMoE.
+
+    peer_memory_mode: None (read DG_MEGA_PEER_MEMORY), "ipc" for same-node
+    HIP IPC, or "rpc"/"fabric" for supernode HIP fabric buffers.
+    """
     return SymmBuffer(
         group,
         num_experts,
@@ -227,6 +304,7 @@ def get_symm_buffer_for_mega_moe(
         intermediate_hidden,
         use_fp8_dispatch=use_fp8_dispatch,
         activation=activation,
+        peer_memory_mode=peer_memory_mode,
         **kwargs,
     )
 

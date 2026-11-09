@@ -3,6 +3,7 @@
 // Provides:
 //   - IPC buffer allocation (allocate_hip_ipc_buffer, open_hip_ipc_handles)
 //   - IPC signal buffer allocation (allocate_hip_ipc_signal_buffer)
+//   - Supernode Fabric/RPC buffer allocation (allocate_hip_fabric_*)
 //   - Peer pointer installation (set_mega_moe_peer_ptrs)
 //   - Buffer size calculation (get_symm_buffer_size_for_mega_moe)
 //   - Fused kernel launch (fp8_mega_moe)
@@ -16,6 +17,12 @@
 #include <torch/python.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <hip/hip_runtime.h>
+
+// Supernode (cross-node) peer memory: DTK HIP fabric shareable handles.
+// Always compiled; DG_MEGA_PEER_MEMORY selects the transport at runtime,
+// with HIP IPC as the default.
+#include <cstring>
+#include <hip/hip_hsa_ext.h>
 
 #include "kernels/params.h"
 #include "kernels/workspace.cuh"
@@ -197,6 +204,97 @@ allocate_hip_ipc_signal_buffer(int64_t num_bytes) {
 static void free_hip_ipc_signal_buffer(int64_t ptr) {
     if (ptr != 0)
         DG_HIP_CHECK(hipFree(reinterpret_cast<void*>(ptr)));
+}
+
+// ============================================================================
+// Supernode peer memory (DTK HIP fabric handles)
+//
+// HIP IPC handles only reach GPUs of one node; on a supernode the ranks span
+// hosts, so buffers are exported with hipHsaExtRpcMemoryCreate() and attached
+// per peer with hipHsaExtRpcMemoryAttachDevice() (<hip/hip_hsa_ext.h>), so no
+// HSA headers or hsa-runtime64 linkage are needed. The result is plain device
+// pointers, so set_mega_moe_peer_ptrs() and comm.cuh are unchanged.
+//
+// Always compiled. HIP IPC is the default; DG_MEGA_PEER_MEMORY=rpc selects
+// this path at runtime. Both transports allocate uncached device memory.
+// ============================================================================
+
+// Fabric exports must be 2 MiB aligned; exporting the unaligned size makes
+// remote attaches fail (observed on the supernode branch).
+static int64_t align_fabric_bytes(int64_t num_bytes) {
+    constexpr int64_t kFabricAlignmentBytes = 2 * 1024 * 1024;
+    return (num_bytes + kFabricAlignmentBytes - 1) & ~(kFabricAlignmentBytes - 1);
+}
+
+static pybind11::bytes make_fabric_handle_bytes(void* ptr, int64_t num_bytes) {
+    TORCH_CHECK(num_bytes > 0, "fabric buffer size must be positive");
+    hipFabricHandle_t handle{};
+    DG_HIP_CHECK(hipHsaExtRpcMemoryCreate(
+        ptr, static_cast<size_t>(num_bytes), &handle));
+    return pybind11::bytes(reinterpret_cast<const char*>(&handle),
+                           sizeof(hipFabricHandle_t));
+}
+
+// Both IPC and fabric use hipDeviceMallocUncached. Fine-grained buffers let
+// local writes linger in the writer's L2, so remote reads see stale DRAM data
+// and remote stores/atomics can be dropped under load.
+static void* alloc_fabric_memory(int64_t* alloc_bytes, int64_t num_bytes) {
+    *alloc_bytes = align_fabric_bytes(num_bytes);
+    void* ptr = nullptr;
+    DG_HIP_CHECK(hipExtMallocWithFlags(
+        &ptr, static_cast<size_t>(*alloc_bytes), hipDeviceMallocUncached));
+    DG_HIP_CHECK(hipMemset(ptr, 0, static_cast<size_t>(*alloc_bytes)));
+    return ptr;
+}
+
+static std::tuple<torch::Tensor, int64_t, pybind11::bytes>
+allocate_hip_fabric_buffer(int64_t num_bytes) {
+    TORCH_CHECK(num_bytes > 0, "num_bytes must be positive");
+    int64_t alloc_bytes = 0;
+    void* ptr = alloc_fabric_memory(&alloc_bytes, num_bytes);
+    auto tensor = torch::from_blob(
+        ptr, {num_bytes},
+        torch::TensorOptions().dtype(torch::kInt8).device(torch::kCUDA));
+    return {tensor, reinterpret_cast<int64_t>(ptr),
+            make_fabric_handle_bytes(ptr, alloc_bytes)};
+}
+
+static std::tuple<int64_t, pybind11::bytes>
+allocate_hip_fabric_signal_buffer(int64_t num_bytes) {
+    TORCH_CHECK(num_bytes > 0, "signal num_bytes must be positive");
+    int64_t alloc_bytes = 0;
+    void* ptr = alloc_fabric_memory(&alloc_bytes, num_bytes);
+    return {reinterpret_cast<int64_t>(ptr),
+            make_fabric_handle_bytes(ptr, alloc_bytes)};
+}
+
+static std::vector<int64_t>
+open_hip_fabric_handles(const std::vector<pybind11::bytes>& handles, int rank_idx) {
+    TORCH_CHECK(rank_idx >= 0 && rank_idx < static_cast<int>(handles.size()),
+                "rank_idx out of bounds for HIP fabric handles");
+    int device = 0;
+    DG_HIP_CHECK(hipGetDevice(&device));
+    std::vector<int64_t> ptrs(handles.size(), 0);
+    for (int i = 0; i < static_cast<int>(handles.size()); ++i) {
+        if (i == rank_idx) continue;  // local buffer is already mapped
+        auto handle_str = handles[i].cast<std::string>();
+        TORCH_CHECK(handle_str.size() == sizeof(hipFabricHandle_t),
+                    "Invalid HIP fabric handle size");
+        hipFabricHandle_t handle{};
+        std::memcpy(&handle, handle_str.data(), sizeof(hipFabricHandle_t));
+        void* ptr = nullptr;
+        DG_HIP_CHECK(hipHsaExtRpcMemoryAttachDevice(&handle, 1, &device, &ptr));
+        TORCH_CHECK(ptr != nullptr, "HIP fabric attach returned a null pointer");
+        ptrs[i] = reinterpret_cast<int64_t>(ptr);
+    }
+    return ptrs;
+}
+
+static void close_hip_fabric_handles(const std::vector<int64_t>& ptrs) {
+    for (int64_t ptr : ptrs) {
+        if (ptr != 0)
+            DG_HIP_CHECK(hipHsaExtRpcMemoryDetach(reinterpret_cast<void*>(ptr)));
+    }
 }
 
 // Write peer buffer + signal pointers to sym_buffer header
@@ -1319,6 +1417,7 @@ static pybind11::dict get_mega_moe_hip_build_config() {
     config["l2_act_scale_mode"] = "channelwise_fp32";
     config["has_fp8_api"] = true;
     config["has_fp4_api"] = false;
+    config["fabric_peer_memory"] = true;
     config["fusion_boundary"] = "dispatch_pool_l1_swiglu_quant_l2_combine";
     return config;
 }
@@ -1367,6 +1466,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("sym_buffer"),
           pybind11::arg("sym_buffer_ptrs"),
           pybind11::arg("signal_ptrs"));
+
+    m.def("allocate_hip_fabric_buffer", &allocate_hip_fabric_buffer,
+          pybind11::arg("num_bytes"));
+    m.def("allocate_hip_fabric_signal_buffer", &allocate_hip_fabric_signal_buffer,
+          pybind11::arg("num_bytes"));
+    m.def("open_hip_fabric_handles", &open_hip_fabric_handles,
+          pybind11::arg("handles"), pybind11::arg("rank_idx"));
+    m.def("close_hip_fabric_handles", &close_hip_fabric_handles,
+          pybind11::arg("ptrs"));
 
 #if !defined(DG_MEGA_SKIP_LL) || !defined(DG_MEGA_SKIP_HT)
     // Single unified entry: auto-selects LL vs HT config by
