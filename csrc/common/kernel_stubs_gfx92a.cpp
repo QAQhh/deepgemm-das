@@ -20,6 +20,7 @@
 #include "kernel_registry_decls.h"
 
 #include "asm_m_grouped_w8a8_gemm_nt_contiguous.h"
+#include "asm_m_grouped_w16a16_gemm_nt_contiguous.h"
 #include "gemm.h"
 #include "m_grouped_gemm_nt_masked.h"
 #include "tf32_hc_pernorm_gemm.h"
@@ -138,6 +139,54 @@ torch::Tensor m_grouped_marlin_w8a8_gemm_nt_masked(
     (void)input; (void)b_qweight; (void)output; (void)a_scale;
     (void)b_scale; (void)masked_m; (void)expected_m_per_group; (void)mode;
     unsupported_unbuilt_op("m_grouped_marlin_w8a8_gemm_nt_masked");
+}
+
+// real definition: csrc/arch/gfx936_gfx938_shared/m_grouped_bf16_gemm_nt_masked.cu
+torch::Tensor m_grouped_bf16_gemm_nt_masked(
+    torch::Tensor input,
+    torch::Tensor b_qweight,
+    torch::Tensor output,
+    torch::Tensor masked_m,
+    int expected_m_per_group,
+    int mode) {
+    (void)input; (void)b_qweight; (void)output; (void)masked_m;
+    (void)expected_m_per_group; (void)mode;
+    unsupported_unbuilt_op("m_grouped_bf16_gemm_nt_masked");
+}
+
+// real definition: csrc/arch/gfx936_gfx938_shared/low_latency_grouped_gemm.cu
+torch::Tensor group_gemm_fp8_masked(
+    const torch::Tensor& matrix_a,
+    const torch::Tensor& matrix_b,
+    const torch::Tensor& matri_a_scale,
+    const torch::Tensor& matrixb_scale,
+    const torch::Tensor& actual_tokens,
+    torch::Tensor& matrix_c,
+    int64_t max_tokens,
+    int64_t experts,
+    int64_t cu_s,
+    bool block_wise,
+    bool b_overlap,
+    const c10::optional<torch::Tensor>& signal,
+    int64_t mode) {
+    (void)matrix_a; (void)matrix_b; (void)matri_a_scale; (void)matrixb_scale;
+    (void)actual_tokens; (void)matrix_c; (void)max_tokens; (void)experts;
+    (void)cu_s; (void)block_wise; (void)b_overlap; (void)signal; (void)mode;
+    unsupported_unbuilt_op("group_gemm_fp8_masked");
+}
+
+// real definition: csrc/arch/gfx936_gfx938_shared/asm_m_grouped_w16a16_gemm_nt_contiguous.cu
+torch::Tensor m_grouped_w16a16_gemm_nt_contiguous(
+    torch::Tensor input,
+    torch::Tensor b_qweight,
+    torch::Tensor output,
+    torch::Tensor a_scale,
+    torch::Tensor b_scale,
+    torch::Tensor m_indices,
+    int mode) {
+    (void)input; (void)b_qweight; (void)output; (void)a_scale;
+    (void)b_scale; (void)m_indices; (void)mode;
+    unsupported_unbuilt_op("m_grouped_w16a16_gemm_nt_contiguous");
 }
 
 // --- gemm.h
@@ -342,39 +391,46 @@ torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const torch::Tensor& q, const torc
 
 // --- kernel_registry_decls.h symbols without a gfx92a definition
 
-// real definition: csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32/dispatch.inc.cuh
-namespace m_grouped_int8_gemm_nt_masked_pair32 {
+// real definition: csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous/dispatch.inc.cuh
+namespace m_grouped_fp8_contiguous {
 
-torch::Tensor m_grouped_int8_gemm_nt_masked_pair32(torch::Tensor input,
-                                                torch::Tensor b_qweight,
-                                                torch::Tensor a_scale,
-                                                torch::Tensor b_scale,
-                                                torch::Tensor masked_m,
-                                                torch::Tensor output,
-                                                int64_t mode) {
-    (void)input; (void)b_qweight; (void)a_scale; (void)b_scale;
-    (void)masked_m; (void)output; (void)mode;
-    unsupported_unbuilt_op("m_grouped_int8_gemm_nt_masked_pair32");
-}
-
-}  // namespace m_grouped_int8_gemm_nt_masked_pair32
-
-// real definition: csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_contiguous_wasp_pair32/dispatch.inc.cuh
-namespace m_grouped_int8_gemm_nt_contiguous_wasp_pair32 {
-
-torch::Tensor m_grouped_int8_gemm_nt_contiguous_wasp_pair32(torch::Tensor input,
-                                                torch::Tensor b_qweight,
-                                                torch::Tensor output,
-                                                torch::Tensor a_scale,
-                                                torch::Tensor b_scale,
-                                                torch::Tensor m_indices,
-                                                int64_t mode) {
+torch::Tensor m_grouped_fp8_gemm_nt_contiguous(
+    torch::Tensor input,
+    torch::Tensor b_qweight,
+    torch::Tensor output,
+    torch::Tensor a_scale,
+    torch::Tensor b_scale,
+    torch::Tensor m_indices,
+    int64_t block_m,
+    int64_t block_n,
+    int64_t n_loop_num) {
     (void)input; (void)b_qweight; (void)output; (void)a_scale;
-    (void)b_scale; (void)m_indices; (void)mode;
-    unsupported_unbuilt_op("m_grouped_int8_gemm_nt_contiguous_wasp_pair32");
+    (void)b_scale; (void)m_indices; (void)block_m; (void)block_n; (void)n_loop_num;
+    unsupported_unbuilt_op("m_grouped_fp8_gemm_nt_contiguous");
 }
 
-}  // namespace m_grouped_int8_gemm_nt_contiguous_wasp_pair32
+}  // namespace m_grouped_fp8_contiguous
+
+// real definition: csrc/arch/gfx936_gfx938_shared/m_grouped_w8a8_gemm_nt_contiguous_gfx936.cu
+// (compiled into the gfx936 kernel library)
+namespace i8_contig_ll_v92 {
+
+torch::Tensor i8_contig_ll(
+    torch::Tensor input,
+    torch::Tensor b_qweight,
+    torch::Tensor output,
+    torch::Tensor a_scale,
+    torch::Tensor b_scale,
+    torch::Tensor m_indices,
+    int64_t block_m,
+    int64_t block_n,
+    int64_t n_loop_num) {
+    (void)input; (void)b_qweight; (void)output; (void)a_scale;
+    (void)b_scale; (void)m_indices; (void)block_m; (void)block_n; (void)n_loop_num;
+    unsupported_unbuilt_op("m_grouped_w8a8_gemm_nt_contiguous_gfx936");
+}
+
+}  // namespace i8_contig_ll_v92
 
 // real definition: csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous.cu
 namespace m_grouped_fp8_contig {

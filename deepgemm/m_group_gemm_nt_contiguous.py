@@ -214,15 +214,8 @@ def m_grouped_i8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     arch = _get_current_gfx_arch()
 
-    if arch == "gfx92a":
-        return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
+    return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
 
-    if arch == "gfx936":
-        return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
-        
-    if arch == "gfx938":
-        return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
-        # return _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(a, b, output, m_indices, config)
     raise RuntimeError(
         f"m_grouped_i8_gemm_nt_contiguous does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
@@ -342,6 +335,17 @@ def m_grouped_fp8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     input, a_scale = a
     b_qweight, b_scale = b
+
+    torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
+        input,
+        b_qweight,
+        output,
+        a_scale.contiguous(),
+        b_scale.contiguous(),
+        m_indices.contiguous(),
+        1000
+    )
+    return output
 
     arch = _get_current_gfx_arch()
     if arch == "gfx938":
