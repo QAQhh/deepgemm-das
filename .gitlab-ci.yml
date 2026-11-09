@@ -93,23 +93,28 @@ build:deepgemm-wheel:
     # Test the prospective merge result against target branch.
     - git config user.email "ci@local"
     - git config user.name "CI"
-    - git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
     - |
       if [ "${SKIP_WHEEL_BUILD:-0}" = "1" ]; then
+        bash ci_script/transfer_wheel.sh download-target
         merge_target="$(cat dist/ci-target-sha)"
+        git fetch origin "${merge_target}"
       else
-        merge_target="origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+        git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+        merge_target="$(git rev-parse FETCH_HEAD)"
       fi
       git merge "${merge_target}" --no-edit
       mkdir -p dist
       git rev-parse "${merge_target}" > dist/ci-target-sha
+      if [ "${SKIP_WHEEL_BUILD:-0}" != "1" ]; then
+        bash ci_script/transfer_wheel.sh upload-target
+      fi
     # Detach-avoidance: create a named branch so optest --test_dir can
     # identify the branch for its output directory.
     - git checkout -B _ci_mr
   script:
     - *build_wheel
+    - if [ "${SKIP_WHEEL_BUILD:-0}" = "1" ]; then bash ci_script/transfer_wheel.sh download; fi
     - if [ "${SKIP_WHEEL_BUILD:-0}" != "1" ]; then bash ci_script/transfer_wheel.sh upload; fi
-    - python -m pip install optest -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
     - python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
     - |
       optest_status=0
@@ -140,9 +145,6 @@ build:deepgemm-wheel:
   rules:
     - if: *merge_request_condition
       when: always
-  before_script:
-    - bash ci_script/transfer_wheel.sh download
-    - !reference ["build:deepgemm-wheel", before_script]
 
 test:deepgemm-bw:torch2.11:
   extends: .test-deepgemm-bw
@@ -190,7 +192,9 @@ publish:
       CIUpload REPAIR --dtk_version "${DTK_VERSION//./}" --torch_version "${TORCH_VERSION}"
       --git_commit ${COMMIT_ID} --outputdir output -f dist/*manylinux*.whl
     - test -f output/*.whl
-    - CIUpload NIGHTLY --devpi_url "${PYPI_URL}" --password "${devpi_nightly_password}" --dtk_version "${DTK_VERSION//./}" -f output/*.whl
+    - >-
+      CIUpload NIGHTLY --devpi_url "${PYPI_URL}" --password "${devpi_nightly_password}"
+      --dtk_version "${DTK_VERSION//./}" -f output/*.whl --record
   artifacts:
     name: "deepgemm-dtk${DTK_VERSION}-torch${TORCH_VERSION}-py${PY_VERSION}"
     paths:
