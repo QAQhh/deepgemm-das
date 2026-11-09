@@ -6,12 +6,11 @@
 
 | 文件 | 作用 |
 |---|---|
-| `csrc/common/deepgemm_ops.cpp` | 主库：pybind 绑定（`deepgemm.op.xxx`），**全量无条件绑定**，无 stub、无 arch 宏 |
-| `csrc/common/000_deep_gemm_torch_library_root.cu` | 主库：唯一的 `TORCH_LIBRARY(deep_gemm)`，注册全部 torch schema（`m.def`）+ impl（`m.impl`） |
+| `csrc/common/deepgemm_ops.cpp` | 主库：唯一的注册入口，全部算子通过 pybind 绑定为 `deepgemm.op.xxx`，**全量无条件绑定**，无 stub、无 arch 宏 |
 | `csrc/include/deepgemm_ops.hpp` | pybind 宏组（`*_PYBIND`），供 deepgemm_ops.cpp 使用 |
-| `csrc/include/kernel_registry_decls.h` | 算子申明文件，用于torch shcema注册 |
+| `csrc/include/kernel_registry_decls.h` | 跨库算子函数声明，供主库 pybind 绑定与 kernel 库 stub 共用（签名必须与定义逐字一致） |
 | `csrc/include/m_grouped_gemm_nt_masked.h` 等 | 各算子族的 `deepgemm::` 函数声明 |
-| `csrc/arch/<arch>/...` | kernel 库：真实实现（host 入口 + HIP kernel），**禁止出现 TORCH_LIBRARY_FRAGMENT** |
+| `csrc/arch/<arch>/...` | kernel 库：真实实现（host 入口 + HIP kernel），**禁止出现 TORCH_LIBRARY / TORCH_LIBRARY_FRAGMENT**（注册只在主库 pybind） |
 | `csrc/common/kernel_stubs_<arch>.cpp` | kernel 库：该架构**没有实现**的算子的占位定义（调用时 TORCH_CHECK 报错）；每个 kernel 库靠它凑齐全量符号集 |
 | `csrc/common/kernel_module_main.cpp` | kernel 库：空的 `PYBIND11_MODULE`，仅为打包成 Python extension |
 | `setup.py` | 拆分主库/kernel 库源码清单、per-source `--offload-arch`、按 extension 切换 arch 映射 |
@@ -26,16 +25,12 @@
 ② 声明            已有头文件就用现有头；否则加进 kernel_registry_decls.h
                   （签名与定义逐字一致，返回类型/const/引用都不能差）
 
-③ torch schema    000_deep_gemm_torch_library_root.cu 里：
-                  m.def("op_name(...) -> 返回类型");
-                  m.impl("op_name", torch::kCUDA, &命名空间::函数);
-
-④ pybind          deepgemm_ops.cpp 的 PYBIND11_MODULE 里（通常经 deepgemm_ops.hpp 宏组）：
+③ pybind          deepgemm_ops.cpp 的 PYBIND11_MODULE 里（通常经 deepgemm_ops.hpp 宏组）：
                   m.def("op_name", &deepgemm::函数, ...);
 
-⑤ Python 封装     deepgemm/ 下对应模块封装入口函数，__init__.py 导出
+④ Python 封装     deepgemm/ 下对应模块封装入口函数，__init__.py 导出
 
-⑥ 构建            setup.py：新源文件加入 SOURCE_GROUPS 对应 arch 组
+⑤ 构建            setup.py：新源文件加入 SOURCE_GROUPS 对应 arch 组
                   （common 下的新 .cpp 需归类，否则 _validate_source_groups 报错）
 ```
 
@@ -59,6 +54,5 @@ import deepgemm
 | 现象 | 原因 |
 |---|---|
 | 链接报 multiple definition | arch 源文件里残留函数定义 + stub 重复定义，或同名文件进了同一库 |
-| 运行时 schema already registered | arch 源码里写了 `TORCH_LIBRARY_FRAGMENT`（应只在 root TU 注册） |
 | import op 报 undefined symbol | kernel 库缺符号：新算子漏加 stub，或签名与定义不一致导致 mangled name 不匹配 |
 | setup.py 报 unclassified source | `csrc/common/` 下新文件未归入任何 `SOURCE_GROUPS` 组 |

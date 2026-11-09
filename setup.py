@@ -18,7 +18,6 @@ hipify_python.HIPIFY_HEADER_FILE = ""
 dtk_version = get_dtk_version(ROCM_HOME)
 COMMON_SOURCES = [
     './csrc/common/deepgemm_ops.cpp',
-    './csrc/common/000_deep_gemm_torch_library_root.cu',
     './csrc/common/mega_mhc_dispatch.cu',
 ]
 
@@ -383,10 +382,10 @@ def _build_op_sources_and_archs(
 ) -> Dict[str, object]:
     """Partition sources into the main library and per-arch kernel libraries.
 
-    The main library (deepgemm.op) contains only the pybind bindings and the
-    central torch-library registry; it keeps every kernel symbol UNDEFINED so
-    that they resolve at load time against the per-arch kernel library that
-    deepgemm/__init__.py dlopen's with RTLD_GLOBAL before importing .op.
+    The main library (deepgemm.op) contains only the pybind bindings; it keeps
+    every kernel symbol UNDEFINED so that they resolve at load time against the
+    per-arch kernel library that deepgemm/__init__.py dlopen's with
+    RTLD_GLOBAL before importing .op.
     """
     global _SOURCE_ARCHS_BY_PATH, _SOURCE_GROUP_BY_PATH
     _validate_source_groups(build_only_w8a16, build_only_w4a8_masked)
@@ -479,7 +478,6 @@ def _build_op_sources_and_archs(
 
     main_sources = [
         './csrc/common/deepgemm_ops.cpp',
-        './csrc/common/000_deep_gemm_torch_library_root.cu',
         './csrc/common/mega_mhc_dispatch.cu',
     ]
     return {'main': main_sources, 'kernels': kernel_libs}
@@ -990,9 +988,9 @@ def get_extensions():
     if torch_version_over110():
         extra_compile_args['nvcc'].append('-DTORCH_VERSION_OVER_110')
 
-    # Main library: pybind + central torch-library registry only. Every
-    # kernel symbol stays undefined here and resolves against the per-arch
-    # kernel library at import time (see deepgemm/__init__.py).
+    # Main library: pybind bindings only. Every kernel symbol stays undefined
+    # here and resolves against the per-arch kernel library at import time
+    # (see deepgemm/__init__.py).
     ext_ops = extension(
         name="deepgemm.op",
         sources=main_sources,

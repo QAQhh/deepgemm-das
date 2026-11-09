@@ -1,4 +1,4 @@
-// Low-latency grouped FP8 masked GEMM — fragment of ``deep_gemm`` (see 000_deep_gemm_torch_library_root.cu).
+// Low-latency grouped FP8 masked GEMM — fragment of ``deep_gemm`` (registered in csrc/common/deepgemm_ops.cpp).
 #include "m_grouped_gemm_nt_masked.h"
 
 namespace deepgemm{

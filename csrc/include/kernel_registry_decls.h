@@ -2,10 +2,10 @@
 // Cross-library kernel symbol declarations for the split build
 // (1 main library + per-arch kernel libraries gfx92a / gfx936 / gfx938).
 //
-// The main library references every op symbol (torch op registration /
-// pybind bindings) but contains no kernel definitions. Each per-arch kernel
-// library must export the full symbol set; symbols whose real definition
-// lives in another arch's source group are provided as stubs by
+// The main library references every op symbol (pybind bindings in
+// csrc/common/deepgemm_ops.cpp) but contains no kernel definitions. Each
+// per-arch kernel library must export the full symbol set; symbols whose real
+// definition lives in another arch's source group are provided as stubs by
 // csrc/common/kernel_stubs_<arch>.cpp. All signatures here are copied
 // verbatim from the real definition sites so the C++ mangled names match
 // across shared objects (resolved via dlopen(RTLD_GLOBAL)).

@@ -161,7 +161,7 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(
             block_n=block_n,
             n_loop_num=n_loop_num,
         )
-    torch.ops.deep_gemm.m_grouped_i8_gemm_nt_contiguous(
+    op.m_grouped_i8_gemm_nt_contiguous(
         input,
         b_qweight,
         output,
@@ -191,7 +191,7 @@ def m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
     else:
         mode = 1000
 
-    torch.ops.deep_gemm.m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
+    op.m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
         input,
         b_qweight,
         output,
@@ -293,7 +293,7 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(
         )
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
-    torch.ops.deep_gemm.m_grouped_w8a8_gemm_nt_contiguous_gfx936(
+    op.m_grouped_w8a8_gemm_nt_contiguous_gfx936(
         input,
         b_qweight,
         output,
@@ -336,7 +336,7 @@ def m_grouped_fp8_gemm_nt_contiguous(
     input, a_scale = a
     b_qweight, b_scale = b
 
-    torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
+    op.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
         input,
         b_qweight,
         output,
@@ -349,7 +349,7 @@ def m_grouped_fp8_gemm_nt_contiguous(
 
     arch = _get_current_gfx_arch()
     if arch == "gfx938":
-        torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
+        op.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
             input,
             b_qweight,
             output,
@@ -372,7 +372,7 @@ def m_grouped_fp8_gemm_nt_contiguous(
             block_m = int(config.get("BLOCK_M", config.get("MODE", 128)))
             block_n = int(config.get("BLOCK_N", 256))
             n_loop_num = int(config.get("N_LOOP_NUM", 4))
-        torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+        op.m_grouped_fp8_gemm_nt_contiguous(
             input,
             b_qweight,
             output,
@@ -449,7 +449,7 @@ def m_grouped_wfp4a16_gemm_nt_contiguous(
             block_n=128,
             n_loop_num=1,
         )
-    torch.ops.deep_gemm.m_grouped_wfp4a16_gemm_nt_contiguous(
+    op.m_grouped_wfp4a16_gemm_nt_contiguous(
         a,
         matrix_b,
         output,

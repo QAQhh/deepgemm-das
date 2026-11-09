@@ -248,7 +248,7 @@ def m_grouped_int8_gemm_nt_masked_pair32(
 
     expected_m_per_group = int(expected_m_per_group)
 
-    torch.ops.deep_gemm.m_grouped_int8_gemm_nt_masked_pair32(
+    op.m_grouped_int8_gemm_nt_masked_pair32(
         matrix_a,
         matrix_b,
         a_scale,
@@ -309,7 +309,7 @@ def m_grouped_fp8_gemm_nt_masked_pair32(
             expected_m_per_group, d.shape[2], matrix_a.shape[2], matrix_a.shape[0], "hipc_pair32"
         )
 
-    return torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_masked_pair32(
+    return op.m_grouped_fp8_gemm_nt_masked_pair32(
         matrix_a,
         matrix_b,
         a_scale,
