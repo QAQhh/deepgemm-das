@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace m_grouped_int8_gemm_nt_masked_pair32_bm64_bn256_bk128 {
+namespace gfx936_gfx938_shared::m_grouped_int8_gemm_nt_masked_pair32_bm64_bn256_bk128 {
 
 using bf16 = __hip_bfloat16;
 using int8x8 = __attribute__((__vector_size__(8 * sizeof(int8_t)))) int8_t;

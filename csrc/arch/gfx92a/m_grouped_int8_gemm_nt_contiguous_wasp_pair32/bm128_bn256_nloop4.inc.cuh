@@ -14,7 +14,7 @@
 
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 
-namespace m_grouped_int8_gemm_nt_contiguous_wasp_pair32_bm128_bn256_nloop4{
+namespace gfx92a::m_grouped_int8_gemm_nt_contiguous_wasp_pair32_bm128_bn256_nloop4{
 
 using bhalf_t   = __hip_bfloat16;
 

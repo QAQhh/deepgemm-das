@@ -4,7 +4,7 @@
 #include "bm128_bn256_bk128.inc.cuh"
 #include "bm256_bn256_bk128.inc.cuh"
 
-namespace m_grouped_int8_gemm_nt_masked_pair32 {
+namespace gfx92a::m_grouped_int8_gemm_nt_masked_pair32 {
 
 torch::Tensor m_grouped_int8_gemm_nt_masked_pair32(torch::Tensor input,
                                                 torch::Tensor b_qweight,

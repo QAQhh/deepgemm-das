@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: MIT
+#include "arch_dispatch.h"
+
 #include "paged_mqa_logits/dispatch.h"
 
 #include "paged_mqa_logits/opus/paged_mqa_logits.h"
@@ -259,17 +261,26 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                          out, clean_logits, implementation, kernel_id, gfx936, backend);
     }
     if (backend == Backend::opus) {
+#if DEEPGEMM_HAS_GFX93X
         return opus::paged_mqa_logits(q, fused_kv_cache, weights, context_lens, block_table,
                                        out, max_model_len, kernel_id, clean_logits);
+#else
+        ::deepgemm::arch::unsupported("paged_mqa_logits");
+#endif
     }
 
     // gfx936 has no native FP8 MMAC. Match the upstream native public wrapper's
     // FP8-Q to BF16 conversion; gfx938 keeps FP8 Q for its native FP8 MMAC path.
     const torch::Tensor compute_q = gfx936 && fp8_q && fp8_cache ? q.to(at::kBFloat16) : q;
     const bool small_block = page_size < 16;
+#if DEEPGEMM_HAS_GFX93X
     torch::Tensor result = paged_mqa_logits_native(
         compute_q, fused_kv_cache, weights, context_lens, block_table,
         static_cast<int>(max_model_len), clean_logits, small_block ? std::nullopt : out);
+#else
+    torch::Tensor result;
+    ::deepgemm::arch::unsupported("paged_mqa_logits");
+#endif
     if (out && small_block) {
         // The upstream small-block kernel writes into padded storage. Preserve
         // an exact-width supplied output without changing its boundary stores.
@@ -313,6 +324,7 @@ std::vector<torch::Tensor> sparse_mqa_logits(
         persistent_ctas = 128;
     }
     std::vector<torch::Tensor> result;
+#if DEEPGEMM_HAS_GFX93X
     if (legacy) {
         result = page_mqa_logits_sparse_mask_native(compute_q, cache, weights, context_lens, block_table,
                                                     max_model_len, clean_logits, num_warps, persistent_ctas);
@@ -325,6 +337,9 @@ std::vector<torch::Tensor> sparse_mqa_logits(
             compute_q, cache, weights, context_lens, block_table, max_model_len,
             clean_logits, num_warps, persistent_ctas, group_size);
     }
+#else
+    ::deepgemm::arch::unsupported("page_mqa_logits_sparse_mask");
+#endif
     const char* debug = std::getenv("DEEPGEMM_PAGED_MQA_LOGITS_DEBUG");
     if (debug && std::strcmp(debug, "1") == 0) {
         print_debug_info(q, cache, weights, context_lens, block_table, max_model_len,
@@ -377,9 +392,13 @@ get_paged_mqa_logits_fp4_metadata(const torch::Tensor& lens, int64_t block, std:
     TORCH_CHECK(!num_sms || *num_sms == device.compute_units, "num_sms must equal physical CU count when supplied");
     const int ctas = device.compute_units * 8;
     auto meta = torch::empty({ctas + 1, 2}, lens.options());
+#if DEEPGEMM_HAS_GFX93X
     launch_paged_mqa_fp4_metadata(
         lens.data_ptr<int>(), meta.data_ptr<int>(), rows, n, ctas, at::hip::getCurrentHIPStream());
     TORCH_CHECK(hipGetLastError() == hipSuccess, "paged FP4 metadata launch failed");
+#else
+    ::deepgemm::arch::unsupported("get_paged_mqa_logits_fp4_metadata");
+#endif
     return meta;
 }
 

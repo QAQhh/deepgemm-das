@@ -7,6 +7,10 @@
 #include <hip/hip_runtime.h>
 #include <torch/extension.h>
 
+#include <hip/hip_bf16.h>
+#include <type_traits>
+
+namespace gfx92a {
 #include "moe_marlin/w8a16_linear_kernels.h"
 
 #ifndef DEEPGEMM_KERNEL_LAUNCH_CHECK
@@ -386,3 +390,5 @@ torch::Tensor w8a16_dequant_weight_bf16(
 }
 
 } // namespace deepgemm
+
+}  // namespace gfx92a

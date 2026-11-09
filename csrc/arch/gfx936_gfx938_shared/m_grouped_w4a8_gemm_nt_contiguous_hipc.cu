@@ -11,6 +11,8 @@
 #include "m_grouped_w4a8_gemm_nt_contiguous.h"
 #include "hipc_w4a8/w4a8_intrinsics.h"
 #include "m_grouped_w4a8_gemm_nt_contiguous_wasp/bm128_bn512_bk64.inc.cuh"
+
+namespace gfx936_gfx938_shared {
 #define DEBUG 0
 
 using half_t = __half;
@@ -921,3 +923,5 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc(
 }
 
 }
+
+}  // namespace gfx936_gfx938_shared

@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: MIT
+#include "arch_dispatch.h"
+
 #include "paged_mqa_logits/paged_sparse_mqa.h"
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
@@ -67,9 +69,13 @@ static torch::Tensor make_paged_sparse_mqa_plan(const PagedSparseMqaMapping& map
     auto metadata = torch::empty({(int64_t(mapping.rows) * (mapping.capacity + 1 + chunks) + 4) * 8},
                                  lens.options().dtype(at::kByte));
     if (mapping.rows) {
+#if DEEPGEMM_HAS_GFX93X
         launch_paged_sparse_mqa_metadata(mapping, reinterpret_cast<int64_t*>(metadata.data_ptr()),
                                          at::hip::getCurrentHIPStream());
         TORCH_CHECK(hipGetLastError() == hipSuccess, "paged sparse metadata launch failed");
+#else
+        ::deepgemm::arch::unsupported("get_paged_sparse_mqa_logits_metadata");
+#endif
     }
     return metadata;
 }
@@ -203,7 +209,11 @@ torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const torch::Tensor& q, const torc
         TORCH_CHECK(false, "native FP8 requires a gfx938 build");
 #endif
     } else {
+#if DEEPGEMM_HAS_GFX93X
         launch_paged_sparse_mqa_bf16(args, fp4, q.get_device(), stream);
+#else
+        ::deepgemm::arch::unsupported("fp8_fp4_paged_sparse_mqa_logits");
+#endif
     }
     TORCH_CHECK(hipGetLastError() == hipSuccess, "paged sparse scorer launch failed");
     return out;

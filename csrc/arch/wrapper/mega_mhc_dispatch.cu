@@ -3,6 +3,8 @@
 // csrc/arch/gfx936_gfx938_shared/mega_mhc.cuh，由各架构 kernel 库导出
 // mega_mhc_launch / mega_mhc_pack_fn。
 
+#include "arch_dispatch.h"
+
 #include "mega_mhc.h"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -297,7 +299,11 @@ void mega_mhc(const torch::Tensor& x,
   args.stream = at::cuda::getCurrentCUDAStream(x.get_device()).stream();
 
   // ---- 发射（实现由当前加载的 kernel 库提供）--------------------------------
+#if DEEPGEMM_HAS_GFX93X
   mega_mhc_launch(args);
+#else
+  ::deepgemm::arch::unsupported("mega_mhc");
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -323,7 +329,11 @@ torch::Tensor mega_mhc_prepare_fn(const torch::Tensor& fn) {
   args.fn_half = fn_half;
   args.pack_fn = 1;
   args.stream = at::cuda::getCurrentCUDAStream(fn.get_device()).stream();
+#if DEEPGEMM_HAS_GFX93X
   mega_mhc_pack_fn(args);
+#else
+  ::deepgemm::arch::unsupported("mega_mhc_prepare_fn");
+#endif
   return packed;
 }
 
