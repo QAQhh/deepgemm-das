@@ -105,7 +105,8 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kNumRanks = 0,
           bool kUseRingBuffer = false,
           uint32_t kL1BlockNTile = 0,
-          uint32_t kNumMathWarpsL2Arg = 0>
+          uint32_t kNumMathWarpsL2Arg = 0,
+          uint32_t kHTGroupSizeArg = 0>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, 1)
 void mega_moe_fp8_kernel_unified(
     hip_bfloat16* y,
@@ -224,7 +225,19 @@ void mega_moe_fp8_kernel_unified(
     // warps in L1 and the proven 8 + 4 mirror warps in L2).
     constexpr uint32_t kNumMathWarpsL2 =
         (kNumMathWarpsL2Arg != 0) ? kNumMathWarpsL2Arg : kNumMathWarps;
-    constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / kL1BlockN;
+    // L1 n-blocks are ceil'd so a 768-wide L1 pass can cover a 2*ih that it
+    // does not divide (hy4: 4096 = 5x768 + 256).  The trailing block is
+    // kL1TailN columns wide and runs on 8 math warps; kL1HasTail == false
+    // keeps the old exact tiling (kNumL1BlockNs == L1_SHAPE_N / kL1BlockN and
+    // kL1TailN == kL1BlockN).
+    constexpr uint32_t kNumL1BlockNs = (L1_SHAPE_N + kL1BlockN - 1) / kL1BlockN;
+    constexpr uint32_t kL1TailN = L1_SHAPE_N - (kNumL1BlockNs - 1) * kL1BlockN;
+    constexpr bool kL1HasTail = (kL1TailN != kL1BlockN);
+    // Column tile index the epilogue uses for the tail block: it makes both
+    // n_block_start (= kL1TailTileN * kL1TailN) and out_base
+    // (= kL1TailTileN * kL1TailN / 2) land on the trailing columns.
+    constexpr uint32_t kL1TailTileN =
+        kL1HasTail ? ((kNumL1BlockNs - 1) * kL1BlockN / kL1TailN) : 0;
     // L2 n-blocks are ceil'd: a 768-wide L2 tile does not divide 5120
     // (6 x 768 + 512), so the last tile is shifted back to
     // L2_SHAPE_N - BLOCK_N and overlaps its predecessor.  Both tiles then
@@ -237,19 +250,25 @@ void mega_moe_fp8_kernel_unified(
 
     // L2-W12X (BN768 + 12 math warps): exact coverage instead of the overlap
     // above.  Wide tiles ((n_blk < kNumL2WideTiles) x 768 cols) run all 12
-    // warps; the single tail tile (kL2TailN cols) keeps the BN512 / 8 math +
-    // 4 mirror layout.  Nothing is computed twice, and the scatter keeps the
-    // 512-column segment shape it had before.
+    // warps.  If L2_SHAPE_N leaves a half-width remainder the last tile keeps
+    // the BN512 / 8 math + 4 mirror layout (V4.1: 5120 = 6x768 + 512 -> six
+    // wide tiles plus one 512-wide tail).  When it divides exactly there is no
+    // tail at all (hy4 / minimax-m3.1: 6144 = 8x768) and kL2HasTail drops the
+    // second GEMM/scatter body at compile time, so that shape carries a single
+    // 12-wave body -- no duplicated live ranges to spill.
+    // Same shape test as megamoe/patches/minimax_m31_support_20261104.patch.
     constexpr uint32_t kL2WideN = 768;
     constexpr bool kUseL2W12X =
         (BLOCK_N == kL2WideN) && (BLOCK_M == 128) && (BLOCK_K == 64) &&
         (kNumMathWarpsL2 == 12) && (kNumTotalWarps == 12) &&
-        (kL2TailOverlap == 256);
+        (kL2TailOverlap == 0 ? (L2_SHAPE_N % kL2WideN == 0)
+                             : (kL2TailOverlap == 256));
     constexpr uint32_t kNumL2WideTiles = kUseL2W12X ? (L2_SHAPE_N / kL2WideN) : 0;
     constexpr uint32_t kL2TailN =
-        L2_SHAPE_N - kNumL2WideTiles * kL2WideN;  // 512 under L2-W12X
-    static_assert(!kUseL2W12X || kL2TailN == 512,
-                  "L2-W12X keeps exactly one 512-wide tail tile");
+        L2_SHAPE_N - kNumL2WideTiles * kL2WideN;  // 512 (V4.1) or 0 (exact)
+    constexpr bool kL2HasTail = kUseL2W12X && (kL2TailN != 0);
+    static_assert(!kUseL2W12X || kL2TailN == 0 || kL2TailN == 512,
+                  "L2-W12X allows no tail tile or exactly one 512-wide tail");
 
     // Fused L1 (BM=128/BK=64): the L1 GEMM epilogue performs SwiGLU +
     // group-wise quantization and writes l2_token/l2_sf directly --no
@@ -269,7 +288,19 @@ void mega_moe_fp8_kernel_unified(
     // HT group-quant granularity equals one fused-GEMM call's output width:
     // every L1 call produces exactly one scale group, and the L2 groupwise
     // GEMM consumes the same granularity.
-    constexpr uint32_t kHTGroupSize = kL1BlockN / 2;
+    // Group-quant granularity: one fused L1 call's SwiGLU output width by
+    // default.  Overridable because a 768-wide L1 tile yields 384 channels,
+    // which does not divide ih = 2048 (hy4) -- there the caller pins 128 and
+    // a single tile emits several groups (kGS/kWarpsPerGroup in the epilogue,
+    // 768/2 = 3 x 128; the 256-wide tail emits one).
+    constexpr uint32_t kHTGroupSize =
+        (kHTGroupSizeArg != 0) ? kHTGroupSizeArg : (kL1BlockN / 2);
+    // The L2 boundary-ratio table overlays smem_silu_result
+    // (kIntermediateHidden floats); with kHTGroupSize = 128 this is exactly
+    // BLOCK_M * ih/128 == ih for BM128, i.e. full -- guard the equality.
+    static_assert(kLLGemm || (BLOCK_M > 128) ||
+                  (BLOCK_M * (L2_SHAPE_K / kHTGroupSize) <= kIntermediateHidden),
+                  "L2 boundary-ratio table must fit the silu_result SMEM region");
     constexpr uint32_t kL2Groups = L2_SHAPE_K / kHTGroupSize;
     static_assert(kL1BlockN % (kNumMathWarps * 16) == 0,
                   "L1 tile width must divide evenly by the L1 math-warp count * 16");
@@ -279,7 +310,10 @@ void mega_moe_fp8_kernel_unified(
     // Divisibility invariants: every tile/group count below is computed with
     // integer division and silently truncates if the shape does not tile
     // evenly -- fail at compile time instead.
-    static_assert(L1_SHAPE_N % kL1BlockN == 0, "2*intermediate_hidden must divide evenly by the L1 tile width");
+    static_assert(!kL1HasTail || (kL1BlockN > kL1TailN),
+                  "L1 tail must be narrower than the main tile");
+    static_assert(!kL1HasTail || (kL1TailN % (8 * 16) == 0),
+                  "L1 tail width must tile 8 math warps x 16 columns");
     static_assert(L2_SHAPE_N >= BLOCK_N, "hidden must be at least one L2 tile wide");
     static_assert(kL2TailOverlap < BLOCK_N, "L2 tail overlap must stay below one tile");
     static_assert(L1_SHAPE_K % BLOCK_K == 0, "hidden must divide evenly by BLOCK_K");
@@ -1107,7 +1141,16 @@ void mega_moe_fp8_kernel_unified(
                 }
 #endif
 
-                if (epilogue_warp_idx < kNumMathWarps) {
+                // L1 tile role: the trailing block (only when 2*ih does not
+                // divide by the L1 tile width) is kL1TailN wide and runs on 8
+                // math warps, the other kNumMathWarps-8 warps mirror its
+                // s_barriers.  Both variants carry the same barrier count
+                // (kL1GemmStageBars + kEpiRounds + kAmaxOnALds, where
+                // kAmaxOnALds is true for both via kAStagesHT == 4), so the
+                // mirror loop below stays untouched.
+                const bool l1_tail = kL1HasTail && (n_blk == kNumL1BlockNs - 1);
+                const uint32_t l1_math_warps = l1_tail ? 8u : kNumMathWarps;
+                if (epilogue_warp_idx < l1_math_warps) {
                     constexpr int kL1Groups = kIntermediateHidden / kHTGroupSize;
                     if constexpr (BLOCK_M == 256) {
                         // Dedicated BM256 path: 8 math warps, each covering
@@ -1145,20 +1188,65 @@ void mega_moe_fp8_kernel_unified(
                             activation_clamp, fast_math);
                     } else {
                         // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
-                        gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
-                                 BLOCK_M, kL1BlockN, BLOCK_K,
-                                 kNumMathWarps, kIsInt8, true, kAStagesHT>(
-                            matrixA, l1_weights, expert_b_base_l1,
-                            matrixA_scale, matrixB_scale,
-                            0, n_blk, valid_m,
-                            scheduler.get_num_tokens(expert_idx),
-                            math_warp_offset,
-                            slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
-                            slices.l2_sf_buffer.get_data_buffer<float>(0),
-                            m_idx, kL1Groups, kIntermediateHidden,
-                            smem_math_amax, a_lds_ht,
-                            &smem_bar_count, &smem_bar_sense,
-                            activation_clamp, fast_math);
+                        if constexpr (kL1HasTail) {
+                            if (l1_tail) {
+                                // Trailing kL1TailN-wide block, 8 math warps.
+                                // kL1TailTileN keeps both the B column offset
+                                // (tile_n * kL1TailN) and the epilogue's
+                                // out_base on the trailing columns.
+                                gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                         BLOCK_M, kL1TailN, BLOCK_K,
+                                         8, kIsInt8, true, kAStagesHT, kHTGroupSize>(
+                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA_scale, matrixB_scale,
+                                    0, kL1TailTileN, valid_m,
+                                    scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset,
+                                    slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                    slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                    m_idx, kL1Groups, kIntermediateHidden,
+                                    smem_math_amax, a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense,
+                                    activation_clamp, fast_math);
+                            } else {
+                                gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                         BLOCK_M, kL1BlockN, BLOCK_K,
+                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize>(
+                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA_scale, matrixB_scale,
+                                    0, n_blk, valid_m,
+                                    scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset,
+                                    slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                    slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                    m_idx, kL1Groups, kIntermediateHidden,
+                                    smem_math_amax, a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense,
+                                    activation_clamp, fast_math);
+                            }
+                        } else {
+                            // No L1 tail (kL1HasTail == false, the production
+                            // shape): instantiate the exact pre-L1W12
+                            // specialization -- omitting kGroupSizeArg keeps
+                            // the same template arguments the baseline used
+                            // before the 12-wave work, so its codegen is not
+                            // perturbed by an extra parameter (kGS then falls
+                            // back to BLOCK_N/2 == kHTGroupSize anyway).
+                            gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                     BLOCK_M, kL1BlockN, BLOCK_K,
+                                     kNumMathWarps, kIsInt8, true, kAStagesHT>(
+                                matrixA, l1_weights, expert_b_base_l1,
+                                matrixA_scale, matrixB_scale,
+                                0, n_blk, valid_m,
+                                scheduler.get_num_tokens(expert_idx),
+                                math_warp_offset,
+                                slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                m_idx, kL1Groups, kIntermediateHidden,
+                                smem_math_amax, a_lds_ht,
+                                &smem_bar_count, &smem_bar_sense,
+                                activation_clamp, fast_math);
+                        }
                     }
 #ifdef DG_MEGA_W12P_DBG
                     // Compare the L1 intermediate between the baseline and
@@ -1570,7 +1658,7 @@ void mega_moe_fp8_kernel_unified(
                     } else if constexpr (kUseL2W12X) {
                         // L2-W12X: 768-wide tiles with 12 math warps, plus the
                         // single 512-wide tail tile on the proven 8-warp layout.
-                        if (l2_wide_tile) {
+                        if (l2_wide_tile || !kL2HasTail) {
                             gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                      kHTGroupSize, BLOCK_M, kL2WideN, BLOCK_K,
                                      12, kIsInt8, true, kAStagesHT>(
@@ -1584,7 +1672,7 @@ void mega_moe_fp8_kernel_unified(
                                 a_lds_ht,
                                 &smem_bar_count, &smem_bar_sense,
                                 static_cast<int32_t>(n_col_base));
-                        } else {
+                        } else if constexpr (kL2HasTail) {
                             gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                      kHTGroupSize, BLOCK_M, kL2TailN, BLOCK_K,
                                      8, kIsInt8, true, kAStagesHT>(
@@ -1661,7 +1749,7 @@ void mega_moe_fp8_kernel_unified(
                 // burst BN512 had (no 96-lane flat grid, no divide by 96).
                 // Every other tile keeps the single full-width segment.
                 if constexpr (kUseL2W12X) {
-                    if (l2_wide_tile) {
+                    if (l2_wide_tile || !kL2HasTail) {
                         // Flat chunk grid over the 768-wide tile (96
                         // chunks/row).  Measured better than the two-segment
                         // split: one remote transaction per (row, chunk) and
@@ -1672,13 +1760,16 @@ void mega_moe_fp8_kernel_unified(
                                         kL2ScatterSrcStride,
                                         n_col_base, n_col_base,
                                         epilogue_warp_idx, kNumTotalWarps);
-                    } else {
+                    }
+                    if constexpr (kL2HasTail) {
                         // The narrow tail tile is kL2TailN columns wide.
-                        l2_scatter_rows(std::integral_constant<uint32_t, kL2TailN / 8>{},
-                                        l2_output, m_idx, valid_m,
-                                        kL2ScatterSrcStride,
-                                        n_col_base, n_col_base,
-                                        epilogue_warp_idx, kNumTotalWarps);
+                        if (!l2_wide_tile) {
+                            l2_scatter_rows(std::integral_constant<uint32_t, kL2TailN / 8>{},
+                                            l2_output, m_idx, valid_m,
+                                            kL2ScatterSrcStride,
+                                            n_col_base, n_col_base,
+                                            epilogue_warp_idx, kNumTotalWarps);
+                        }
                     }
                 } else {
                     l2_scatter_rows(std::integral_constant<uint32_t, BLOCK_N / 8>{},

@@ -778,7 +778,8 @@ __device__ void gemm_ht_tile_bm128_bk64(
 template <int32_t N, int K,
           int BLOCK_M = 128, int BLOCK_N = 256, int BLOCK_K = 64,
           int NUM_WARPS = 8, bool kIsInt8 = false,
-          bool kAllWaveBarrier = false, int kAStagesArg = 3>
+          bool kAllWaveBarrier = false, int kAStagesArg = 3,
+          int kGroupSizeArg = 0>
 __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -824,7 +825,12 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     static_assert(kK64Loops == 1, "BK64 expects 1 K64 loop");
     static_assert(NUM_WARPS * kNFragments * 8 == BLOCK_N / 2,
                   "warps must exactly cover the SwiGLU output width");
-    constexpr int kGS = BLOCK_N / 2;  // one group per call's output width
+    // Group size = SwiGLU output width covered by one amax/scale.  Defaults to
+    // one group per call (BLOCK_N/2).  A caller may pass a smaller value so a
+    // single tile emits several groups -- required when the L1 tile is 768
+    // wide but `intermediate_hidden` only admits a 128-channel group
+    // (hy4: 2048 % 384 != 0, so the 12-wave tile must write 3 groups of 128).
+    constexpr int kGS = (kGroupSizeArg != 0) ? kGroupSizeArg : (BLOCK_N / 2);
 
     // Stage barrier for the 3-stage pipeline.  s_barrier only waits for
     // wave arrival -- it does NOT drain the wait counters -- so the
@@ -1099,7 +1105,19 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     constexpr int kWarpsPerGroup = kGS / kOutPerWarp;  // == NUM_WARPS
     const int out_base = tile_n * (BLOCK_N / 2);
     const int group_warp_base = (warp_id / kWarpsPerGroup) * kWarpsPerGroup;
-    const int group_idx = out_base / kGS;  // == tile_n
+    // One group per kWarpsPerGroup warps: when kGS == BLOCK_N/2 that is every
+    // warp and group_idx == tile_n; a smaller kGS makes the tile emit several
+    // groups (hy4 L1 12-wave: 768-wide tile -> 3 groups of 128).
+    // The single-group form keeps the exact pre-L1W12 expression so the
+    // production epilogue generates identical code (no extra
+    // warp_id/kWarpsPerGroup divide, which the compiler cannot fold because it
+    // does not know warp_id < NUM_WARPS).
+    int group_idx;
+    if constexpr (kWarpsPerGroup == static_cast<int>(NUM_WARPS)) {
+        group_idx = out_base / kGS;
+    } else {
+        group_idx = out_base / kGS + warp_id / kWarpsPerGroup;
+    }
 
     // Out-col base of this lane within its warp: lg0->0, lg1->4, lg2/3 mirror
     // lg0/lg1 (they recompute the same SwiGLU values for the other half).
