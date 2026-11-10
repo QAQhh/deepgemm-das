@@ -78,7 +78,7 @@ from .gemm import (
 )
 if hasattr(op, "einsum") and hasattr(op, "fp8_einsum"):
     from .op import einsum, fp8_einsum
-from .tf32_hc_pernorm_gemm import tf32_hc_pernorm_gemm
+from .tf32_hc_prenorm_gemm import tf32_hc_prenorm_gemm
 if os.environ.get("DEEPGEMM_BUILD_ONLY_W8A16") == "1" or not hasattr(op, "fp8_einsum"):
     from .w8a16_linear import (
         clear_w8a16_dequant_cache,
@@ -141,7 +141,7 @@ else:
         w8a16_marlin_weight,
     )
     from .op import einsum, fp8_einsum
-    from .tf32_hc_pernorm_gemm import tf32_hc_pernorm_gemm
+    from .tf32_hc_prenorm_gemm import tf32_hc_prenorm_gemm
 
 from .legacy_compat import *
 from .paged_mqa_logits import (

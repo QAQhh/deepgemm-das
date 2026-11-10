@@ -459,12 +459,12 @@ def fp8_einsum(
     """
 ```
 
-#### `tf32_hc_pernorm_gemm`
+#### `tf32_hc_prenorm_gemm`
 
-来源：`test_tf32_hc_pernorm_gemm.py`
+来源：`test_tf32_hc_prenorm_gemm.py`
 
 ```python
-def tf32_hc_pernorm_gemm(
+def tf32_hc_prenorm_gemm(
     a: torch.Tensor,                       # bf16 输入 [M, K]
     b: torch.Tensor,                       # float32 权重 [N, K]
     d: torch.Tensor,                       # float32 输出 [M, N] 或 [num_splits, M, N]

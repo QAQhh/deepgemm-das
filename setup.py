@@ -54,6 +54,7 @@ GFX936_GFX938_SHARED_SOURCES = [
 ]
 
 GFX92a_SOURCES = [
+    './csrc/arch/gfx92a/tf32_hc_prenorm_gemm.cu',
     './csrc/arch/gfx92a/fp8_gemm_hipc.cu',
     # grouped gemm
     './csrc/arch/gfx92a/wfp4a16_contiguous_launch.cu',
@@ -73,7 +74,7 @@ GFX92a_SOURCES = [
 GFX936_SOURCES = [
     './csrc/arch/gfx936/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx936/wfp4a16_masked_launch.cu',
-    './csrc/arch/gfx936/tf32_hc_pernorm_gemm.cu',
+    './csrc/arch/gfx936/tf32_hc_prenorm_gemm.cu',
 ]
 
 
@@ -91,7 +92,7 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_optimized.cu',
     './csrc/arch/gfx938/m_grouped_i8_gemm_nt_contiguous_optimized.cu',
     './csrc/arch/gfx938/moe_w8a8_marlin_prefill_down_fp8.cu',
-    './csrc/arch/gfx938/tf32_hc_pernorm_gemm.cu',
+    './csrc/arch/gfx938/tf32_hc_prenorm_gemm.cu',
     './csrc/arch/gfx938/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx938/wfp4a16_masked_launch.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_pair32.cu',

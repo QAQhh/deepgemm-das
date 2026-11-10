@@ -209,8 +209,8 @@
     m.def("w8a16_dequant_weight_bf16", &deepgemm::dispatch::w8a16_dequant_weight_bf16, "w8a16_dequant_weight_bf16", \
         py::arg("b"), \
         py::arg("scale"));
-#define TF32_HC_PERNORM_GEMM_PYBIND \
-    m.def("tf32_hc_pernorm_gemm", &deepgemm::dispatch::tf32_hc_pernorm_gemm, "tf32_hc_pernorm_gemm", \
+#define TF32_HC_PRENORM_GEMM_PYBIND \
+    m.def("tf32_hc_prenorm_gemm", &deepgemm::dispatch::tf32_hc_prenorm_gemm, "tf32_hc_prenorm_gemm", \
         py::arg("A"), \
         py::arg("B"), \
         py::arg("D"), \

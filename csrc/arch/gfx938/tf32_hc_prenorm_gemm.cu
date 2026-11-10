@@ -7,19 +7,27 @@
 #include<optional>
 
 #include"hip/hip_bf16.h"
-#include"tf32_hc_pernorm_gemm.h"
+#include"tf32_hc_prenorm_gemm.h"
 #include"intrinsic.h"
 #include"utils.h"
 #include"exception.h"
+#include"tensor_utils.h"
 
 using bhalf_t = __hip_bfloat16;
 
-namespace deepgemm {
+namespace gfx938::deepgemm {
+
+using ::deepgemm::LIGHTOPException;
+using ::deepgemm::align;
+using ::deepgemm::ceil_div;
+using ::deepgemm::constexpr_ceil_div;
+using ::deepgemm::check_major_type_cd;
+using ::deepgemm::make_rscr_matrix_load;
 
 template<uint32_t BLOCK_M,  uint32_t BLOCK_K, uint32_t BLOCK_N,
          uint32_t WARP_M, uint32_t WARP_N, uint32_t WARP_K, uint32_t WARP_NUM,
          uint32_t kNumStages>
-__global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
+__global__ void __launch_bounds__(1024) tf32_hc_prenorm_gemm_kernel(
                                             const uint32_t shape_m,
                                             const uint32_t shape_n,
                                             const uint32_t shape_k,
@@ -112,7 +120,7 @@ __global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
     for (; i < kNumStages - 1; ++i) {
         // load A
         *(uint64_t*)&a_read_rsrc = (*(uint64_t*)&a_rsrc + (k_start_stage_offset + (warp_idx * 16) * shape_k) * sizeof(bhalf_t)) & 0xffffffffffff;
-        int nm_filter = deepgemm::inline_min_max<0, 16>(16 * warp_idx + 16 - actual_m);
+        int nm_filter = ::deepgemm::inline_min_max<0, 16>(16 * warp_idx + 16 - actual_m);
         a_read_rsrc[3] = actual_m % BLOCK_M == 0 ? 0 : nm_filter << 8;
         lds_offset = (i * BLOCK_M * BLOCK_K + warp_idx * 16 * 64) * sizeof(bhalf_t);
         matrix_load_b16_lds_trans<64, 16, 1, 0, bhalf_t>(a_lds + lds_offset, a_read_rsrc, lds_offset, 0);
@@ -132,7 +140,7 @@ __global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
     for (; k_start_stage_offset < k_actual_length; k_start_stage_offset += WARP_K, ++i) {
         // load A
         *(uint64_t*)&a_read_rsrc = (*(uint64_t*)&a_rsrc + (k_start_stage_offset + (warp_idx * 16) * shape_k) * sizeof(bhalf_t)) & 0xffffffffffff;
-        int nm_filter = deepgemm::inline_min_max<0, 16>(16 * warp_idx + 16 - actual_m);
+        int nm_filter = ::deepgemm::inline_min_max<0, 16>(16 * warp_idx + 16 - actual_m);
         a_read_rsrc[3] = actual_m % BLOCK_M == 0 ? 0 : nm_filter << 8;
         lds_offset = ((i % kNumStages) * BLOCK_M * BLOCK_K + warp_idx * 16 * 64) * sizeof(bhalf_t);
         matrix_load_b16_lds_trans<64, 16, 1, 0, bhalf_t>(a_lds, a_read_rsrc, lds_offset, 0);
@@ -349,7 +357,7 @@ __global__ void __launch_bounds__(1024) tf32_hc_pernorm_gemm_kernel(
 }
 
 
-void tf32_hc_pernorm_gemm_impl(const torch::Tensor& a,
+void tf32_hc_prenorm_gemm_impl(const torch::Tensor& a,
     const torch::Tensor& b,
     const torch::Tensor& d,
     const torch::Tensor& sqr_sum,
@@ -367,16 +375,13 @@ void tf32_hc_pernorm_gemm_impl(const torch::Tensor& a,
     LIGHTOP_HOST_ASSERT(n <= 32 && n % 8 == 0);
     LIGHTOP_HOST_ASSERT(k % block_k == 0);
 
-    int num_stage = 4, smem_size = 0;
-    int kblock_num = k / block_k;
-    num_stage = min<int>(num_stage, kblock_num);
-    smem_size = block_m * block_k * static_cast<int>(sizeof(bhalf_t));
+    const int smem_size = block_m * block_k * static_cast<int>(sizeof(bhalf_t));
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
     dim3 gridDim(num_splits * ceil_div(m, block_m), 1, 1);
     dim3 blockDim(WARP_NUM * 64, 1, 1);
 
     if (n <= 16)
-      tf32_hc_pernorm_gemm_kernel<block_m, block_k, 16, WARP_M, 16, WARP_K, WARP_NUM, 1>
+      tf32_hc_prenorm_gemm_kernel<block_m, block_k, 16, WARP_M, 16, WARP_K, WARP_NUM, 1>
       <<<gridDim, blockDim, smem_size, stream>>>(
         m, n, k, num_splits,
         reinterpret_cast<const bhalf_t*>(a.data_ptr<c10::BFloat16>()),
@@ -385,7 +390,7 @@ void tf32_hc_pernorm_gemm_impl(const torch::Tensor& a,
         sqr_sum.data_ptr<float>()
       );
     else 
-      tf32_hc_pernorm_gemm_kernel<block_m, block_k, 32, WARP_M, 32, WARP_K, WARP_NUM, 1>
+      tf32_hc_prenorm_gemm_kernel<block_m, block_k, 32, WARP_M, 32, WARP_K, WARP_NUM, 1>
       <<<gridDim, blockDim, smem_size, stream>>>(
         m, n, k, num_splits,
         reinterpret_cast<const bhalf_t*>(a.data_ptr<c10::BFloat16>()),
@@ -396,7 +401,7 @@ void tf32_hc_pernorm_gemm_impl(const torch::Tensor& a,
 }
 
 
-void tf32_hc_pernorm_gemm(
+void tf32_hc_prenorm_gemm(
     const torch::Tensor& A,
     const torch::Tensor& B,
     const torch::Tensor& D,
@@ -420,6 +425,6 @@ void tf32_hc_pernorm_gemm(
     if (m == 0)
         return;
 
-    tf32_hc_pernorm_gemm_impl(A, B, D, sqr_sum, m, n, k, num_splits.has_value() ? num_splits.value() : 1);
+    tf32_hc_prenorm_gemm_impl(A, B, D, sqr_sum, m, n, k, num_splits.has_value() ? num_splits.value() : 1);
 }
 }

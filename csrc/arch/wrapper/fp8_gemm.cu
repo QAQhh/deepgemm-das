@@ -42,13 +42,13 @@ void fp8_gemm_hipc(torch::Tensor mat_a, torch::Tensor mat_b,
                    const torch::Tensor& alpha, const torch::Tensor& beta,
                    const std::optional<torch::Tensor>& bias) {
   const auto dg_arch = ::deepgemm::arch::current();
-#if defined(DEEPGEMM_ENABLE_GFX92A)
-  if (dg_arch == ::deepgemm::arch::Arch::kGfx92a) {
-    return ::gfx92a::deepgemm::fp8_gemm_hipc(
-        mat_a, mat_b, scale_a, scale_b, output, m, n, k, batch,
-        transpose_flag, alpha, beta, bias);
-  }
-#endif
+// #if defined(DEEPGEMM_ENABLE_GFX92A)
+//   if (dg_arch == ::deepgemm::arch::Arch::kGfx92a) {
+//     return ::gfx92a::deepgemm::fp8_gemm_hipc(
+//         mat_a, mat_b, scale_a, scale_b, output, m, n, k, batch,
+//         transpose_flag, alpha, beta, bias);
+//   }
+// #endif
 #if defined(DEEPGEMM_ENABLE_GFX938)
   if (dg_arch == ::deepgemm::arch::Arch::kGfx938) {
     return ::gfx938::deepgemm::fp8_gemm_hipc(mat_a, mat_b, scale_a, scale_b, output, m,

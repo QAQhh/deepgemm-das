@@ -14,7 +14,7 @@
 #include "asm_m_grouped_w16a16_gemm_nt_contiguous.h"
 #include "m_grouped_w4a8_gemm_nt_contiguous.h"
 #include "gemm.h"
-#include "tf32_hc_pernorm_gemm.h"
+#include "tf32_hc_prenorm_gemm.h"
 #include "einsum.h"
 #endif
 #include "moe_marlin/w8a16_linear.h"
@@ -50,7 +50,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     GEMM_NT;
     FP8_GEMM_HIPC_PYBIND;
     W8A16_LINEAR_PYBIND;
-    TF32_HC_PERNORM_GEMM_PYBIND;
+    TF32_HC_PRENORM_GEMM_PYBIND;
     EINSUM_PYBIND;
     PAGED_MQA_LOGITS_PYBIND;
     PAGED_SPARSE_MQA_LOGITS_PYBIND;
