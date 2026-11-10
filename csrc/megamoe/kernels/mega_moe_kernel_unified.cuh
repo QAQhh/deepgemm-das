@@ -106,7 +106,8 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kUseRingBuffer = false,
           uint32_t kL1BlockNTile = 0,
           uint32_t kNumMathWarpsL2Arg = 0,
-          uint32_t kHTGroupSizeArg = 0>
+          uint32_t kHTGroupSizeArg = 0,
+          bool kL1TailAllWarps = false>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, 1)
 void mega_moe_fp8_kernel_unified(
     hip_bfloat16* y,
@@ -221,6 +222,12 @@ void mega_moe_fp8_kernel_unified(
     // wave keeps the proven acc[8][4] shape) while the L2 groupwise GEMM keeps
     // BLOCK_N.  kL1BlockNTile == 0 keeps both at BLOCK_N (production default).
     constexpr uint32_t kL1BlockN = (kL1BlockNTile != 0) ? kL1BlockNTile : kBlockNTile;
+    // Math warps that run the trailing L1 block.  The default keeps the
+    // historical 8 (a narrow tail leaves the other warps mirroring barriers
+    // only); kL1TailAllWarps runs all kNumMathWarps with the non-uniform
+    // fragment split in gemm_ht_tile_bm128_bk64_silu_quant, which removes the
+    // 2x A-LDS-per-column cost that makes the tail slow under skew.
+    constexpr uint32_t kL1TailWarps = kL1TailAllWarps ? kNumMathWarps : 8u;
     // L2 math warps: the phases may need different counts (W12-P runs all 12
     // warps in L1 and the proven 8 + 4 mirror warps in L2).
     constexpr uint32_t kNumMathWarpsL2 =
@@ -312,8 +319,23 @@ void mega_moe_fp8_kernel_unified(
     // evenly -- fail at compile time instead.
     static_assert(!kL1HasTail || (kL1BlockN > kL1TailN),
                   "L1 tail must be narrower than the main tile");
-    static_assert(!kL1HasTail || (kL1TailN % (8 * 16) == 0),
-                  "L1 tail width must tile 8 math warps x 16 columns");
+    static_assert(!kL1HasTail || (kL1TailN % 16 == 0),
+                  "L1 tail width must tile whole 16-column fragments");
+    // The historical layout hands every one of its 8 warps an equal share; the
+    // all-warp variant allows a non-uniform split instead.
+    static_assert(!kL1HasTail || kL1TailAllWarps || (kL1TailN % (8 * 16) == 0),
+                  "8-warp L1 tail must tile 8 math warps x 16 columns");
+    // Every math warp that runs the tail must own at least one 16-column
+    // fragment, otherwise the non-uniform split has nothing to give it.
+    static_assert(!kL1HasTail || (kL1TailN / 16 >= kL1TailWarps),
+                  "L1 tail must give every participating math warp a fragment");
+    // kL1TailTileN is an integer division, so a tail that does not divide the
+    // preceding columns would silently place the whole tail tile at the wrong
+    // offset (2*ih = 4352: 5*768/512 truncates to 7 -> 3584 instead of 3840)
+    // and quantize the wrong columns without any error.  Only exact placements
+    // are allowed.
+    static_assert(!kL1HasTail || ((kNumL1BlockNs - 1) * kL1BlockN) % kL1TailN == 0,
+                  "L1 tail tile index must be exact (kL1TailTileN truncates otherwise)");
     static_assert(L2_SHAPE_N >= BLOCK_N, "hidden must be at least one L2 tile wide");
     static_assert(kL2TailOverlap < BLOCK_N, "L2 tail overlap must stay below one tile");
     static_assert(L1_SHAPE_K % BLOCK_K == 0, "hidden must divide evenly by BLOCK_K");
@@ -1149,7 +1171,7 @@ void mega_moe_fp8_kernel_unified(
                 // kAmaxOnALds is true for both via kAStagesHT == 4), so the
                 // mirror loop below stays untouched.
                 const bool l1_tail = kL1HasTail && (n_blk == kNumL1BlockNs - 1);
-                const uint32_t l1_math_warps = l1_tail ? 8u : kNumMathWarps;
+                const uint32_t l1_math_warps = l1_tail ? kL1TailWarps : kNumMathWarps;
                 if (epilogue_warp_idx < l1_math_warps) {
                     constexpr int kL1Groups = kIntermediateHidden / kHTGroupSize;
                     if constexpr (BLOCK_M == 256) {
@@ -1190,13 +1212,16 @@ void mega_moe_fp8_kernel_unified(
                         // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
                         if constexpr (kL1HasTail) {
                             if (l1_tail) {
-                                // Trailing kL1TailN-wide block, 8 math warps.
-                                // kL1TailTileN keeps both the B column offset
-                                // (tile_n * kL1TailN) and the epilogue's
-                                // out_base on the trailing columns.
+                                // Trailing kL1TailN-wide block on kL1TailWarps
+                                // maths warps.  kL1TailTileN keeps both the B
+                                // column offset (tile_n * kL1TailN) and the
+                                // epilogue's out_base on the trailing columns.
                                 gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                          BLOCK_M, kL1TailN, BLOCK_K,
-                                         8, kIsInt8, true, kAStagesHT, kHTGroupSize>(
+                                         (kL1TailAllWarps
+                                              ? static_cast<int>(kNumMathWarps)
+                                              : 8),
+                                         kIsInt8, true, kAStagesHT, kHTGroupSize>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, kL1TailTileN, valid_m,

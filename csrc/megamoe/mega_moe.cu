@@ -874,6 +874,13 @@ static void fp8_mega_moe_launch(
         (2 * intermediate_hidden) % 128 != 0 ||
         intermediate_hidden % 128 != 0)
         use_l1w12 = false;
+    // DG_MEGA_HT_L1W12_TAIL12=1 additionally runs the 256-wide tail on all 12
+    // math warps (non-uniform fragment split) instead of 8.  That removes the
+    // tail's 2x A-LDS-per-column and its 2-wave occupancy -- the dominant skew
+    // cost identified in ht_l1_12wave_skew_regression_analysis.md (P2).
+    const char* l1w12_tail_env = std::getenv("DG_MEGA_HT_L1W12_TAIL12");
+    const bool use_l1w12_tail12 = use_l1w12 && (l1w12_tail_env != nullptr) &&
+        (std::atoi(l1w12_tail_env) != 0);
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
     // only when the table outgrows it (BM256's dedicated 2048-entry scratch).
     const size_t ht_static_capacity = (block_m_ht == 256)
@@ -966,7 +973,8 @@ static void fp8_mega_moe_launch(
                 intermediate_hidden, static_cast<int>(is_int8),
                 activation_clamp, static_cast<int>(fast_math),
                 use_ht ? "HT" : "LL", cfg_bm,
-                (use_ht && use_l1w12) ? "l1w12"
+                (use_ht && use_l1w12_tail12) ? "l1w12t12"
+                : (use_ht && use_l1w12) ? "l1w12"
                 : (use_ht && cfg_bm == 64 && cfg_bn == 512 && !ht_bm64_v1 &&
                  !use_w12p) ? "v2"
                 : (use_ht && cfg_bn == 768) ? "l2w12"
@@ -1137,6 +1145,16 @@ static void fp8_mega_moe_launch(
             LAUNCH_BN512_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
             LAUNCH_BN512_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
+    // Same L1-W12 layout with the 256-wide tail also running all 12 math warps
+    // (non-uniform 2/2/2/2 + 8x1 fragment split) instead of 8.  Only the tail
+    // specialization changes; the 768-wide main tile is identical.
+    #define LAUNCH_BN512_L1W12_G128_TAIL12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 12, 12, 2, 2, 512, IS_INT8, EPR, NR, DG_MEGA_KRING, 768, 8, 128, true><<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_BN512_L1W12_G128_TAIL12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN512_L1W12_G128_TAIL12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN512_L1W12_G128_TAIL12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
     #define LAUNCH_BN768_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
         mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 12, 12, 2, 2, 768, IS_INT8, EPR, NR, DG_MEGA_KRING, 768, 12, 128><<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
     #define LAUNCH_BN768_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
@@ -1169,7 +1187,9 @@ static void fp8_mega_moe_launch(
                 if (use_w12p) { LAUNCH_W12P_SEL(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
                 else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
             else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
-                if (use_l1w12) { \
+                if (use_l1w12_tail12) { \
+                    LAUNCH_BN512_L1W12_G128_TAIL12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if (use_l1w12) { \
                     LAUNCH_BN512_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
                 else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
             else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
