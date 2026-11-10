@@ -71,6 +71,7 @@ GFX92a_SOURCES = [
 GFX936_SOURCES = [
     './csrc/arch/gfx936/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx936/wfp4a16_masked_launch.cu',
+    './csrc/arch/gfx936/tf32_hc_pernorm_gemm.cu',
 ]
 
 
