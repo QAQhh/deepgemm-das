@@ -107,7 +107,8 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kL1BlockNTile = 0,
           uint32_t kNumMathWarpsL2Arg = 0,
           uint32_t kHTGroupSizeArg = 0,
-          bool kL1TailAllWarps = false>
+          bool kL1TailAllWarps = false,
+          uint32_t kL1WideTilesArg = 0>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, 1)
 void mega_moe_fp8_kernel_unified(
     hip_bfloat16* y,
@@ -237,9 +238,27 @@ void mega_moe_fp8_kernel_unified(
     // kL1TailN columns wide and runs on 8 math warps; kL1HasTail == false
     // keeps the old exact tiling (kNumL1BlockNs == L1_SHAPE_N / kL1BlockN and
     // kL1TailN == kL1BlockN).
-    constexpr uint32_t kNumL1BlockNs = (L1_SHAPE_N + kL1BlockN - 1) / kL1BlockN;
+    // Mixed L1 tiling (DG_MEGA_HT_L1W12_MIX): instead of 5x768 + one 256-wide
+    // tail, cover 2*ih with 4x768 + 2x512 (hy4: 3072 + 1024 = 4096).  That
+    // keeps the A-reread count at 6 (vs 8 for the all-512 baseline) while every
+    // tile is full width: the narrow tiles are the exact standard BN512/8-warp
+    // GEMM, so the 2x A-LDS-per-column and the 2-wave occupancy of the 256-wide
+    // tail disappear.  4*768 = 3072 = 6*512 is a whole number of narrow tiles,
+    // so each segment can keep its own tile_n * BLOCK_N column offset -- no
+    // absolute-column parameter is needed.  Out cols 4*384 + 2*256 = 2048 = ih,
+    // and groups 4*3 + 2*2 = 16 = ih/128.
+    constexpr bool kL1Mixed = (kL1WideTilesArg != 0);
+    constexpr uint32_t kNumWideL1Tiles = kL1WideTilesArg;
+    constexpr uint32_t kNarrowL1BlockN = 512;
+    constexpr uint32_t kNarrowL1TileBase =
+        kNumWideL1Tiles * kL1BlockN / kNarrowL1BlockN;
+    constexpr uint32_t kNumNarrowL1Tiles =
+        (L1_SHAPE_N - kNumWideL1Tiles * kL1BlockN) / kNarrowL1BlockN;
+    constexpr uint32_t kNumL1BlockNs = kL1Mixed
+        ? (kNumWideL1Tiles + kNumNarrowL1Tiles)
+        : ((L1_SHAPE_N + kL1BlockN - 1) / kL1BlockN);
     constexpr uint32_t kL1TailN = L1_SHAPE_N - (kNumL1BlockNs - 1) * kL1BlockN;
-    constexpr bool kL1HasTail = (kL1TailN != kL1BlockN);
+    constexpr bool kL1HasTail = !kL1Mixed && (kL1TailN != kL1BlockN);
     // Column tile index the epilogue uses for the tail block: it makes both
     // n_block_start (= kL1TailTileN * kL1TailN) and out_base
     // (= kL1TailTileN * kL1TailN / 2) land on the trailing columns.
@@ -267,7 +286,7 @@ void mega_moe_fp8_kernel_unified(
     constexpr uint32_t kL2WideN = 768;
     constexpr bool kUseL2W12X =
         (BLOCK_N == kL2WideN) && (BLOCK_M == 128) && (BLOCK_K == 64) &&
-        (kNumMathWarpsL2 == 12) && (kNumTotalWarps == 12) &&
+        (kNumMathWarpsL2 == 12) && (kNumTotalWarps >= 12) &&
         (kL2TailOverlap == 0 ? (L2_SHAPE_N % kL2WideN == 0)
                              : (kL2TailOverlap == 256));
     constexpr uint32_t kNumL2WideTiles = kUseL2W12X ? (L2_SHAPE_N / kL2WideN) : 0;
@@ -336,6 +355,24 @@ void mega_moe_fp8_kernel_unified(
     // are allowed.
     static_assert(!kL1HasTail || ((kNumL1BlockNs - 1) * kL1BlockN) % kL1TailN == 0,
                   "L1 tail tile index must be exact (kL1TailTileN truncates otherwise)");
+    // Mixed tiling must partition 2*ih exactly, with the wide prefix landing
+    // on a whole narrow tile (otherwise the two segments' tile_n* BLOCK_N
+    // column offsets would leave a hole or overlap).
+    static_assert(!kL1Mixed ||
+                  (kNumWideL1Tiles * kL1BlockN) % kNarrowL1BlockN == 0,
+                  "mixed L1 tiling: wide prefix must be a whole number of narrow tiles");
+    static_assert(!kL1Mixed ||
+                  (kNumWideL1Tiles * kL1BlockN +
+                   kNumNarrowL1Tiles * kNarrowL1BlockN) == L1_SHAPE_N,
+                  "mixed L1 tiling must cover 2*ih exactly");
+    static_assert(!kL1Mixed ||
+                  (kNumWideL1Tiles * (kL1BlockN / 2) +
+                   kNumNarrowL1Tiles * (kNarrowL1BlockN / 2)) == L2_SHAPE_K,
+                  "mixed L1 tiling must emit exactly ih SwiGLU columns");
+    static_assert(!kL1Mixed ||
+                  ((kL1BlockN / 2) % kHTGroupSize == 0 &&
+                   (kNarrowL1BlockN / 2) % kHTGroupSize == 0),
+                  "mixed L1 tiling: both tile widths must emit whole quant groups");
     static_assert(L2_SHAPE_N >= BLOCK_N, "hidden must be at least one L2 tile wide");
     static_assert(kL2TailOverlap < BLOCK_N, "L2 tail overlap must stay below one tile");
     static_assert(L1_SHAPE_K % BLOCK_K == 0, "hidden must divide evenly by BLOCK_K");
@@ -1171,7 +1208,11 @@ void mega_moe_fp8_kernel_unified(
                 // kAmaxOnALds is true for both via kAStagesHT == 4), so the
                 // mirror loop below stays untouched.
                 const bool l1_tail = kL1HasTail && (n_blk == kNumL1BlockNs - 1);
-                const uint32_t l1_math_warps = l1_tail ? kL1TailWarps : kNumMathWarps;
+                // Mixed tiling runs the narrow 512-wide tiles with the standard
+                // 8-warp GEMM; the remaining warps only mirror its barriers.
+                const uint32_t l1_math_warps = kL1Mixed
+                    ? ((n_blk < kNumWideL1Tiles) ? kNumMathWarps : 8u)
+                    : (l1_tail ? kL1TailWarps : kNumMathWarps);
                 if (epilogue_warp_idx < l1_math_warps) {
                     constexpr int kL1Groups = kIntermediateHidden / kHTGroupSize;
                     if constexpr (BLOCK_M == 256) {
@@ -1210,7 +1251,47 @@ void mega_moe_fp8_kernel_unified(
                             activation_clamp, fast_math);
                     } else {
                         // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
-                        if constexpr (kL1HasTail) {
+                        if constexpr (kL1Mixed) {
+                            if (n_blk < kNumWideL1Tiles) {
+                                // Wide 768-column tile on all 12 math warps;
+                                // tile_n = n_blk gives columns n_blk*768.
+                                gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                         BLOCK_M, kL1BlockN, BLOCK_K,
+                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize>(
+                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA_scale, matrixB_scale,
+                                    0, n_blk, valid_m,
+                                    scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset,
+                                    slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                    slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                    m_idx, kL1Groups, kIntermediateHidden,
+                                    smem_math_amax, a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense,
+                                    activation_clamp, fast_math);
+                            } else {
+                                // Narrow 512-column tile on 8 math warps.  The
+                                // wide prefix is exactly kNarrowL1TileBase
+                                // narrow tiles, so this tile_n lands on the
+                                // trailing columns without an absolute offset.
+                                gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                         BLOCK_M, kNarrowL1BlockN, BLOCK_K,
+                                         8, kIsInt8, true, kAStagesHT, kHTGroupSize, true>(
+                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA_scale, matrixB_scale,
+                                    0, n_blk, valid_m,
+                                    scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset,
+                                    slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                    slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                    m_idx, kL1Groups, kIntermediateHidden,
+                                    smem_math_amax, a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense,
+                                    activation_clamp, fast_math,
+                                    static_cast<int32_t>(kNumWideL1Tiles * kL1BlockN +
+                                        (n_blk - kNumWideL1Tiles) * kNarrowL1BlockN));
+                            }
+                        } else if constexpr (kL1HasTail) {
                             if (l1_tail) {
                                 // Trailing kL1TailN-wide block on kL1TailWarps
                                 // maths warps.  kL1TailTileN keeps both the B

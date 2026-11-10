@@ -779,7 +779,7 @@ template <int32_t N, int K,
           int BLOCK_M = 128, int BLOCK_N = 256, int BLOCK_K = 64,
           int NUM_WARPS = 8, bool kIsInt8 = false,
           bool kAllWaveBarrier = false, int kAStagesArg = 3,
-          int kGroupSizeArg = 0>
+          int kGroupSizeArg = 0, bool kAbsNColBaseArg = false>
 __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -801,7 +801,8 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     volatile uint32_t* p_bar_count,
     volatile uint32_t* p_bar_sense,
     const float activation_clamp,
-    const bool fast_math)
+    const bool fast_math,
+    const int32_t n_col_base = 0)
 {
     constexpr int kMmacRows = 16;
     constexpr int kMmacCols = 16;
@@ -943,7 +944,11 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
 
-    const int n_block_start = tile_n * BLOCK_N;
+    // Mixed L1 tiling passes an absolute column base: its tile_n stays inside
+    // the scheduler's n-block range while the B columns still land on the
+    // trailing segment.  Uniform tiles fold this straight back to the original
+    // expression (kAbsNColBaseArg is a compile-time constant).
+    const int n_block_start = kAbsNColBaseArg ? n_col_base : (tile_n * BLOCK_N);
     const int m_block_start = tile_m * BLOCK_M;
     const int k_tiles = K / BLOCK_K;
     const int b_n_tiles = N / kMmacCols;
@@ -1187,7 +1192,8 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         kNonUniformFrags ? static_cast<int>(NUM_WARPS) : (kGS / kOutPerWarp);
     static_assert(kWarpsPerGroup <= static_cast<int>(NUM_WARPS),
                   "one quant group must not span more warps than the tile has");
-    const int out_base = tile_n * (BLOCK_N / 2);
+    const int out_base = kAbsNColBaseArg
+        ? (n_col_base / 2) : (tile_n * (BLOCK_N / 2));
     const int group_warp_base = (warp_id / kWarpsPerGroup) * kWarpsPerGroup;
     // One group per kWarpsPerGroup warps: when kGS == BLOCK_N/2 that is every
     // warp and group_idx == tile_n; a smaller kGS makes the tile emit several
