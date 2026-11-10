@@ -24,7 +24,7 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 
 #include "fp8_gemm_hipc.h"
-#include "gemm.h"  // deepgemm::fp8_gemm_hipc declaration
+namespace gfx938 {
 
 using bhalf_t   = __hip_bfloat16;
 using half_t    = __half;
@@ -1946,7 +1946,9 @@ void fp8_gemm_hipc(
                     const torch::Tensor& alpha,
                     const torch::Tensor& beta,
                     const std::optional<torch::Tensor>& bias) {
-    ::run_fp8_gemm_hipc(mat_a, mat_b, scale_a, scale_b, output,
+    ::gfx938::run_fp8_gemm_hipc(mat_a, mat_b, scale_a, scale_b, output,
                         m, n, k, batch, transpose_flag, alpha, beta, bias);
 }
 }  // namespace deepgemm
+
+}  // namespace gfx938

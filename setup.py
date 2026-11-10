@@ -54,6 +54,7 @@ GFX936_GFX938_SHARED_SOURCES = [
 ]
 
 GFX92a_SOURCES = [
+    './csrc/arch/gfx92a/fp8_gemm_hipc.cu',
     # grouped gemm
     './csrc/arch/gfx92a/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx92a/wfp4a16_masked_launch.cu',
@@ -65,6 +66,7 @@ GFX92a_SOURCES = [
     './csrc/arch/gfx92a/m_grouped_int8_gemm_nt_masked_pair32.cu',
     # else
     './csrc/arch/gfx92a/w8a16_linear.cu',
+    './csrc/arch/gfx92a/fp8_gemm.cu',
 ]
 
 
