@@ -2,10 +2,10 @@
 // Cross-library kernel symbol declarations for the split build
 // (1 main library + per-arch kernel libraries gfx92a / gfx936 / gfx938).
 //
-// The main library references every op symbol (torch op registration /
-// pybind bindings) but contains no kernel definitions. Each per-arch kernel
-// library must export the full symbol set; symbols whose real definition
-// lives in another arch's source group are provided as stubs by
+// The main library references every op symbol (pybind bindings in
+// csrc/common/deepgemm_ops.cpp) but contains no kernel definitions. Each
+// per-arch kernel library must export the full symbol set; symbols whose real
+// definition lives in another arch's source group are provided as stubs by
 // csrc/common/kernel_stubs_<arch>.cpp. All signatures here are copied
 // verbatim from the real definition sites so the C++ mangled names match
 // across shared objects (resolved via dlopen(RTLD_GLOBAL)).
@@ -76,7 +76,7 @@ torch::Tensor m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
 }  // namespace m_grouped_int8_gemm_nt_contiguous_wasp_pair32
 
 // csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous/dispatch.inc.cuh
-// (gfx92a has an identical-signature copy under csrc/arch/gfx92a/...)
+// (gfx92a provides a stub in csrc/common/kernel_stubs_gfx92a.cpp)
 namespace m_grouped_fp8_contiguous {
 
 torch::Tensor m_grouped_fp8_gemm_nt_contiguous(

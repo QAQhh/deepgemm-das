@@ -21,6 +21,8 @@
 #include <torch/extension.h>
 
 #include "deepgemm_ops.hpp"
+#include "shared_ops.h"
+#include "kernel_registry_decls.h"
 #include "paged_mqa_logits/dispatch.h"
 #include "paged_mqa_logits/paged_sparse_mqa.h"
 #include "mega_mhc.h"
@@ -30,12 +32,11 @@
 #include <tuple>
 #include <utility>
 
-// NOTE: this file is the MAIN library. It defines no kernels and keeps no
-// per-arch stubs - every bound symbol stays undefined at link time and
-// resolves at load time against the per-arch kernel library preloaded via
-// dlopen(RTLD_GLOBAL) by deepgemm/__init__.py. Stubs for operators missing on
-// a given architecture live in csrc/common/kernel_stubs_*.cpp inside the
-// corresponding kernel library.
+// NOTE: this file only contains the pybind bindings. Every bound operator is
+// declared in csrc/arch/wrapper/include/shared_ops.h and defined in
+// csrc/arch/wrapper/*.cu, which dispatches at runtime to the implementation of
+// the detected GPU architecture, or raises an error when the architecture does
+// not support it.
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
@@ -54,5 +55,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     PAGED_MQA_LOGITS_PYBIND;
     PAGED_SPARSE_MQA_LOGITS_PYBIND;
     MEGA_MHC_PYBIND;
+    KERNEL_REGISTRY_OPS_PYBIND;
 #endif
 }

@@ -2,7 +2,7 @@
 
 #include "bm256_bn256_nloop4.inc.cuh"
 
-namespace m_grouped_int8_gemm_nt_contiguous_wasp_pair32 {
+namespace gfx936_gfx938_shared::m_grouped_int8_gemm_nt_contiguous_wasp_pair32 {
 
 torch::Tensor m_grouped_int8_gemm_nt_contiguous_wasp_pair32 (torch::Tensor input,
                                                 torch::Tensor b_qweight,

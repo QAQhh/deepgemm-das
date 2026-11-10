@@ -10,7 +10,7 @@ DeepGEMM是一个专为简洁高效的通用矩阵相乘（GEMM）而设计的�
 安装脚本：
 
 ```python
-    python3 setup.py bdist_wheel
+python3 setup.py bdist_wheel
 ```
 
 ## 算子介绍

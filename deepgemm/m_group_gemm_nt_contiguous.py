@@ -161,7 +161,7 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(
             block_n=block_n,
             n_loop_num=n_loop_num,
         )
-    torch.ops.deep_gemm.m_grouped_i8_gemm_nt_contiguous(
+    op.m_grouped_i8_gemm_nt_contiguous(
         input,
         b_qweight,
         output,
@@ -191,7 +191,7 @@ def m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
     else:
         mode = 1000
 
-    torch.ops.deep_gemm.m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
+    op.m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
         input,
         b_qweight,
         output,
@@ -214,15 +214,8 @@ def m_grouped_i8_gemm_nt_contiguous(
 ) -> torch.Tensor:
     arch = _get_current_gfx_arch()
 
-    if arch == "gfx92a":
-        return _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(a, b, output, m_indices, config)
+    return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
 
-    if arch == "gfx936":
-        return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
-        
-    if arch == "gfx938":
-        return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(a, b, output, m_indices, config)
-        # return _m_grouped_i8_gemm_nt_contiguous_gfx938_impl(a, b, output, m_indices, config)
     raise RuntimeError(
         f"m_grouped_i8_gemm_nt_contiguous does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
@@ -300,7 +293,7 @@ def _m_grouped_i8_gemm_nt_contiguous_gfx936_hipc_impl(
         )
     if m_indices.dtype != torch.int32:
         m_indices = m_indices.to(torch.int32)
-    torch.ops.deep_gemm.m_grouped_w8a8_gemm_nt_contiguous_gfx936(
+    op.m_grouped_w8a8_gemm_nt_contiguous_gfx936(
         input,
         b_qweight,
         output,
@@ -343,9 +336,20 @@ def m_grouped_fp8_gemm_nt_contiguous(
     input, a_scale = a
     b_qweight, b_scale = b
 
+    op.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
+        input,
+        b_qweight,
+        output,
+        a_scale.contiguous(),
+        b_scale.contiguous(),
+        m_indices.contiguous(),
+        1000
+    )
+    return output
+
     arch = _get_current_gfx_arch()
     if arch == "gfx938":
-        torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
+        op.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
             input,
             b_qweight,
             output,
@@ -368,7 +372,7 @@ def m_grouped_fp8_gemm_nt_contiguous(
             block_m = int(config.get("BLOCK_M", config.get("MODE", 128)))
             block_n = int(config.get("BLOCK_N", 256))
             n_loop_num = int(config.get("N_LOOP_NUM", 4))
-        torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+        op.m_grouped_fp8_gemm_nt_contiguous(
             input,
             b_qweight,
             output,
@@ -445,7 +449,7 @@ def m_grouped_wfp4a16_gemm_nt_contiguous(
             block_n=128,
             n_loop_num=1,
         )
-    torch.ops.deep_gemm.m_grouped_wfp4a16_gemm_nt_contiguous(
+    op.m_grouped_wfp4a16_gemm_nt_contiguous(
         a,
         matrix_b,
         output,

@@ -17,6 +17,8 @@
 
 #include "m_grouped_w4a8_gemm_nt_masked_pair32/bm128_bn256_bk128.inc.cuh"
 
+namespace gfx92a {
+
 using half_t = __half;
 using bhalf_t = __hip_bfloat16;
 
@@ -1439,3 +1441,5 @@ std::tuple<int64_t, int64_t> m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
 
 
 }
+
+}  // namespace gfx92a

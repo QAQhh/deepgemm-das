@@ -19,7 +19,7 @@
 
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 
-namespace m_grouped_w4a8_gemm_nt_contiguous_wasp_bm128_bn512_bk64 {
+namespace gfx92a::m_grouped_w4a8_gemm_nt_contiguous_wasp_bm128_bn512_bk64 {
 using bhalf_t   = __hip_bfloat16;
 
 struct DeepGemm_params {

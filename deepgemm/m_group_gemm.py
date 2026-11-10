@@ -202,7 +202,7 @@ def grouped_gemm_w4a16_nt_masked_entry(
             max_tokens,
             experts,
         )
-    return torch.ops.deep_gemm.low_latency_w4a16_gemm(
+    return op.low_latency_w4a16_gemm(
         matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens, experts
     )
 
@@ -250,7 +250,7 @@ def grouped_gemm_wfp4a16_nt_masked_entry(
             max_tokens,
             experts,
         )
-    return torch.ops.deep_gemm.low_latency_wfp4a16_gemm(
+    return op.low_latency_wfp4a16_gemm(
         matrix_a, matrix_b, matrix_b_scale, actual_tokens, matrix_c, max_tokens, experts
     )
 

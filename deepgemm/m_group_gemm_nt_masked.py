@@ -248,7 +248,7 @@ def m_grouped_int8_gemm_nt_masked_pair32(
 
     expected_m_per_group = int(expected_m_per_group)
 
-    torch.ops.deep_gemm.m_grouped_int8_gemm_nt_masked_pair32(
+    op.m_grouped_int8_gemm_nt_masked_pair32(
         matrix_a,
         matrix_b,
         a_scale,
@@ -279,20 +279,9 @@ def m_grouped_i8_gemm_nt_masked(
     if masked_m.dtype != torch.int32:
         raise ValueError(f"masked_m must be torch.int32, got {masked_m.dtype}")
 
-    if arch == "gfx92a":
-        return m_grouped_w8a8_gemm_nt_masked_ll(
-                        a, b, d, masked_m, expected_m_per_group, config) # 内核 k_grouped_gemm
-    
-    if arch == "gfx936":
-        return m_grouped_int8_gemm_nt_masked_pair32(
-                        a, b, d, masked_m, expected_m_per_group, config)
-
-    if arch == "gfx938":
-        return m_grouped_int8_gemm_nt_masked_pair32(
-                a, b, d, masked_m, expected_m_per_group, config)
+    return m_grouped_int8_gemm_nt_masked_pair32(
+                            a, b, d, masked_m, expected_m_per_group, config)
                 
-
-
     raise RuntimeError(
         f"m_grouped_i8_gemm_nt_masked does not support GPU arch {arch}; "
         "expected gfx936/gfx92a/gfx928 or gfx938"
@@ -320,7 +309,7 @@ def m_grouped_fp8_gemm_nt_masked_pair32(
             expected_m_per_group, d.shape[2], matrix_a.shape[2], matrix_a.shape[0], "hipc_pair32"
         )
 
-    return torch.ops.deep_gemm.m_grouped_fp8_gemm_nt_masked_pair32(
+    return op.m_grouped_fp8_gemm_nt_masked_pair32(
         matrix_a,
         matrix_b,
         a_scale,
@@ -348,25 +337,11 @@ def m_grouped_fp8_gemm_nt_masked(
 ) -> torch.Tensor:
     from .m_group_gemm import m_grouped_w8a8_gemm_nt_masked_ll
 
-    arch = _get_current_gfx_arch()
-    if arch == "gfx938":
-        return m_grouped_fp8_gemm_nt_masked_pair32(
+    return m_grouped_fp8_gemm_nt_masked_pair32(
             a,b,d,masked_m,expected_m_per_group,
             enable_overlap,signal,
             config=config
         )
-
-    if arch == "gfx92a":
-        return m_grouped_w8a8_gemm_nt_masked_ll(
-            a,
-            b,
-            d,
-            masked_m,
-            expected_m_per_group,
-            config,
-            block_wise=block_wise,
-            cu=cu,
-        ) # 内核 k_grouped_gemm
 
 
 def _i8_masked_layout_asm_impl(
