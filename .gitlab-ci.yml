@@ -166,8 +166,14 @@ publish:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME == "develop"'
   parallel:
     matrix:
-      - PY_VERSION: *python_version
+      # Default combination: DTK 26.10 + Python 3.12, Torch 2.11 / 2.13.
+      - DTK_VERSION: "26.10"
+        PY_VERSION: *python_version
         TORCH_VERSION: *torch_versions
+      # Legacy combination: DTK 26.04 + Python 3.10, Torch 2.11 only.
+      - DTK_VERSION: "26.04"
+        PY_VERSION: "3.10"
+        TORCH_VERSION: *torch_211
   before_script:
     - *pip_trusted_host
     - *export_pip_trusted_host
