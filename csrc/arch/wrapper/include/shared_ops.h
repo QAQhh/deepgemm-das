@@ -283,7 +283,7 @@ void fp8_gemm_hipc(torch::Tensor mat_a,
                    const torch::Tensor& beta,
                    const std::optional<torch::Tensor>& bias);
 
-void tf32_hc_pernorm_gemm(const torch::Tensor& A,
+void tf32_hc_prenorm_gemm(const torch::Tensor& A,
                           const torch::Tensor& B,
                           const torch::Tensor& D,
                           const torch::Tensor& sqr_sum,

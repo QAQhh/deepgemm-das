@@ -1,5 +1,5 @@
 """
-测试 tf32_hc_pernorm_gemm 接口。
+测试 tf32_hc_prenorm_gemm 接口。
 
 输入 tensor 构造与 DeepGEMM/tests/test_hyperconnection.py 一致：
   a = torch.randn((m, k), dtype=torch.bfloat16, device='cuda')
@@ -43,7 +43,7 @@ def main():
         return 1
 
     # 与 DeepGEMM test_hyperconnection 一致的 m / (n,k) / num_splits；n 取 24 满足 kernel 约束，k 已满足 k%64==0
-    print("tf32_hc_pernorm_gemm 正确性测试（构造逻辑参考 DeepGEMM test_hyperconnection）")
+    print("tf32_hc_prenorm_gemm 正确性测试（构造逻辑参考 DeepGEMM test_hyperconnection）")
     print("-" * 60)
     all_ok = True
 
@@ -55,7 +55,7 @@ def main():
     b = torch.randn((n, k), dtype=torch.float, device='cuda').contiguous()
     d = torch.empty((m, n), dtype=torch.float, device='cuda').contiguous() if num_splits is None else torch.empty((num_splits, m, n), dtype=torch.float, device='cuda').contiguous()
     s = torch.empty((m,), dtype=torch.float, device='cuda').contiguous() if num_splits is None else torch.empty((num_splits, m), dtype=torch.float, device='cuda').contiguous()
-    deepgemm.tf32_hc_pernorm_gemm(a, b, d, s, num_splits=num_splits)
+    deepgemm.tf32_hc_prenorm_gemm(a, b, d, s, num_splits=num_splits)
     final_d = d if num_splits is None else d.sum(0)
     final_s = s if num_splits is None else s.sum(0)
     ref_d = a.float() @ b.T

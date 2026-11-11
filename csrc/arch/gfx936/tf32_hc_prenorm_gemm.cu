@@ -6,7 +6,7 @@
 #include <torch/extension.h>
 #include <string>
 
-#include "tf32_hc_pernorm_gemm.h"
+#include "tf32_hc_prenorm_gemm.h"
 
 namespace gfx936 {
 namespace deepgemm {
@@ -15,7 +15,7 @@ using Float2 = float __attribute__((ext_vector_type(2)));
 using Float4 = float __attribute__((ext_vector_type(4)));
 
 template <int ColumnTiles>
-__global__ void tf32_hc_pernorm_gemm_gfx936_kernel(
+__global__ void tf32_hc_prenorm_gemm_gfx936_kernel(
     const __hip_bfloat16* activation,
     const float* weight,
     float* output,
@@ -84,7 +84,7 @@ __global__ void tf32_hc_pernorm_gemm_gfx936_kernel(
 }
 
 template <int ColumnTiles, int BlockRows = 64>
-__global__ void tf32_hc_pernorm_gemm_gfx936_tiled_kernel(
+__global__ void tf32_hc_prenorm_gemm_gfx936_tiled_kernel(
     const __hip_bfloat16* __restrict__ activation,
     const float* __restrict__ weight,
     float* __restrict__ output,
@@ -258,7 +258,7 @@ template <int ColumnTiles, int BlockRows, int BlockDepth, int InnerSplits, bool 
           bool ParallelColumns = false, int WeightRows = ColumnTiles * 16, bool DoubleBuffer = false,
           bool PackedWeights = false, bool IndependentSquares = false, int StepUnroll = 0,
           bool GridColumns = false>
-__global__ __launch_bounds__((BlockRows + 15) / 16 * InnerSplits * (ParallelColumns ? ColumnTiles : 1) * 64) void tf32_hc_pernorm_gemm_gfx936_staged_kernel(
+__global__ __launch_bounds__((BlockRows + 15) / 16 * InnerSplits * (ParallelColumns ? ColumnTiles : 1) * 64) void tf32_hc_prenorm_gemm_gfx936_staged_kernel(
     const __hip_bfloat16* __restrict__ activation,
     const float* __restrict__ weight,
     float* __restrict__ output,
@@ -460,7 +460,7 @@ template <int ColumnTiles, int BlockRows, int BlockDepth, int InnerSplits, int R
           bool Prefetch, int AccumulatorGroups, int StepUnroll, int WeightRows,
           int SharedPadding = 4, bool CompactReduction = false, int ReductionColumns = WeightRows>
 __global__ __launch_bounds__((BlockRows + RowTiles * 16 - 1) / (RowTiles * 16) * InnerSplits * 64)
-void tf32_hc_pernorm_gemm_gfx936_row_kernel(
+void tf32_hc_prenorm_gemm_gfx936_row_kernel(
     const __hip_bfloat16* __restrict__ activation,
     const float* __restrict__ weight,
     float* __restrict__ output,
@@ -659,7 +659,7 @@ void tf32_hc_pernorm_gemm_gfx936_row_kernel(
     }
 }
 
-void tf32_hc_pernorm_gemm(
+void tf32_hc_prenorm_gemm(
     const torch::Tensor& activation,
     const torch::Tensor& weight,
     const torch::Tensor& output,
@@ -707,22 +707,22 @@ void tf32_hc_pernorm_gemm(
         if ((depth / 64 / splits <= 1) && (static_cast<int64_t>(rows) <= static_cast<int64_t>(properties.multiProcessorCount) * 4)) {
             const dim3 grid((rows + 31) / 32, splits, 1);
             if (columns == 8) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 32, 64, 1, true, 1, 4, false, false, true, 8, false, false, false, 0, false><<<grid, dim3(128), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 32, 64, 1, true, 1, 4, false, false, true, 8, false, false, false, 0, false><<<grid, dim3(128), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 16) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 32, 64, 1, true, 1, 4, false, false, true, 16, false, false, false, 0, false><<<grid, dim3(128), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 32, 64, 1, true, 1, 4, false, false, true, 16, false, false, false, 0, false><<<grid, dim3(128), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 32, 64, 1, true, 1, 4, false, false, true, 24, false, false, false, 0, false><<<grid, dim3(256), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 32, 64, 1, true, 1, 4, false, false, true, 24, false, false, false, 0, false><<<grid, dim3(256), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 32, 64, 1, true, 1, 4, false, false, true, 32, false, false, false, 0, false><<<grid, dim3(256), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 32, 64, 1, true, 1, 4, false, false, true, 32, false, false, false, 0, false><<<grid, dim3(256), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -730,22 +730,22 @@ void tf32_hc_pernorm_gemm(
         else if ((depth / 64 / splits <= 1)) {
             const dim3 grid((rows + 63) / 64, splits, 1);
             if (columns == 8) {
-                tf32_hc_pernorm_gemm_gfx936_tiled_kernel<1, 64><<<grid, dim3(256), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_tiled_kernel<1, 64><<<grid, dim3(256), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 16) {
-                tf32_hc_pernorm_gemm_gfx936_tiled_kernel<1, 64><<<grid, dim3(256), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_tiled_kernel<1, 64><<<grid, dim3(256), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_tiled_kernel<2, 64><<<grid, dim3(256), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_tiled_kernel<2, 64><<<grid, dim3(256), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_tiled_kernel<2, 64><<<grid, dim3(256), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_tiled_kernel<2, 64><<<grid, dim3(256), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -753,22 +753,22 @@ void tf32_hc_pernorm_gemm(
         else if ((depth / 64 / splits >= 16) && (static_cast<int64_t>(rows) <= static_cast<int64_t>(properties.multiProcessorCount) * 1 / splits / ((columns + 15) / 16))) {
             const dim3 grid((rows + 0) / 1, splits, (columns + 15) / 16);
             if (columns == 8) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 1, 512, 16, true, 1, 0, true, true, false, 8, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 1, 512, 16, true, 1, 0, true, true, false, 8, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 16) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 1, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 1, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 1, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 1, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 1, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 1, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -776,22 +776,22 @@ void tf32_hc_pernorm_gemm(
         else if ((depth / 64 / splits >= 16) && (static_cast<int64_t>(rows) <= static_cast<int64_t>(properties.multiProcessorCount) * 2 / splits / ((columns + 15) / 16))) {
             const dim3 grid((rows + 1) / 2, splits, (columns + 15) / 16);
             if (columns == 8) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 2, 512, 16, true, 1, 0, true, true, false, 8, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 2, 512, 16, true, 1, 0, true, true, false, 8, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 16) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 2, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 2, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 2, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 2, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 2, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 2, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -799,22 +799,22 @@ void tf32_hc_pernorm_gemm(
         else if ((depth / 64 / splits >= 16) && (static_cast<int64_t>(rows) <= static_cast<int64_t>(properties.multiProcessorCount) * 4 / splits / ((columns + 15) / 16))) {
             const dim3 grid((rows + 3) / 4, splits, (columns + 15) / 16);
             if (columns == 8) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 4, 512, 16, true, 1, 0, true, true, false, 8, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 4, 512, 16, true, 1, 0, true, true, false, 8, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 16) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 4, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 4, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 4, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 4, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 4, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 4, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -822,22 +822,22 @@ void tf32_hc_pernorm_gemm(
         else if ((depth / 64 / splits >= 16) && (static_cast<int64_t>(rows) <= static_cast<int64_t>(properties.multiProcessorCount) * 8 / splits / ((columns + 15) / 16))) {
             const dim3 grid((rows + 7) / 8, splits, (columns + 15) / 16);
             if (columns == 8) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 8, 512, 16, true, 1, 0, true, true, false, 8, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 8, 512, 16, true, 1, 0, true, true, false, 8, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 16) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 8, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 8, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 8, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 8, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 8, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 8, 512, 16, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -845,12 +845,12 @@ void tf32_hc_pernorm_gemm(
         else if ((depth / 64 / splits >= 4) && (depth / 64 / splits <= 15) && (static_cast<int64_t>(rows) <= static_cast<int64_t>(properties.multiProcessorCount) * 8 / splits / ((columns + 15) / 16)) && (columns >= 24)) {
             const dim3 grid((rows + 7) / 8, splits, (columns + 15) / 16);
             if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 8, 256, 8, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 8, 256, 8, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 8, 256, 8, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 8, 256, 8, true, 1, 0, true, true, false, 16, false, false, false, 0, true><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -858,59 +858,59 @@ void tf32_hc_pernorm_gemm(
         else if ((depth / 64 / splits >= 4) && (depth / 64 / splits <= 15) && (static_cast<int64_t>(rows) <= static_cast<int64_t>(properties.multiProcessorCount) * 1)) {
             const dim3 grid((rows + 15) / 16, splits, 1);
             if (columns == 8) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 16, 128, 8, true, 1, 4, false, false, false, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 16, 128, 8, true, 1, 4, false, false, false, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 16) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 16, 128, 8, true, 1, 4, false, false, false, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 16, 128, 8, true, 1, 4, false, false, false, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 16, 128, 8, true, 1, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 16, 128, 8, true, 1, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 16, 128, 8, true, 1, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 16, 128, 8, true, 1, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
         }
         else if ((depth / 64 / splits >= 256) && (static_cast<int64_t>(rows) >= static_cast<int64_t>(properties.multiProcessorCount) * 96) && (columns >= 24) && (columns <= 24)) {
             const dim3 grid((rows + 127) / 128, splits, 1);
-            tf32_hc_pernorm_gemm_gfx936_row_kernel<2, 128, 128, 4, 2, true, 1, 0, 24, 4, true, 24><<<grid, dim3(1024), 0, stream>>>(
+            tf32_hc_prenorm_gemm_gfx936_row_kernel<2, 128, 128, 4, 2, true, 1, 0, 24, 4, true, 24><<<grid, dim3(1024), 0, stream>>>(
                 activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                 square_sum.data_ptr<float>(), rows, columns, depth, splits);
         }
         else if ((depth / 64 / splits >= 64) && (static_cast<int64_t>(rows) * splits > static_cast<int64_t>(properties.multiProcessorCount) * 32) && (static_cast<int64_t>(rows) * splits <= static_cast<int64_t>(properties.multiProcessorCount) * 64) && (columns >= 24) && (columns <= 24)) {
             const dim3 grid((rows + 63) / 64, splits, 1);
-            tf32_hc_pernorm_gemm_gfx936_row_kernel<2, 64, 256, 4, 2, true, 1, 0, 24, 4, true, 24><<<grid, dim3(512), 0, stream>>>(
+            tf32_hc_prenorm_gemm_gfx936_row_kernel<2, 64, 256, 4, 2, true, 1, 0, 24, 4, true, 24><<<grid, dim3(512), 0, stream>>>(
                 activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                 square_sum.data_ptr<float>(), rows, columns, depth, splits);
         }
         else if ((depth / 64 / splits >= 4) && (depth / 64 / splits <= 15) && (static_cast<int64_t>(rows) * splits > static_cast<int64_t>(properties.multiProcessorCount) * 64) && (columns >= 24) && (columns <= 24) && (depth / 64 % splits == 0 && depth / splits % 128 != 0)) {
             const dim3 grid((rows + 63) / 64, splits, 1);
-            tf32_hc_pernorm_gemm_gfx936_row_kernel<2, 64, 64, 2, 2, true, 1, 0, 24, 4, true, 24><<<grid, dim3(256), 0, stream>>>(
+            tf32_hc_prenorm_gemm_gfx936_row_kernel<2, 64, 64, 2, 2, true, 1, 0, 24, 4, true, 24><<<grid, dim3(256), 0, stream>>>(
                 activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                 square_sum.data_ptr<float>(), rows, columns, depth, splits);
         }
         else if ((depth / 64 / splits >= 4) && (depth / 64 / splits <= 63) && (static_cast<int64_t>(rows) * splits > static_cast<int64_t>(properties.multiProcessorCount) * 64) && (columns >= 24) && (columns <= 24)) {
             const dim3 grid((rows + 63) / 64, splits, 1);
-            tf32_hc_pernorm_gemm_gfx936_row_kernel<2, 64, 128, 4, 2, true, 1, 0, 24, 4, true, 24><<<grid, dim3(512), 0, stream>>>(
+            tf32_hc_prenorm_gemm_gfx936_row_kernel<2, 64, 128, 4, 2, true, 1, 0, 24, 4, true, 24><<<grid, dim3(512), 0, stream>>>(
                 activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                 square_sum.data_ptr<float>(), rows, columns, depth, splits);
         }
         else if ((depth / 64 / splits >= 16) && (static_cast<int64_t>(rows) >= static_cast<int64_t>(properties.multiProcessorCount) * 64) && (columns >= 24)) {
             const dim3 grid((rows + 63) / 64, splits, 1);
             if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 64, 128, 2, true, 1, 4, false, false, false, 24, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 64, 128, 2, true, 1, 4, false, false, false, 24, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 64, 128, 2, true, 1, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 64, 128, 2, true, 1, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -918,12 +918,12 @@ void tf32_hc_pernorm_gemm(
         else if ((depth / 64 / splits >= 16) && (static_cast<int64_t>(rows) >= static_cast<int64_t>(properties.multiProcessorCount) * 64) && (columns <= 16)) {
             const dim3 grid((rows + 63) / 64, splits, 1);
             if (columns == 8) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 64, 128, 2, true, 4, 4, false, false, false, 8, false, false, true, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 64, 128, 2, true, 4, 4, false, false, false, 8, false, false, true, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 16) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 64, 128, 2, true, 4, 4, false, false, false, 16, false, false, true, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 64, 128, 2, true, 4, 4, false, false, false, 16, false, false, true, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -931,56 +931,56 @@ void tf32_hc_pernorm_gemm(
         else if ((depth / 64 / splits >= 64) && (static_cast<int64_t>(rows) * splits > static_cast<int64_t>(properties.multiProcessorCount) * 32) && (columns >= 24)) {
             const dim3 grid((rows + 63) / 64, splits, 1);
             if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 64, 128, 4, true, 2, 4, false, false, false, 24, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 64, 128, 4, true, 2, 4, false, false, false, 24, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 64, 128, 4, true, 2, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 64, 128, 4, true, 2, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(1024), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
         }
         else if ((depth / 64 / splits >= 4) && (depth / 64 / splits <= 15) && (static_cast<int64_t>(rows) >= static_cast<int64_t>(properties.multiProcessorCount) * 48) && (columns >= 32) && (columns <= 32)) {
             const dim3 grid((rows + 79) / 80, splits, 1);
-            tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 80, 64, 1, true, 4, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(320), 0, stream>>>(
+            tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 80, 64, 1, true, 4, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(320), 0, stream>>>(
                 activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                 square_sum.data_ptr<float>(), rows, columns, depth, splits);
         }
         else if ((depth / 64 / splits >= 4) && (depth / 64 / splits <= 15) && (static_cast<int64_t>(rows) >= static_cast<int64_t>(properties.multiProcessorCount) * 4) && (columns >= 24)) {
             const dim3 grid((rows + 63) / 64, splits, 1);
             if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 64, 64, 1, true, 4, 4, false, false, true, 24, false, false, true, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 64, 64, 1, true, 4, 4, false, false, true, 24, false, false, true, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 64, 64, 1, true, 4, 4, false, false, true, 32, false, false, true, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 64, 64, 1, true, 4, 4, false, false, true, 32, false, false, true, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
         }
         else if ((depth / 64 / splits >= 4) && (depth / 64 / splits <= 15) && (static_cast<int64_t>(rows) >= static_cast<int64_t>(properties.multiProcessorCount) * 4) && (columns <= 8)) {
             const dim3 grid((rows + 31) / 32, splits, 1);
-            tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 32, 128, 2, true, 4, 4, false, false, false, 8, false, false, true, 0, false><<<grid, dim3(256), 0, stream>>>(
+            tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 32, 128, 2, true, 4, 4, false, false, false, 8, false, false, true, 0, false><<<grid, dim3(256), 0, stream>>>(
                 activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                 square_sum.data_ptr<float>(), rows, columns, depth, splits);
         }
         else if ((depth / 64 / splits >= 4) && (depth / 64 / splits <= 15) && (static_cast<int64_t>(rows) >= static_cast<int64_t>(properties.multiProcessorCount) * 16) && (columns <= 16) && (columns >= 16) && (depth / 64 % splits == 0 && depth / splits % 112 == 0)) {
             const dim3 grid((rows + 31) / 32, splits, 1);
-            tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 32, 112, 4, true, 1, 4, false, false, true, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+            tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 32, 112, 4, true, 1, 4, false, false, true, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                 activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                 square_sum.data_ptr<float>(), rows, columns, depth, splits);
         }
         else if ((depth / 64 / splits >= 4) && (depth / 64 / splits <= 15) && (static_cast<int64_t>(rows) >= static_cast<int64_t>(properties.multiProcessorCount) * 16) && (columns <= 16)) {
             const dim3 grid((rows + 63) / 64, splits, 1);
             if (columns == 8) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 64, 128, 2, true, 2, 4, false, false, false, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 64, 128, 2, true, 2, 4, false, false, false, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 16) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 64, 128, 2, true, 2, 4, false, false, false, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 64, 128, 2, true, 2, 4, false, false, false, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -988,22 +988,22 @@ void tf32_hc_pernorm_gemm(
         else {
             const dim3 grid((rows + 31) / 32, splits, 1);
             if (columns == 8) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 32, 128, 4, true, 2, 4, false, false, false, 8, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 32, 128, 4, true, 2, 4, false, false, false, 8, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 16) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<1, 32, 128, 4, true, 2, 4, false, false, false, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<1, 32, 128, 4, true, 2, 4, false, false, false, 16, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 24) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 32, 128, 4, true, 2, 4, false, false, false, 24, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 32, 128, 4, true, 2, 4, false, false, false, 24, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
             else if (columns == 32) {
-                tf32_hc_pernorm_gemm_gfx936_staged_kernel<2, 32, 128, 4, true, 2, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
+                tf32_hc_prenorm_gemm_gfx936_staged_kernel<2, 32, 128, 4, true, 2, 4, false, false, false, 32, false, false, false, 0, false><<<grid, dim3(512), 0, stream>>>(
                     activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                     square_sum.data_ptr<float>(), rows, columns, depth, splits);
             }
@@ -1012,11 +1012,11 @@ void tf32_hc_pernorm_gemm(
         const dim3 grid((rows + 63) / 64, splits);
         const dim3 block(256);
         if (columns <= 16) {
-            tf32_hc_pernorm_gemm_gfx936_kernel<1><<<grid, block, 0, stream>>>(
+            tf32_hc_prenorm_gemm_gfx936_kernel<1><<<grid, block, 0, stream>>>(
                 activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                 square_sum.data_ptr<float>(), rows, columns, depth, splits);
         } else {
-            tf32_hc_pernorm_gemm_gfx936_kernel<2><<<grid, block, 0, stream>>>(
+            tf32_hc_prenorm_gemm_gfx936_kernel<2><<<grid, block, 0, stream>>>(
                 activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
                 square_sum.data_ptr<float>(), rows, columns, depth, splits);
         }
