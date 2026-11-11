@@ -797,12 +797,15 @@ static void fp8_mega_moe_launch(
     //     L1 stays BN512 / 8 warps, only the L2 GEMM widens to 768 / 12 warps.
     // DG_MEGA_HT_L2W12=0 falls back to the BN512 / 8-warp L2 for A/B.
     const char* l2w12_env = std::getenv("DG_MEGA_HT_L2W12");
-    // Default-on only for the shape the feature was tuned on (hidden % 768 ==
-    // 512: six 768-wide tiles plus one 512-wide tail, e.g. V4.1's 5120).  The
-    // exact-tiling shapes (hidden % 768 == 0, e.g. hy4's 6144 = 8x768) were
-    // measured neutral to negative on this kernel, so they stay off unless
-    // DG_MEGA_HT_L2W12=1 is set explicitly.
-    const bool l2w12_default_on = (hidden % 768 == 512);
+    // hy4 is the shape whose default kernel path is W16 (see use_l1w16 below),
+    // so its other widening knobs must stay off unless asked for explicitly.
+    const bool is_hy4_shape = (num_topk == 8 && hidden == 6144 &&
+                               intermediate_hidden == 2048);
+    // L2-W12X stays OFF for hy4 by default: the exact-tiling 6144 = 8x768 shape
+    // measured neutral to negative here, and switching block_n_ht to 768 would
+    // bypass W16 entirely.  DG_MEGA_HT_L2W12=1 turns it on for A/B.  V4.1
+    // (hidden % 768 == 512) keeps its tuned default-on behaviour.
+    const bool l2w12_default_on = !is_hy4_shape && (hidden % 768 == 512);
     const bool use_l2w12 = (l2w12_env != nullptr)
         ? (std::atoi(l2w12_env) != 0) : l2w12_default_on;
     // L2 side tiles exactly as either 6x768 + 512 (hidden % 768 == 512, V4.1)
@@ -897,10 +900,22 @@ static void fp8_mega_moe_launch(
     // regression source (perf_history 2026-11-10 续3/续6/续8).  A-rereads drop
     // 8 -> 4 with unchanged A-LDS per column (16 warps x 4 fragments = 1024).
     const char* l1w16_env = std::getenv("DG_MEGA_HT_L1W16");
-    const bool use_l1w16 = (l1w16_env != nullptr) &&
-        (std::atoi(l1w16_env) != 0) && (block_m_ht == 128) && !is_int8 &&
-        (2 * intermediate_hidden) % 1024 == 0 &&
+    // Default-on for hy4: measured -11.5/-2.0/-8.2% on balanced 2K/4K/8K and
+    // only ~+1% under hot2 (vs +5~6% for the old 12-wave), see perf_history
+    // 续8/续9.  DG_MEGA_HT_L1W16=0 restores the 8-wave L1.  Shape gates are
+    // unconditional so an env value can only switch a valid instance off/on.
+    const bool l1w16_shape_ok = is_hy4_shape && (block_m_ht == 128) &&
+        !is_int8 && (2 * intermediate_hidden) % 1024 == 0 &&
         intermediate_hidden % 512 == 0;
+    // Capacity gate: the 4 x 1024-wide tiles need enough m-blocks per expert to
+    // fill 16 warps.  Same-batch A/B (perf_history 续10): +21% at 128, +22% at
+    // 256, -1.8% at 512, -4.9% at 1024, -11.5% at 2048 (balanced), so 1024 is
+    // the first clearly positive bucket.  DG_MEGA_HT_L1W16_MIN_TOKENS overrides.
+    const int64_t l1w16_min_tokens = std::getenv("DG_MEGA_HT_L1W16_MIN_TOKENS")
+        ? std::atoll(std::getenv("DG_MEGA_HT_L1W16_MIN_TOKENS")) : 1024;
+    const bool use_l1w16 = l1w16_shape_ok &&
+        (sel_tokens >= l1w16_min_tokens) &&
+        ((l1w16_env != nullptr) ? (std::atoi(l1w16_env) != 0) : true);
     // W16 + L2-W12X: L1 1024/16w (4 tiles) and L2 768/12w (8 tiles, 6144 =
     // 8x768, no tail).  L2 widening measured -1.5..-3.1% under skew (续6) and
     // should cancel the last ~1% W16 loss at 2048/4096; group stays 512.
