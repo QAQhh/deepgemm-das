@@ -981,7 +981,6 @@ setup(
     version=get_version(ROCM_HOME),
     description='DeepGEMM Library',
     keywords='GEMM',
-    license_files=['LICENSES/Apache-2.0', 'THIRD_PARTY_NOTICES.md'],
     packages=find_packages(),
     include_package_data=False,
     package_data={
