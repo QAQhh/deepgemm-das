@@ -1,7 +1,7 @@
 // Runtime GPU architecture detection for the operator dispatchers in
 // csrc/arch/wrapper.  Every shared operator file switches on the architecture
 // of the current device and forwards to the implementation namespace of the
-// matching arch folder (gfx92a / gfx936 / gfx938 / gfx936_gfx938_shared).
+// matching arch folder (gfx928 / gfx92a / gfx936 / gfx938 / gfx936_gfx938_shared).
 #pragma once
 
 #include <torch/extension.h>
@@ -21,11 +21,14 @@
 namespace deepgemm {
 namespace arch {
 
-enum class Arch { kGfx92a, kGfx936, kGfx938, kUnknown };
+enum class Arch { kGfx928, kGfx92a, kGfx936, kGfx938, kUnknown };
 
 inline Arch from_name(const char* name) {
   if (name == nullptr) {
     return Arch::kUnknown;
+  }
+  if (std::strncmp(name, "gfx928", 6) == 0) {
+    return Arch::kGfx928;
   }
   if (std::strncmp(name, "gfx92a", 6) == 0) {
     return Arch::kGfx92a;
@@ -53,6 +56,8 @@ inline Arch current() {
 
 inline const char* name(Arch arch) {
   switch (arch) {
+    case Arch::kGfx928:
+      return "gfx928";
     case Arch::kGfx92a:
       return "gfx92a";
     case Arch::kGfx936:

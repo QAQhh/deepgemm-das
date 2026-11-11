@@ -23,7 +23,7 @@ COMMON_SOURCES = [
 # Every operator that is registered with pybind lives under csrc/arch/wrapper.
 # Those files are architecture-agnostic hosts: they detect the runtime GPU
 # architecture and forward to the implementation of the matching arch folder
-# (gfx92a / gfx936 / gfx938 / gfx936_gfx938_shared), or report that the arch
+# (gfx928 / gfx92a / gfx936 / gfx938 / gfx936_gfx938_shared), or report that the arch
 # does not support the operator.
 WRAPPER_SOURCES = sorted(glob.glob('./csrc/arch/wrapper/*.cu'))
 
@@ -71,6 +71,11 @@ GFX92a_SOURCES = [
 ]
 
 
+GFX928_SOURCES = [
+    './csrc/arch/gfx928/tf32_hc_prenorm_gemm.cu',
+]
+
+
 GFX936_SOURCES = [
     './csrc/arch/gfx936/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx936/wfp4a16_masked_launch.cu',
@@ -112,6 +117,7 @@ SOURCE_GROUP_ORDER = [
     'wrapper',
     'gfx936_gfx938_shared',
     'gfx92a',
+    'gfx928',
     'gfx936',
     'gfx938',
 ]
@@ -120,6 +126,7 @@ SOURCE_GROUPS: Dict[str, List[str]] = {
     'common': COMMON_SOURCES,
     'wrapper': WRAPPER_SOURCES,
     'gfx936_gfx938_shared': GFX936_GFX938_SHARED_SOURCES,
+    'gfx928': GFX928_SOURCES,
     'gfx936': GFX936_SOURCES,
     'gfx938': GFX938_SOURCES,
     'gfx92a': GFX92a_SOURCES,
@@ -129,6 +136,7 @@ SOURCE_GROUP_ARCHS: Dict[str, Optional[Sequence[str]]] = {
     'common': None,
     'wrapper': None,
     'gfx936_gfx938_shared': ('gfx936', 'gfx938'),
+    'gfx928': ('gfx928',),
     'gfx936': ('gfx936',),
     'gfx938': ('gfx938',),
     'gfx92a': ('gfx92a',),
@@ -185,7 +193,7 @@ def _current_rocm_arch() -> Optional[str]:
 
 def _default_rocm_archs() -> List[str]:
     dtk_ver = int(str(dtk_version)[:4])
-    supported_archs = ['gfx936']
+    supported_archs = ['gfx928', 'gfx936']
     if dtk_ver >= 2604:  # dtk>=2604 can support gfx938
         supported_archs.append('gfx938')
     current_arch = _current_rocm_arch()
@@ -896,7 +904,7 @@ def get_extensions():
     arch_define_macros: List[tuple] = [
         (f'DEEPGEMM_ENABLE_{arch.upper()}', '1')
         for arch in target_archs
-        if arch in ('gfx92a', 'gfx936', 'gfx938')
+        if arch in ('gfx928', 'gfx92a', 'gfx936', 'gfx938')
     ]
     print(f'DeepGEMM target ROCm archs: {target_archs}')
     print(f'DeepGEMM sources: {len(sources)}')
