@@ -14,6 +14,46 @@ namespace deepgemm {
 using Float2 = float __attribute__((ext_vector_type(2)));
 using Float4 = float __attribute__((ext_vector_type(4)));
 
+__global__ void tf32_hc_prenorm_gemm_gfx936_small_fp32_kernel(
+    const __hip_bfloat16* activation,
+    const float* weight,
+    float* output,
+    float* square_sum,
+    int rows,
+    int columns,
+    int depth,
+    int splits) {
+    const int row = blockIdx.x;
+    const int split = blockIdx.y;
+    const int column = threadIdx.x / 8;
+    const int worker = threadIdx.x % 8;
+    const int blocks = depth / 64;
+    const int blocks_per_split = blocks / splits;
+    const int remaining_blocks = blocks % splits;
+    const int first_block = split * blocks_per_split + min(split, remaining_blocks);
+    const int begin = first_block * 64;
+    const int end = begin + (blocks_per_split + (split < remaining_blocks)) * 64;
+    float accumulator = 0;
+    float square_accumulator = 0;
+    for (int inner = begin + worker; inner < end; inner += 8) {
+        const float left = static_cast<float>(activation[static_cast<int64_t>(row) * depth + inner]);
+        const float right = weight[static_cast<int64_t>(column) * depth + inner];
+        accumulator = fmaf(left, right, accumulator);
+        square_accumulator = fmaf(left, left, square_accumulator);
+    }
+    for (int offset = 4; offset > 0; offset /= 2) {
+        accumulator += __shfl_down(accumulator, offset, 8);
+        square_accumulator += __shfl_down(square_accumulator, offset, 8);
+    }
+    if (worker == 0) {
+        const int64_t split_row = static_cast<int64_t>(split) * rows + row;
+        output[split_row * columns + column] = accumulator;
+        if (column == 0) {
+            square_sum[split_row] = square_accumulator;
+        }
+    }
+}
+
 template <int ColumnTiles>
 __global__ void tf32_hc_prenorm_gemm_gfx936_kernel(
     const __hip_bfloat16* activation,
@@ -701,6 +741,14 @@ void tf32_hc_prenorm_gemm(
     }
     const hipStream_t stream = at::cuda::getCurrentCUDAStream();
     const auto* activation_pointer = reinterpret_cast<const __hip_bfloat16*>(activation.data_ptr<c10::BFloat16>());
+    if (rows < 16 && depth <= 128) {
+        const dim3 grid(rows, splits);
+        tf32_hc_prenorm_gemm_gfx936_small_fp32_kernel<<<grid, dim3(columns * 8), 0, stream>>>(
+            activation_pointer, weight.data_ptr<float>(), output.data_ptr<float>(),
+            square_sum.data_ptr<float>(), rows, columns, depth, splits);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
     const bool aligned_inputs = (reinterpret_cast<uintptr_t>(activation_pointer) % 16 == 0) &&
                                 (reinterpret_cast<uintptr_t>(weight.data_ptr<float>()) % 16 == 0);
     if (aligned_inputs) {
