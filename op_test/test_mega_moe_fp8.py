@@ -28,7 +28,10 @@ import deepgemm.mega as megamoe
 # (expected_tokens_per_expert vs DG_MEGA_HT_EXPECTED/--THRESHOLD, default
 # 13.0 in expected units).  There is no python-side fused threshold anymore.
 # DeepEP normal buffer size and config (aligned with HCU baseline)
-DEEPEP_BUFFER_BYTES = int(2.0e9)
+# Supernode EP16: DeepEP normal-mode NVL buffer is mapped once per peer, so
+# 2 GiB x 15 peers can exhaust the mapping space on a 16-card node. Allow an
+# explicit smaller cap while keeping the 8-card default unchanged.
+DEEPEP_BUFFER_BYTES = int(float(os.environ.get("DG_DEEPEP_BUFFER_BYTES", "2.0e9")))
 DEEPEP_CONFIG = (24, 8, 256)
 DEEPEP_EXPERT_ALIGNMENT = 256
 ACTIVATION_CLAMP = 10.0
@@ -895,16 +898,24 @@ def test(
     async_mode: bool,
     debug_mode: bool,
     print_recv_counts: bool,
+    rank_offset: int = 0,
 ):
+    # Supernode: mp.spawn hands us the node-local rank (0..local_nproc-1),
+    # which is also the local HIP device id. Everything below -- process-group
+    # rank, SymmBuffer peer index, fp8_mega_moe(rank_idx=...), token counts --
+    # uses the GLOBAL rank, so rebind rank_idx and keep local_device apart.
+    local_device = rank_idx
+    rank_idx = rank_offset + rank_idx
+
     # init dist env
     def init(rank_idx: int):
-        os.environ["MASTER_ADDR"] = "localhost"
-        os.environ["MASTER_PORT"] = os.environ.get("MASTER_PORT", "29500")
+        os.environ.setdefault("MASTER_ADDR", "localhost")
+        os.environ.setdefault("MASTER_PORT", "29500")
         print(f"[rank {rank_idx}] >>> calling dist.init_process_group(nccl, rank_idx={rank_idx}, world_size={num_ranks})", flush=True)
         dist.init_process_group("nccl", rank=rank_idx, world_size=num_ranks)
         print(f"[rank {rank_idx}] <<< dist.init_process_group done", flush=True)
-        torch.cuda.set_device(rank_idx)
-        print(f"[rank {rank_idx}] <<< cuda.set_device({rank_idx}) done, current={torch.cuda.current_device()}", flush=True)
+        torch.cuda.set_device(local_device)
+        print(f"[rank {rank_idx}] <<< cuda.set_device({local_device}) done, current={torch.cuda.current_device()}", flush=True)
         group = dist.group.WORLD
         print(f"[rank {rank_idx}] <<< got WORLD group", flush=True)
         return group
@@ -914,7 +925,7 @@ def test(
     print(
         f"[rank {rank_idx}] HIP_VISIBLE_DEVICES={os.environ.get('HIP_VISIBLE_DEVICES', '<unset>')} "
         f"device_id={torch.cuda.current_device()} "
-        f"device_name={torch.cuda.get_device_name(rank_idx)}",
+        f"device_name={torch.cuda.get_device_name(local_device)}",
         flush=True,
     )
 
@@ -1216,6 +1227,50 @@ def test(
         print(f"[rank {rank_idx}] DG_HOT_RANK={_hot_ranks_env}: forced all topk onto "
               f"{_A} experts [{int(_allowed.min())},{int(_allowed.max())}] "
               f"(actual idx {int(topk_idx.min())}-{int(topk_idx.max())})", flush=True)
+    # DG_HOT_MULT=<m>: make ONE rank receive m times the balanced-average
+    # amount of ROUTED ROWS. The unit is one (token, topk) slot = one pool row
+    # = one cross-rank transfer: if two topk slots of the same token land on
+    # two local experts of one rank, that is TWO rows and TWO transfers (no
+    # dedup). Under uniform routing each rank receives total_slots/num_ranks
+    # rows, so we place a fraction m/num_ranks of ALL slots on the hot rank
+    # and spread the rest uniformly over the other ranks.
+    _hot_mult = float(os.environ.get("DG_HOT_MULT", "0"))
+    if _hot_mult > 0:
+        _epr = num_experts // num_ranks
+        _hot_r = int(os.environ.get("DG_HOT_RECV_RANK", "0"))
+        assert 0 <= _hot_r < num_ranks, f"DG_HOT_RECV_RANK={_hot_r} out of range"
+        _p_slot = min(1.0, _hot_mult / num_ranks)
+        _dev = torch.cuda.current_device()
+        # Distinct candidate experts per token from the hot block and from the
+        # other blocks. The two sets are disjoint, so every token still has
+        # num_topk distinct experts no matter which slots are marked hot.
+        _hot_cand = torch.rand(tokens_local, _epr, device=_dev) \
+                        .topk(num_topk, dim=-1).indices + _hot_r * _epr
+        _cold_cand = torch.rand(tokens_local, num_experts - _epr, device=_dev) \
+                         .topk(num_topk, dim=-1).indices
+        _cold_cand = _cold_cand + (_cold_cand >= _hot_r * _epr).long() * _epr
+        _use_hot = torch.rand(tokens_local, num_topk, device=_dev) < _p_slot
+        topk_idx = torch.where(_use_hot, _hot_cand, _cold_cand) \
+                       .contiguous().to(torch.int64)
+        topk_weights = torch.softmax(
+            torch.randn(tokens_local, num_topk, device=_dev), dim=-1).float()
+        _local_share = ((topk_idx // _epr) == _hot_r).float().mean().item()
+        print(f"[rank {rank_idx}] DG_HOT_MULT={_hot_mult:g} hot_rank={_hot_r} "
+              f"target_slot_frac={_p_slot:.4f} (avg={1.0 / num_ranks:.4f}) "
+              f"local_slot_mult={_local_share * num_ranks:.4f}x", flush=True)
+        # Ground truth of the RECEIVED amount: sum the (token,topk) rows
+        # destined for each rank over all ranks. This includes duplicates,
+        # i.e. exactly what dispatch/pull has to transfer.
+        _dst = (topk_idx.clamp(min=0) // _epr).flatten()
+        _rows = torch.bincount(_dst, minlength=num_ranks).float()
+        dist.all_reduce(_rows, op=dist.ReduceOp.SUM)
+        _avg = _rows.sum() / num_ranks
+        if rank_idx == 0:
+            print(f"[HOT_RECV_VERIFY] rows_per_rank="
+                  f"{[int(v) for v in _rows.tolist()]} avg={_avg:.0f} "
+                  f"hot_rank={_hot_r} hot_rows={_rows[_hot_r]:.0f} "
+                  f"MULT={(_rows[_hot_r] / _avg).item():.4f}x "
+                  f"(target {_hot_mult:g}x)", flush=True)
     # DG_TOPK1=1: route each token to only its first expert (rest = -1/0),
     # isolating a single-expert path for precision debugging.
     if os.environ.get("DG_TOPK1", "0") == "1":
@@ -1681,6 +1736,17 @@ if __name__ == "__main__":
     local_tokens = int(sys.argv[2]) if len(sys.argv) > 2 else 512
     print_recv_counts = "--print-recv-counts" in sys.argv[3:]
 
+    # Supernode launch: one launcher per node, each owning local_nproc HCUs.
+    # Set MASTER_ADDR / MASTER_PORT / DG_MEGA_NODE_RANK per node; num_ranks
+    # above is the GLOBAL world size (e.g. 32 for two 16-card nodes).
+    nnodes = int(os.environ.get("DG_MEGA_NNODES", "1"))
+    node_rank = int(os.environ.get("DG_MEGA_NODE_RANK", "0"))
+    assert num_ranks % nnodes == 0, (
+        f"num_ranks={num_ranks} must be divisible by DG_MEGA_NNODES={nnodes}"
+    )
+    local_nproc = num_ranks // nnodes
+    rank_offset = node_rank * local_nproc
+
     # Default shape = the deployed V4.1 MoE (48 experts/rank), so a plain
     # `python3 op_test/test_mega_moe_fp8.py 8 4096` runs the production config
     # without any environment variable.
@@ -1707,7 +1773,8 @@ if __name__ == "__main__":
             True,   # async_mode
             False,  # debug_mode
             print_recv_counts,
+            rank_offset,
         ),
-        nprocs=num_ranks,
+        nprocs=local_nproc,
         join=True,
     )

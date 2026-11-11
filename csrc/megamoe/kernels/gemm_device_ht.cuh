@@ -778,7 +778,8 @@ __device__ void gemm_ht_tile_bm128_bk64(
 template <int32_t N, int K,
           int BLOCK_M = 128, int BLOCK_N = 256, int BLOCK_K = 64,
           int NUM_WARPS = 8, bool kIsInt8 = false,
-          bool kAllWaveBarrier = false, int kAStagesArg = 3>
+          bool kAllWaveBarrier = false, int kAStagesArg = 3,
+          int kGroupSizeArg = 0, bool kAbsNColBaseArg = false>
 __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -800,12 +801,21 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     volatile uint32_t* p_bar_count,
     volatile uint32_t* p_bar_sense,
     const float activation_clamp,
-    const bool fast_math)
+    const bool fast_math,
+    const int32_t n_col_base = 0)
 {
     constexpr int kMmacRows = 16;
     constexpr int kMmacCols = 16;
     constexpr int kMmacVgprs = 4;
-    static_assert(BLOCK_M % kMmacRows == 0 && BLOCK_N % (NUM_WARPS * kMmacCols) == 0 &&
+    // Non-uniform N-fragment split (examples at kNFragments below): a tile whose
+    // width does not divide by NUM_WARPS * 16 still covers every column -- the
+    // lowest warp ids simply take one fragment more than the rest.
+    constexpr int kTotalFrags = BLOCK_N / kMmacCols;
+    constexpr int kBaseFrags = kTotalFrags / NUM_WARPS;
+    constexpr int kExtraFrags = kTotalFrags % NUM_WARPS;
+    constexpr bool kNonUniformFrags = (kExtraFrags != 0);
+    static_assert(BLOCK_M % kMmacRows == 0 &&
+                  (kNonUniformFrags || BLOCK_N % (NUM_WARPS * kMmacCols) == 0) &&
                   BLOCK_K % 64 == 0 && N % kMmacCols == 0,
                   "tile dims must divide evenly by the MMA fragment sizes");
     constexpr int kMSubtiles = BLOCK_M / kMmacRows;  // 8
@@ -813,6 +823,12 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     constexpr int kKLoops = BLOCK_K / 32;            // 2
     constexpr int kK64Loops = BLOCK_K / kK64Tile;    // 1
     constexpr int kNFragments = BLOCK_N / (NUM_WARPS * kMmacCols);  // 2 or 4
+    // Per-warp upper bound of the split.  The 256-wide L1 tail on 12 warps has
+    // 256 / 16 = 16 fragments over 12 warps: warp 0..3 takes 2 (16 out cols),
+    // warp 4..11 takes 1 (8 out cols) -> 4*16 + 8*8 = 128 = one quant group.
+    // Uniform tiles have kExtraFrags == 0, so every use below folds back to the
+    // original constant and their codegen stays bit-identical.
+    constexpr int kNFragMax = kNonUniformFrags ? (kBaseFrags + 1) : kNFragments;
     constexpr int kAStageBytes = BLOCK_M * BLOCK_K;
     constexpr int kAStages = kAStagesArg;
     constexpr int kALdsTotalBytes = kAStages * kAStageBytes;
@@ -820,11 +836,19 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     constexpr int kALdsRowPairStride = 128;
 
     static_assert(kMSubtiles >= 4, "expects at least 4 M-subtiles (BM>=64)");
-    static_assert(kNFragments >= 1 && kNFragments <= 4, "BN256/512 expects 1..4 N-fragments per warp");
+    static_assert(kNFragMax >= 1 && kNFragMax <= 4,
+                  "BN256/512 expects at most 4 N-fragments per warp");
     static_assert(kK64Loops == 1, "BK64 expects 1 K64 loop");
-    static_assert(NUM_WARPS * kNFragments * 8 == BLOCK_N / 2,
+    static_assert(kNonUniformFrags
+                      ? (kTotalFrags * 8 == BLOCK_N / 2 && kBaseFrags >= 1)
+                      : (NUM_WARPS * kNFragments * 8 == BLOCK_N / 2),
                   "warps must exactly cover the SwiGLU output width");
-    constexpr int kGS = BLOCK_N / 2;  // one group per call's output width
+    // Group size = SwiGLU output width covered by one amax/scale.  Defaults to
+    // one group per call (BLOCK_N/2).  A caller may pass a smaller value so a
+    // single tile emits several groups -- required when the L1 tile is 768
+    // wide but `intermediate_hidden` only admits a 128-channel group
+    // (hy4: 2048 % 384 != 0, so the 12-wave tile must write 3 groups of 128).
+    constexpr int kGS = (kGroupSizeArg != 0) ? kGroupSizeArg : (BLOCK_N / 2);
 
     // Stage barrier for the 3-stage pipeline.  s_barrier only waits for
     // wave arrival -- it does NOT drain the wait counters -- so the
@@ -852,7 +876,42 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             (my_wid * kMmacRows < BLOCK_M) &&
             (kALoadsPerWarp == 1 ||
              my_wid * kMmacRows + NUM_WARPS * kMmacRows < BLOCK_M);
-        if constexpr (kAllWaveBarrier) {
+        if constexpr (kNonUniformFrags) {
+            // Non-uniform split: a warp owns kBaseFrags or kBaseFrags + 1 B
+            // fragments, so its vmcnt allowance must match its own count --
+            // one spare slot would let a stale B load survive the barrier and
+            // feed the next tile's mma.
+            const int b_frags = kBaseFrags + ((my_wid < kExtraFrags) ? 1 : 0);
+            if (b_frags > kBaseFrags) {
+                if constexpr (kAllWaveBarrier) {
+                    if (full_a && n_a_issued)
+                        wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kBaseFrags + 1>();
+                    else
+                        wait_vmcnt_all_barrier_ht<kBaseFrags + 1>();
+                } else {
+                    if (full_a && n_a_issued)
+                        wait_vmcnt_subset_barrier_ht<kALoadsPerWarp + kBaseFrags + 1>(
+                            p_bar_count, p_bar_sense, NUM_WARPS);
+                    else
+                        wait_vmcnt_subset_barrier_ht<kBaseFrags + 1>(
+                            p_bar_count, p_bar_sense, NUM_WARPS);
+                }
+            } else {
+                if constexpr (kAllWaveBarrier) {
+                    if (full_a && n_a_issued)
+                        wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kBaseFrags>();
+                    else
+                        wait_vmcnt_all_barrier_ht<kBaseFrags>();
+                } else {
+                    if (full_a && n_a_issued)
+                        wait_vmcnt_subset_barrier_ht<kALoadsPerWarp + kBaseFrags>(
+                            p_bar_count, p_bar_sense, NUM_WARPS);
+                    else
+                        wait_vmcnt_subset_barrier_ht<kBaseFrags>(
+                            p_bar_count, p_bar_sense, NUM_WARPS);
+                }
+            }
+        } else if constexpr (kAllWaveBarrier) {
             if (full_a && n_a_issued)
                 wait_vmcnt_all_barrier_ht<kALoadsPerWarp + kNFragments>();
             else
@@ -885,10 +944,30 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const int lane_row = lane_id & 15;
     const int lane_group = lane_id >> 4;
 
-    const int n_block_start = tile_n * BLOCK_N;
+    // Mixed L1 tiling passes an absolute column base: its tile_n stays inside
+    // the scheduler's n-block range while the B columns still land on the
+    // trailing segment.  Uniform tiles fold this straight back to the original
+    // expression (kAbsNColBaseArg is a compile-time constant).
+    const int n_block_start = kAbsNColBaseArg ? n_col_base : (tile_n * BLOCK_N);
     const int m_block_start = tile_m * BLOCK_M;
     const int k_tiles = K / BLOCK_K;
     const int b_n_tiles = N / kMmacCols;
+
+    // Fragments this warp owns.  Uniform tiles fold this to kNFragments (a
+    // compile-time constant), so every loop below keeps its original trip
+    // count; only the non-uniform tail evaluates the split at runtime.
+    const int my_frags = kNonUniformFrags
+        ? (kBaseFrags + ((warp_id < kExtraFrags) ? 1 : 0))
+        : kNFragments;
+    // First fragment index of this warp (16 raw columns each), the SwiGLU
+    // output column base it owns (8 out cols per fragment) and its width.
+    const int my_frag_start = kNonUniformFrags
+        ? ((warp_id < kExtraFrags)
+               ? warp_id * (kBaseFrags + 1)
+               : kExtraFrags * (kBaseFrags + 1) +
+                     (warp_id - kExtraFrags) * kBaseFrags)
+        : warp_id * kNFragments;
+    const int my_out_base = my_frag_start * 8;
 
     // A LDS addresses
     constexpr int kNumALoadsPerWarp = (kMSubtiles + NUM_WARPS - 1) / NUM_WARPS;
@@ -901,7 +980,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
 
     // N base for this warp
     const int logical_n_base =
-        n_block_start + warp_id * kNFragments * kMmacCols + (lane_id & 15);
+        n_block_start + my_frag_start * kMmacCols + (lane_id & 15);
 
     // B byte offset is affine in the K-tile index: b_k = KT*64+lane_group*16
     // stays inside one 64-row band, so b_k_band==KT, b_k_mid==lane_group and
@@ -917,13 +996,14 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         (logical_n_base & (kMmacCols - 1)) * 16;
     constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
-    // Accumulators
+    // Accumulators.  The non-uniform split sizes this by the per-warp maximum,
+    // so the light warps carry one idle fragment's worth of VGPRs (8 for BM128).
     using MmaT = GemmMmaTraits<kIsInt8>;
-    typename MmaT::acc_t acc[kMSubtiles][kNFragments];
+    typename MmaT::acc_t acc[kMSubtiles][kNFragMax];
     #pragma unroll
     for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {
         #pragma unroll
-        for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
+        for (int n_frag = 0; n_frag < kNFragMax; ++n_frag) {
             acc[m_loop][n_frag] = MmaT::zero();
         }
     }
@@ -967,14 +1047,19 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             } \
         } while (0)
 
+    // Fragment trip count is kNFragMax with a guard that folds away on
+    // uniform tiles (kNonUniformFrags == false), so their codegen is
+    // unchanged; the non-uniform tail only issues the fragments its warp owns.
     #define LOAD_B_TILE_HT(KT, B_SEL)                                          \
         do {                                                                   \
             _Pragma("unroll")                                                  \
-            for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {             \
-                buffer_load_i32x4_ht(matrixB_w6, B_SEL(n_frag).i32x4,          \
-                                     b_off_base0 +                           \
-                                     (n_frag) * kBOffFragStep +             \
-                                     (KT) * b_stride_bytes);                 \
+            for (int n_frag = 0; n_frag < kNFragMax; ++n_frag) {               \
+                if (!kNonUniformFrags || n_frag < my_frags) {                  \
+                    buffer_load_i32x4_ht(matrixB_w6, B_SEL(n_frag).i32x4,      \
+                                         b_off_base0 +                         \
+                                         (n_frag) * kBOffFragStep +           \
+                                         (KT) * b_stride_bytes);               \
+                }                                                              \
             }                                                                  \
         } while (0)
 
@@ -1003,14 +1088,16 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                                               a_regs[(m_loop + 2) & 3]);       \
                 }                                                              \
                 _Pragma("unroll")                                              \
-                for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {         \
-                    const BOperandHT& b_reg = B_SEL(n_frag);                   \
-                    acc[m_loop][n_frag] = MmaT::mma(                           \
-                        a_regs[compute_slot].fp8x8[0], b_reg.fp8x8[0],         \
-                        acc[m_loop][n_frag]);                                  \
-                    acc[m_loop][n_frag] = MmaT::mma(                           \
-                        a_regs[compute_slot].fp8x8[1], b_reg.fp8x8[1],         \
-                        acc[m_loop][n_frag]);                                  \
+                for (int n_frag = 0; n_frag < kNFragMax; ++n_frag) {           \
+                    if (!kNonUniformFrags || n_frag < my_frags) {              \
+                        const BOperandHT& b_reg = B_SEL(n_frag);               \
+                        acc[m_loop][n_frag] = MmaT::mma(                       \
+                            a_regs[compute_slot].fp8x8[0], b_reg.fp8x8[0],     \
+                            acc[m_loop][n_frag]);                              \
+                        acc[m_loop][n_frag] = MmaT::mma(                       \
+                            a_regs[compute_slot].fp8x8[1], b_reg.fp8x8[1],     \
+                            acc[m_loop][n_frag]);                              \
+                    }                                                          \
                 }                                                              \
                 if (m_loop + 2 < kMSubtiles) {                                 \
                     wait_lgkmcnt_one_ht();                                     \
@@ -1095,11 +1182,32 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // [warp_id*kNFragments*8, warp_id*kNFragments*8 + kNFragments*8).
     // =========================================================================
     constexpr int kOutPerWarp = kNFragments * 8;
-    static_assert(kGS % kOutPerWarp == 0, "quant group must cover a whole number of warps");
-    constexpr int kWarpsPerGroup = kGS / kOutPerWarp;  // == NUM_WARPS
-    const int out_base = tile_n * (BLOCK_N / 2);
+    static_assert(kNonUniformFrags || (kGS % kOutPerWarp == 0),
+                  "quant group must cover a whole number of warps");
+    // A non-uniform tile emits exactly one group over all NUM_WARPS warps, so
+    // heavy and light warps take part in the same amax reduction.
+    static_assert(!kNonUniformFrags || (kGS == kTotalFrags * 8),
+                  "non-uniform split requires the tile to emit exactly one group");
+    constexpr int kWarpsPerGroup =
+        kNonUniformFrags ? static_cast<int>(NUM_WARPS) : (kGS / kOutPerWarp);
+    static_assert(kWarpsPerGroup <= static_cast<int>(NUM_WARPS),
+                  "one quant group must not span more warps than the tile has");
+    const int out_base = kAbsNColBaseArg
+        ? (n_col_base / 2) : (tile_n * (BLOCK_N / 2));
     const int group_warp_base = (warp_id / kWarpsPerGroup) * kWarpsPerGroup;
-    const int group_idx = out_base / kGS;  // == tile_n
+    // One group per kWarpsPerGroup warps: when kGS == BLOCK_N/2 that is every
+    // warp and group_idx == tile_n; a smaller kGS makes the tile emit several
+    // groups (hy4 L1 12-wave: 768-wide tile -> 3 groups of 128).
+    // The single-group form keeps the exact pre-L1W12 expression so the
+    // production epilogue generates identical code (no extra
+    // warp_id/kWarpsPerGroup divide, which the compiler cannot fold because it
+    // does not know warp_id < NUM_WARPS).
+    int group_idx;
+    if constexpr (kWarpsPerGroup == static_cast<int>(NUM_WARPS)) {
+        group_idx = out_base / kGS;
+    } else {
+        group_idx = out_base / kGS + warp_id / kWarpsPerGroup;
+    }
 
     // Out-col base of this lane within its warp: lg0->0, lg1->4, lg2/3 mirror
     // lg0/lg1 (they recompute the same SwiGLU values for the other half).
@@ -1110,7 +1218,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // progressively as each (m,n) fragment is consumed; the packed values
     // carry the same bf16 precision the GMEM staging used.  N-fragments are
     // processed in two halves so acc[m][first-half] dies early.
-    constexpr int kFragHalf = (kNFragments + 1) / 2;
+    constexpr int kFragHalf = (kNFragMax + 1) / 2;
     // Row-round count of the fused epilogue.  2 (historical) keeps
     // silu_pk[kMSubtiles/2][kNFragments] live (32 VGPR for BM128/BN512); 4
     // cuts that to 16 VGPR -- the headroom that removes the last VGPR spills
@@ -1146,11 +1254,11 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     for (int mh = 0; mh < (kMSubtiles + kMHalf - 1) / kMHalf; ++mh) {
     // Phase 1: dequant + SwiGLU -> packed BF16 silu values in regs.
     float part[kMHalf];
-    uint64_t silu_pk[kMHalf][kNFragments];
+    uint64_t silu_pk[kMHalf][kNFragMax];
     #pragma unroll
     for (int m_loc = 0; m_loc < kMHalf; ++m_loc) part[m_loc] = 0.0f;
     #pragma unroll
-    for (int half = 0; half * kFragHalf < kNFragments; ++half) {
+    for (int half = 0; half * kFragHalf < kNFragMax; ++half) {
         #pragma unroll
         for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
             const int m_loop = mh * kMHalf + m_loc;
@@ -1161,9 +1269,10 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             const float row_scale = row_ok ? matrixA_scale[row] : 0.0f;
             #pragma unroll
             for (int n_frag = half * kFragHalf;
-                 n_frag < min((half + 1) * kFragHalf, kNFragments); ++n_frag) {
+                 n_frag < min((half + 1) * kFragHalf, kNFragMax); ++n_frag) {
+                if (kNonUniformFrags && n_frag >= my_frags) break;
                 const int col_base = n_block_start +
-                    warp_id * kNFragments * kMmacCols +
+                    my_frag_start * kMmacCols +
                     n_frag * kMmacCols + lane_group * kMmacVgprs;
                 uint64_t sv;
                 #pragma unroll
@@ -1238,9 +1347,10 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         const float scale = clamped_amax / qmax;
         const float inv_scale = qmax / clamped_amax;
 
-        uint32_t packed[kNFragments];
+        uint32_t packed[kNFragMax];
         #pragma unroll
-        for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {
+        for (int n_frag = 0; n_frag < kNFragMax; ++n_frag) {
+            if (kNonUniformFrags && n_frag >= my_frags) break;
             const hip_bfloat16* svb =
                 reinterpret_cast<const hip_bfloat16*>(&silu_pk[m_loc][n_frag]);
             float q[kMmacVgprs];
@@ -1270,21 +1380,56 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             packed[n_frag] = p;
         }
 
-        // Repack: row's kOutPerWarp out cols are spread over lanes r/r+16
-        // (frag pairs). Gather into lane r for 16B chunks.
+        // Repack: the warp's out cols are spread over lanes r/r+16 (frag
+        // pairs).  A two-fragment warp gathers one 16B chunk, the light warps
+        // of a non-uniform split own 8 columns and emit one 8B store.  All
+        // indices stay compile-time so packed[] never spills to local memory.
         if (row_ok) {
-            #pragma unroll
-            for (int chunk = 0; chunk < kOutPerWarp / 16; ++chunk) {
-                uint4 v4;
-                v4.x = __shfl(packed[chunk * 2 + 0], lane_id);
-                v4.y = __shfl(packed[chunk * 2 + 0], lane_id + 16);
-                v4.z = __shfl(packed[chunk * 2 + 1], lane_id);
-                v4.w = __shfl(packed[chunk * 2 + 1], lane_id + 16);
-                if (lane_id < 16) {
-                    *reinterpret_cast<uint4*>(
-                        l2_token_out +
-                        static_cast<int64_t>(m_idx + row_local) * ih +
-                        out_base + warp_id * kOutPerWarp + chunk * 16) = v4;
+            if constexpr (kNonUniformFrags) {
+                #pragma unroll
+                for (int pair = 0; pair < kNFragMax / 2; ++pair) {
+                    if (pair * 2 + 1 < my_frags) {
+                        uint4 v4;
+                        v4.x = __shfl(packed[pair * 2 + 0], lane_id);
+                        v4.y = __shfl(packed[pair * 2 + 0], lane_id + 16);
+                        v4.z = __shfl(packed[pair * 2 + 1], lane_id);
+                        v4.w = __shfl(packed[pair * 2 + 1], lane_id + 16);
+                        if (lane_id < 16) {
+                            *reinterpret_cast<uint4*>(
+                                l2_token_out +
+                                static_cast<int64_t>(m_idx + row_local) * ih +
+                                out_base + my_out_base + pair * 16) = v4;
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int f = 0; f < kNFragMax; ++f) {
+                    if ((my_frags & 1) && f == my_frags - 1) {
+                        uint2 v2;
+                        v2.x = __shfl(packed[f], lane_id);
+                        v2.y = __shfl(packed[f], lane_id + 16);
+                        if (lane_id < 16) {
+                            *reinterpret_cast<uint2*>(
+                                l2_token_out +
+                                static_cast<int64_t>(m_idx + row_local) * ih +
+                                out_base + my_out_base + f * 8) = v2;
+                        }
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int chunk = 0; chunk < kOutPerWarp / 16; ++chunk) {
+                    uint4 v4;
+                    v4.x = __shfl(packed[chunk * 2 + 0], lane_id);
+                    v4.y = __shfl(packed[chunk * 2 + 0], lane_id + 16);
+                    v4.z = __shfl(packed[chunk * 2 + 1], lane_id);
+                    v4.w = __shfl(packed[chunk * 2 + 1], lane_id + 16);
+                    if (lane_id < 16) {
+                        *reinterpret_cast<uint4*>(
+                            l2_token_out +
+                            static_cast<int64_t>(m_idx + row_local) * ih +
+                            out_base + warp_id * kOutPerWarp + chunk * 16) = v4;
+                    }
                 }
             }
         }

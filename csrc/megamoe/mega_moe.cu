@@ -3,6 +3,7 @@
 // Provides:
 //   - IPC buffer allocation (allocate_hip_ipc_buffer, open_hip_ipc_handles)
 //   - IPC signal buffer allocation (allocate_hip_ipc_signal_buffer)
+//   - Supernode Fabric/RPC buffer allocation (allocate_hip_fabric_*)
 //   - Peer pointer installation (set_mega_moe_peer_ptrs)
 //   - Buffer size calculation (get_symm_buffer_size_for_mega_moe)
 //   - Fused kernel launch (fp8_mega_moe)
@@ -16,6 +17,12 @@
 #include <torch/python.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <hip/hip_runtime.h>
+
+// Supernode (cross-node) peer memory: DTK HIP fabric shareable handles.
+// Always compiled; DG_MEGA_PEER_MEMORY selects the transport at runtime,
+// with HIP IPC as the default.
+#include <cstring>
+#include <hip/hip_hsa_ext.h>
 
 #include "kernels/params.h"
 #include "kernels/workspace.cuh"
@@ -197,6 +204,97 @@ allocate_hip_ipc_signal_buffer(int64_t num_bytes) {
 static void free_hip_ipc_signal_buffer(int64_t ptr) {
     if (ptr != 0)
         DG_HIP_CHECK(hipFree(reinterpret_cast<void*>(ptr)));
+}
+
+// ============================================================================
+// Supernode peer memory (DTK HIP fabric handles)
+//
+// HIP IPC handles only reach GPUs of one node; on a supernode the ranks span
+// hosts, so buffers are exported with hipHsaExtRpcMemoryCreate() and attached
+// per peer with hipHsaExtRpcMemoryAttachDevice() (<hip/hip_hsa_ext.h>), so no
+// HSA headers or hsa-runtime64 linkage are needed. The result is plain device
+// pointers, so set_mega_moe_peer_ptrs() and comm.cuh are unchanged.
+//
+// Always compiled. HIP IPC is the default; DG_MEGA_PEER_MEMORY=rpc selects
+// this path at runtime. Both transports allocate uncached device memory.
+// ============================================================================
+
+// Fabric exports must be 2 MiB aligned; exporting the unaligned size makes
+// remote attaches fail (observed on the supernode branch).
+static int64_t align_fabric_bytes(int64_t num_bytes) {
+    constexpr int64_t kFabricAlignmentBytes = 2 * 1024 * 1024;
+    return (num_bytes + kFabricAlignmentBytes - 1) & ~(kFabricAlignmentBytes - 1);
+}
+
+static pybind11::bytes make_fabric_handle_bytes(void* ptr, int64_t num_bytes) {
+    TORCH_CHECK(num_bytes > 0, "fabric buffer size must be positive");
+    hipFabricHandle_t handle{};
+    DG_HIP_CHECK(hipHsaExtRpcMemoryCreate(
+        ptr, static_cast<size_t>(num_bytes), &handle));
+    return pybind11::bytes(reinterpret_cast<const char*>(&handle),
+                           sizeof(hipFabricHandle_t));
+}
+
+// Both IPC and fabric use hipDeviceMallocUncached. Fine-grained buffers let
+// local writes linger in the writer's L2, so remote reads see stale DRAM data
+// and remote stores/atomics can be dropped under load.
+static void* alloc_fabric_memory(int64_t* alloc_bytes, int64_t num_bytes) {
+    *alloc_bytes = align_fabric_bytes(num_bytes);
+    void* ptr = nullptr;
+    DG_HIP_CHECK(hipExtMallocWithFlags(
+        &ptr, static_cast<size_t>(*alloc_bytes), hipDeviceMallocUncached));
+    DG_HIP_CHECK(hipMemset(ptr, 0, static_cast<size_t>(*alloc_bytes)));
+    return ptr;
+}
+
+static std::tuple<torch::Tensor, int64_t, pybind11::bytes>
+allocate_hip_fabric_buffer(int64_t num_bytes) {
+    TORCH_CHECK(num_bytes > 0, "num_bytes must be positive");
+    int64_t alloc_bytes = 0;
+    void* ptr = alloc_fabric_memory(&alloc_bytes, num_bytes);
+    auto tensor = torch::from_blob(
+        ptr, {num_bytes},
+        torch::TensorOptions().dtype(torch::kInt8).device(torch::kCUDA));
+    return {tensor, reinterpret_cast<int64_t>(ptr),
+            make_fabric_handle_bytes(ptr, alloc_bytes)};
+}
+
+static std::tuple<int64_t, pybind11::bytes>
+allocate_hip_fabric_signal_buffer(int64_t num_bytes) {
+    TORCH_CHECK(num_bytes > 0, "signal num_bytes must be positive");
+    int64_t alloc_bytes = 0;
+    void* ptr = alloc_fabric_memory(&alloc_bytes, num_bytes);
+    return {reinterpret_cast<int64_t>(ptr),
+            make_fabric_handle_bytes(ptr, alloc_bytes)};
+}
+
+static std::vector<int64_t>
+open_hip_fabric_handles(const std::vector<pybind11::bytes>& handles, int rank_idx) {
+    TORCH_CHECK(rank_idx >= 0 && rank_idx < static_cast<int>(handles.size()),
+                "rank_idx out of bounds for HIP fabric handles");
+    int device = 0;
+    DG_HIP_CHECK(hipGetDevice(&device));
+    std::vector<int64_t> ptrs(handles.size(), 0);
+    for (int i = 0; i < static_cast<int>(handles.size()); ++i) {
+        if (i == rank_idx) continue;  // local buffer is already mapped
+        auto handle_str = handles[i].cast<std::string>();
+        TORCH_CHECK(handle_str.size() == sizeof(hipFabricHandle_t),
+                    "Invalid HIP fabric handle size");
+        hipFabricHandle_t handle{};
+        std::memcpy(&handle, handle_str.data(), sizeof(hipFabricHandle_t));
+        void* ptr = nullptr;
+        DG_HIP_CHECK(hipHsaExtRpcMemoryAttachDevice(&handle, 1, &device, &ptr));
+        TORCH_CHECK(ptr != nullptr, "HIP fabric attach returned a null pointer");
+        ptrs[i] = reinterpret_cast<int64_t>(ptr);
+    }
+    return ptrs;
+}
+
+static void close_hip_fabric_handles(const std::vector<int64_t>& ptrs) {
+    for (int64_t ptr : ptrs) {
+        if (ptr != 0)
+            DG_HIP_CHECK(hipHsaExtRpcMemoryDetach(reinterpret_cast<void*>(ptr)));
+    }
 }
 
 // Write peer buffer + signal pointers to sym_buffer header
@@ -602,12 +700,15 @@ static void fp8_mega_moe_launch(
         if (num_sms == 72 && cu72_enabled) {
             if (light_shape) {
                 // ndisp=8 was pruned from the instantiation set (never wins on
-                // V4.1); the v4@64K ring case that preferred 8 producers now
-                // falls back to 3 -- re-measure if that shape matters again.
-                n_disp_sms = ring_wants_8 ? 3
+                // V4.1).  It used to fall back to 3 here, but 3 is not
+                // instantiated either (kept set is {2,4,6}), so that path
+                // aborted the launch; 4 is the closest kept config.
+                n_disp_sms = ring_wants_8 ? 4
                                           : (sel_tokens <= 512 ? 2 : 4);
             } else {
-                n_disp_sms = (ring_wants_8 || sel_tokens < 2048) ? 3 : 4;
+                // Same: the pruned ndisp=3 is not instantiated (kept set is
+                // {2, 4, 6}), so asking for it is a hard launch error.
+                n_disp_sms = 4;
             }
         } else if (light_shape && num_sms == 64 && num_ranks >= 8) {
             // Post-12-wave sweep (2026-10-31/31(2), see megamoe/perf_history.md):
@@ -619,8 +720,10 @@ static void fp8_mega_moe_launch(
             n_disp_sms = 2;
         } else if (num_sms == 64 && num_ranks >= 8 && sel_tokens < 2048) {
             // 64-CU 8-card sweep previously preferred ndisp=8 here; 8 is
-            // pruned, 3 is the runner-up in that band.
-            n_disp_sms = 3;
+            // pruned.  The runner-up 3 is *also* not instantiated (kept set is
+            // {2, 4, 6}), so returning it aborted every non-light 64-CU shape
+            // in this band.  Snap to the nearest kept config.
+            n_disp_sms = 4;
         } else if (sel_tokens <= 512 * num_ranks) {
             n_disp_sms = 4;
         } else {
@@ -687,16 +790,45 @@ static void fp8_mega_moe_launch(
     // BN512 default for BM64/BM128; BN256 for the env-only BM144/160/256.
     int block_n_ht = std::getenv("DG_MEGA_HT_BN")
         ? std::atoi(std::getenv("DG_MEGA_HT_BN")) : 512;
-    // L2-W12X: BN768 + 12 math warps for the L2 groupwise GEMM (L1 keeps the
-    // 768-column W12-P pass).  Default-on where the shape fits exactly --
-    // hidden % 768 == 512 gives 6 wide tiles plus one 512-wide tail tile and
-    // 2*ih % 768 == 0 keeps the L1 pass tileable.  DG_MEGA_HT_L2W12=0 falls
-    // back to the BN512 / 8-warp L2 for A/B.
+    // L2-W12X: BN768 + 12 math warps for the L2 groupwise GEMM.  Two layouts:
+    //   V4.1 (hidden 5120 = 6x768 + 512, 2*ih 4608 % 768 == 0):
+    //     L1 also runs the 768-column / 12-warp W12-P pass.
+    //   hy4  (hidden 6144 = 8x768 exactly, 2*ih 4096 % 768 != 0):
+    //     L1 stays BN512 / 8 warps, only the L2 GEMM widens to 768 / 12 warps.
+    // DG_MEGA_HT_L2W12=0 falls back to the BN512 / 8-warp L2 for A/B.
     const char* l2w12_env = std::getenv("DG_MEGA_HT_L2W12");
+    // hy4 is the shape whose default kernel path is W16 (see use_l1w16 below),
+    // so its other widening knobs must stay off unless asked for explicitly.
+    const bool is_hy4_shape = (num_topk == 8 && hidden == 6144 &&
+                               intermediate_hidden == 2048);
+    // L2-W12X stays OFF for hy4 by default: the exact-tiling 6144 = 8x768 shape
+    // measured neutral to negative here, and switching block_n_ht to 768 would
+    // bypass W16 entirely.  DG_MEGA_HT_L2W12=1 turns it on for A/B.  V4.1
+    // (hidden % 768 == 512) keeps its tuned default-on behaviour.
+    const bool l2w12_default_on = !is_hy4_shape && (hidden % 768 == 512);
     const bool use_l2w12 = (l2w12_env != nullptr)
-        ? (std::atoi(l2w12_env) != 0) : true;
-    if (block_m_ht == 128 && use_l2w12 && hidden % 768 == 512 &&
-        (2 * intermediate_hidden) % 768 == 0)
+        ? (std::atoi(l2w12_env) != 0) : l2w12_default_on;
+    // L2 side tiles exactly as either 6x768 + 512 (hidden % 768 == 512, V4.1)
+    // or 8x768 (hidden % 768 == 0, hy4).
+    const bool l2w12_l2_ok = (hidden % 768 == 0) || (hidden % 768 == 512);
+    // L1 side: the 768-column (12-warp) pass needs 2*ih % 768 == 0 and a 384
+    // group; when only 2*ih % 512 == 0 holds (hy4: 2*ih = 4096) L1 keeps the
+    // BN512 / 8-warp pass and only L2 widens (group stays 256).
+    const bool l1w12_ok =
+        (2 * intermediate_hidden) % 768 == 0 && intermediate_hidden % 384 == 0;
+    const bool l1_bn512_ok =
+        (2 * intermediate_hidden) % 512 == 0 && intermediate_hidden % 256 == 0;
+    // Capacity gate, same policy as megamoe/patches/minimax_m31_support_20261104.patch:
+    // the exactly-tiling shapes measured 1.1-1.5% faster from 2048 tokens/rank
+    // up but 2.6% / 4.2% slower at 1024 / 512 (few M-blocks per expert, so
+    // eight 768-wide tiles idle more warps than twelve 512-wide ones).
+    // DG_MEGA_HT_L2W12_MIN_TOKENS=0 forces it on everywhere for A/B.
+    const bool l2_tiles_exactly = (hidden % 768 == 0);
+    const int64_t l2w12_min_tokens = std::getenv("DG_MEGA_HT_L2W12_MIN_TOKENS")
+        ? std::atoll(std::getenv("DG_MEGA_HT_L2W12_MIN_TOKENS"))
+        : (l2_tiles_exactly ? 2048 : 0);
+    if (block_m_ht == 128 && use_l2w12 && sel_tokens >= l2w12_min_tokens &&
+        l2w12_l2_ok && (l1w12_ok || l1_bn512_ok))
         block_n_ht = 768;
     if (block_m_ht != 128 && block_m_ht != 64) block_n_ht = 256;
     // The pull/ring paths divide the pool capacity by BLOCK_M; the capacity
@@ -730,6 +862,69 @@ static void fp8_mega_moe_launch(
     if ((block_m_ht != 128 && block_m_ht != 64) ||
         block_n_ht != 512 || ht_lb != 768 || is_int8)
         use_w12p = false;
+    // L1-W12: 12 math warps over a 768-wide L1 tile for shapes where 2*ih does
+    // not divide by 768 but the trailing block still tiles 8 warps
+    // (hy4: 4096 = 5x768 + 256).  The 768-wide tile produces 384 SwiGLU
+    // channels and 2048 % 384 != 0, so the group is pinned to 128 (3 groups in
+    // a main tile, 1 in the tail, 16 total == ih/128) -- that also doubles the
+    // L2 groupwise rescale count, so it is env-gated and never default-on.
+    // Does not apply where the plain W12-P path already fits (2*ih % 768 == 0).
+    const char* l1w12_env = std::getenv("DG_MEGA_HT_L1W12");
+    bool use_l1w12 = (l1w12_env != nullptr)
+        ? (std::atoi(l1w12_env) != 0) : false;
+    if (block_m_ht != 128 || ht_lb != 768 || is_int8 ||
+        (2 * intermediate_hidden) % 768 == 0 ||
+        (2 * intermediate_hidden) % 128 != 0 ||
+        intermediate_hidden % 128 != 0)
+        use_l1w12 = false;
+    // DG_MEGA_HT_L1W12_TAIL12=1 additionally runs the 256-wide tail on all 12
+    // math warps (non-uniform fragment split) instead of 8.  That removes the
+    // tail's 2x A-LDS-per-column and its 2-wave occupancy -- the dominant skew
+    // cost identified in ht_l1_12wave_skew_regression_analysis.md (P2).
+    const char* l1w12_tail_env = std::getenv("DG_MEGA_HT_L1W12_TAIL12");
+    const bool use_l1w12_tail12 = use_l1w12 && (l1w12_tail_env != nullptr) &&
+        (std::atoi(l1w12_tail_env) != 0);
+    // Mixed L1 tiling: 4x768 (12 warp) + 2x512 (8 warp) instead of 5x768 +
+    // a 256-wide tail.  Keeps the 6-tile A-reread count but removes the narrow
+    // tail that dominates the skew regression (perf_history 2026-11-10 续3).
+    // The layout requires 2*ih == 4096; other shapes keep the tail variant.
+    const char* l1w12_mix_env = std::getenv("DG_MEGA_HT_L1W12_MIX");
+    const bool use_l1w12_mix = use_l1w12 && !use_l1w12_tail12 &&
+        (2 * intermediate_hidden == 4096) &&
+        (l1w12_mix_env != nullptr) && (std::atoi(l1w12_mix_env) != 0);
+    // W16: 16 math warps over a 1024-wide L1 tile (4 tiles for 2*ih = 4096).
+    // Unlike the 768-wide 12-warp tile, 1024/2 = 512 divides ih = 2048, so the
+    // quant group stays 512 and the L2 groupwise GEMM has 4 rescale boundaries
+    // instead of 16 (group=128) or 8 (baseline group=256).  That removes the
+    // per-m-block rescale cost which the skew measurements point to as the real
+    // regression source (perf_history 2026-11-10 续3/续6/续8).  A-rereads drop
+    // 8 -> 4 with unchanged A-LDS per column (16 warps x 4 fragments = 1024).
+    const char* l1w16_env = std::getenv("DG_MEGA_HT_L1W16");
+    // Default-on for hy4: measured -11.5/-2.0/-8.2% on balanced 2K/4K/8K and
+    // only ~+1% under hot2 (vs +5~6% for the old 12-wave), see perf_history
+    // 续8/续9.  DG_MEGA_HT_L1W16=0 restores the 8-wave L1.  Shape gates are
+    // unconditional so an env value can only switch a valid instance off/on.
+    const bool l1w16_shape_ok = is_hy4_shape && (block_m_ht == 128) &&
+        !is_int8 && (2 * intermediate_hidden) % 1024 == 0 &&
+        intermediate_hidden % 512 == 0;
+    // Capacity gate: the 4 x 1024-wide tiles need enough m-blocks per expert to
+    // fill 16 warps.  Same-batch A/B (perf_history 续10): +21% at 128, +22% at
+    // 256, -1.8% at 512, -4.9% at 1024, -11.5% at 2048 (balanced), so 1024 is
+    // the first clearly positive bucket.  DG_MEGA_HT_L1W16_MIN_TOKENS overrides.
+    const int64_t l1w16_min_tokens = std::getenv("DG_MEGA_HT_L1W16_MIN_TOKENS")
+        ? std::atoll(std::getenv("DG_MEGA_HT_L1W16_MIN_TOKENS")) : 1024;
+    const bool use_l1w16 = l1w16_shape_ok &&
+        (sel_tokens >= l1w16_min_tokens) &&
+        ((l1w16_env != nullptr) ? (std::atoi(l1w16_env) != 0) : true);
+    // W16 + L2-W12X: L1 1024/16w (4 tiles) and L2 768/12w (8 tiles, 6144 =
+    // 8x768, no tail).  L2 widening measured -1.5..-3.1% under skew (续6) and
+    // should cancel the last ~1% W16 loss at 2048/4096; group stays 512.
+    const char* w16l2_env = std::getenv("DG_MEGA_HT_W16_L2W12");
+    const bool use_w16_l2w12 = (w16l2_env != nullptr) &&
+        (std::atoi(w16l2_env) != 0) && (block_m_ht == 128) && !is_int8 &&
+        (2 * intermediate_hidden) % 1024 == 0 &&
+        intermediate_hidden % 512 == 0 && hidden % 768 == 0;
+
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
     // only when the table outgrows it (BM256's dedicated 2048-entry scratch).
     const size_t ht_static_capacity = (block_m_ht == 256)
@@ -775,7 +970,8 @@ static void fp8_mega_moe_launch(
 #if !defined(DG_MEGA_SKIP_HT) && !defined(DG_MEGA_SKIP_LL)
     if (use_ht) {
         cfg_bm = block_m_ht; cfg_bn = block_n_ht; cfg_lb = ht_lb;
-        cfg_math = (block_m_ht == 64 && block_n_ht == 256) ? 4 : 8;
+        cfg_math = (block_m_ht == 64 && block_n_ht == 256) ? 4
+                 : (block_n_ht == 768) ? 12 : 8;
         cfg_smem = smem_bytes_ht;
     } else {
         cfg_bm = block_m_tile; cfg_bn = 256; cfg_lb = ll_lb;
@@ -783,7 +979,8 @@ static void fp8_mega_moe_launch(
     }
 #elif !defined(DG_MEGA_SKIP_HT)
     cfg_bm = block_m_ht; cfg_bn = block_n_ht; cfg_lb = ht_lb;
-    cfg_math = (block_m_ht == 64 && block_n_ht == 256) ? 4 : 8;
+    cfg_math = (block_m_ht == 64 && block_n_ht == 256) ? 4
+             : (block_n_ht == 768) ? 12 : 8;
     cfg_smem = smem_bytes_ht;
 #else
     cfg_bm = block_m_tile; cfg_bn = 256; cfg_lb = ll_lb;
@@ -820,8 +1017,17 @@ static void fp8_mega_moe_launch(
                 intermediate_hidden, static_cast<int>(is_int8),
                 activation_clamp, static_cast<int>(fast_math),
                 use_ht ? "HT" : "LL", cfg_bm,
-                (use_ht && cfg_bm == 64 && cfg_bn == 512 && !ht_bm64_v1 &&
-                 !use_w12p) ? "v2" : (use_w12p ? "w12p" : ""),
+                (use_ht && use_w16_l2w12) ? "w16l2"
+                : (use_ht && use_l1w16) ? "l1w16"
+                : (use_ht && use_l1w12_mix) ? "l1w12mix"
+                : (use_ht && use_l1w12_tail12) ? "l1w12t12"
+                : (use_ht && use_l1w12) ? "l1w12"
+                : (use_ht && cfg_bm == 64 && cfg_bn == 512 && !ht_bm64_v1 &&
+                 !use_w12p) ? "v2"
+                : (use_ht && cfg_bn == 768) ? "l2w12"
+                : (use_ht && use_w12p && (2 * intermediate_hidden) % 768 == 0 &&
+                   intermediate_hidden % 384 == 0) ? "w12p"
+                : "",
                 cfg_bn, n_disp_sms, num_sms,
                 cfg_lb, cfg_math, cfg_smem);
         if (cfg_out != stderr) fflush(cfg_out);
@@ -963,12 +1169,89 @@ static void fp8_mega_moe_launch(
             LAUNCH_BN768_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
             LAUNCH_BN768_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
+    // L2-W12X with the L1 pass kept at BN512 / 8 math warps.  Used when the
+    // 768-column L1 tile cannot tile 2*ih (hy4: 2*ih = 4096 has no factor 3)
+    // but 2*ih % 512 == 0.  kL1BlockNTile = 512 keeps the group at 256 so the
+    // groupwise L2 GEMM (K = ih = 2048 = 8 groups) still tiles, while the L2
+    // 768-wide tile spans three groups and runs all 12 math warps.
+    #define LAUNCH_BN768_L2W12_L1BN512_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 12, 8, 2, 2, 768, IS_INT8, EPR, NR, DG_MEGA_KRING, 512, 12><<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_BN768_L2W12_L1BN512_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN768_L2W12_L1BN512_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN768_L2W12_L1BN512_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
+    // L1-W12 (DG_MEGA_HT_L1W12=1): 12 math warps over a 768-wide L1 tile with a
+    // 256-wide trailing block on 8 warps.  kHTGroupSize is pinned to 128 for
+    // these instances (2048 % 384 != 0), so one main tile emits 3 groups and the
+    // tail emits 1.  Two L2 companions: BN512/8-warp and BN768/12-warp.
+    #define LAUNCH_BN512_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 12, 12, 2, 2, 512, IS_INT8, EPR, NR, DG_MEGA_KRING, 768, 8, 128><<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_BN512_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN512_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN512_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
+    // Same L1-W12 layout with the 256-wide tail also running all 12 math warps
+    // (non-uniform 2/2/2/2 + 8x1 fragment split) instead of 8.  Only the tail
+    // specialization changes; the 768-wide main tile is identical.
+    #define LAUNCH_BN512_L1W12_G128_TAIL12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 12, 12, 2, 2, 512, IS_INT8, EPR, NR, DG_MEGA_KRING, 768, 8, 128, true><<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_BN512_L1W12_G128_TAIL12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN512_L1W12_G128_TAIL12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN512_L1W12_G128_TAIL12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
+    // Mixed L1 tiling (4 wide 768-column tiles + 2 standard 512-column tiles).
+    // kL1WideTilesArg = 4 selects the mixed partition; kL1TailAllWarps stays
+    // false because the mixed layout has no narrow tail at all.
+    #define LAUNCH_BN512_L1W12_MIX_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 12, 12, 2, 2, 512, IS_INT8, EPR, NR, DG_MEGA_KRING, 768, 8, 128, false, 4><<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_BN512_L1W12_MIX_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN512_L1W12_MIX_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN512_L1W12_MIX_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
+    // W16: 16-warp / 1024-wide L1 tile, group defaults to kL1BlockN/2 = 512.
+    // L2 keeps BN512 / 8 math warps; the other 8 warps mirror L2's barriers.
+    #define LAUNCH_BN512_L1W16_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 16, 16, 2, 2, 512, IS_INT8, EPR, NR, DG_MEGA_KRING, 1024, 8><<<NUM_SMS, 1024, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_BN512_L1W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN512_L1W16_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN512_L1W16_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
+    // W16 + L2-W12X: L1 1024/16w, L2 768/12w, group 512 (default).
+    #define LAUNCH_W16_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 16, 16, 2, 2, 768, IS_INT8, EPR, NR, DG_MEGA_KRING, 1024, 12><<<NUM_SMS, 1024, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_W16_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_W16_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_W16_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
+
+
+    #define LAUNCH_BN768_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 12, 12, 2, 2, 768, IS_INT8, EPR, NR, DG_MEGA_KRING, 768, 12, 128><<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_BN768_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN768_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN768_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
     #define LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
         if (block_m_ht == 128 && block_n_ht == 768) { \
-            /* L2-W12X: BN768 everywhere (L1 pass also 768 columns). */ \
+            /* L2-W12X: L2 runs 768-wide / 12 warps.  The L1 pass is 768 wide \
+               when 2*ih tiles by it (V4.1), otherwise it stays BN512/8 warps \
+               (hy4: 2*ih = 4096). */ \
             if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
                 LAUNCH_BN768_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-            else { TORCH_CHECK(false, "L2W12 BN768 requires 2*ih % 768 == 0"); } } \
+            else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
+                if (use_l1w12) { \
+                    LAUNCH_BN768_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if constexpr ((2 * (IH)) % 512 == 0 && (IH) % 256 == 0) { \
+                    LAUNCH_BN768_L2W12_L1BN512_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else { TORCH_CHECK(false, "L2W12 BN768 needs 2*ih % 512 == 0 or DG_MEGA_HT_L1W12=1"); } } \
+            else { TORCH_CHECK(false, "L2W12 BN768 requires 2*ih % 768 == 0 (L1 768) or 2*ih % 512 == 0 (L1 512)"); } } \
         else if (block_m_ht == 128 && block_n_ht == 512) { \
             /* The 768-column L1 pass only tiles ih=2304/3072 (2*ih % 768 == 0). \
                Other shapes must not even instantiate it -- a runtime if() would \
@@ -978,6 +1261,18 @@ static void fp8_mega_moe_launch(
                caller macro is the only source of NDISP values. */ \
             if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
                 if (use_w12p) { LAUNCH_W12P_SEL(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+            else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
+                if (use_w16_l2w12) { \
+                    LAUNCH_W16_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if (use_l1w16) { \
+                    LAUNCH_BN512_L1W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if (use_l1w12_mix) { \
+                    LAUNCH_BN512_L1W12_MIX_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if (use_l1w12_tail12) { \
+                    LAUNCH_BN512_L1W12_G128_TAIL12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if (use_l1w12) { \
+                    LAUNCH_BN512_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
                 else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
             else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
         /* env-only variants (DG_MEGA_HT_BM / DG_MEGA_HT_4W / DG_MEGA_HT_BN), */ \
@@ -1154,6 +1449,20 @@ static void fp8_mega_moe_launch(
                 DG_MEGA_LAUNCH_KERNELS(TOPK_, H_, IH_, 0, 0); \
             } \
         } while (0)
+    // Same as DG_MEGA_DISPATCH_SHAPE, but additionally specializes the
+    // two-node <EPR16_,16> topology. The 8-rank and 16-rank deployments of a
+    // model can carry different experts-per-rank, so they take separate EPRs
+    // (hy4: 32/rank x 8 = 256 experts; 17/rank x 16 = 272 experts).
+    #define DG_MEGA_DISPATCH_SHAPE_NR16(TOPK_, H_, IH_, EPR8_, EPR16_) \
+        do { \
+            if (num_experts_per_rank == (EPR8_) && num_ranks == 8) { \
+                DG_MEGA_LAUNCH_KERNELS(TOPK_, H_, IH_, EPR8_, 8); \
+            } else if (num_experts_per_rank == (EPR16_) && num_ranks == 16) { \
+                DG_MEGA_LAUNCH_KERNELS(TOPK_, H_, IH_, EPR16_, 16); \
+            } else { \
+                DG_MEGA_LAUNCH_KERNELS(TOPK_, H_, IH_, 0, 0); \
+            } \
+        } while (0)
     // Compile-time (shape, topology) specialization table.  Each row compiles
     // <EPR,8> kernels that fold all expert/rank math to constants; unmatched
     // topologies take the <0,0> generic instantiation (runtime args).
@@ -1190,6 +1499,8 @@ static void fp8_mega_moe_launch(
                 DG_MEGA_DISPATCH_SHAPE(6, 7168, 3072, 48);   /* 384 experts / 8 ranks */ \
             } else if (num_topk == 6 && hidden == 4096 && intermediate_hidden == 2048) { \
                 DG_MEGA_DISPATCH_SHAPE(6, 4096, 2048, 32);   /* deepseek-v4: 256 experts / 8 ranks */ \
+            } else if (num_topk == 8 && hidden == 6144 && intermediate_hidden == 2048) { \
+                DG_MEGA_DISPATCH_SHAPE_NR16(8, 6144, 2048, 32, 17);   /* hy4: 256 (8x32) / 272 (16x17) experts */ \
             } else { \
                 TORCH_CHECK(false, "Unsupported (topk, hidden, ih) = (", \
                             num_topk, ", ", hidden, ", ", intermediate_hidden, ")"); \
@@ -1319,6 +1630,7 @@ static pybind11::dict get_mega_moe_hip_build_config() {
     config["l2_act_scale_mode"] = "channelwise_fp32";
     config["has_fp8_api"] = true;
     config["has_fp4_api"] = false;
+    config["fabric_peer_memory"] = true;
     config["fusion_boundary"] = "dispatch_pool_l1_swiglu_quant_l2_combine";
     return config;
 }
@@ -1367,6 +1679,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("sym_buffer"),
           pybind11::arg("sym_buffer_ptrs"),
           pybind11::arg("signal_ptrs"));
+
+    m.def("allocate_hip_fabric_buffer", &allocate_hip_fabric_buffer,
+          pybind11::arg("num_bytes"));
+    m.def("allocate_hip_fabric_signal_buffer", &allocate_hip_fabric_signal_buffer,
+          pybind11::arg("num_bytes"));
+    m.def("open_hip_fabric_handles", &open_hip_fabric_handles,
+          pybind11::arg("handles"), pybind11::arg("rank_idx"));
+    m.def("close_hip_fabric_handles", &close_hip_fabric_handles,
+          pybind11::arg("ptrs"));
 
 #if !defined(DG_MEGA_SKIP_LL) || !defined(DG_MEGA_SKIP_HT)
     // Single unified entry: auto-selects LL vs HT config by

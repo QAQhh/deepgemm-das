@@ -30,7 +30,14 @@ struct MegaMoEScheduler {
     // keeps both at BLOCK_N (production default).
     static constexpr uint32_t kL1BlockN = (L1_BLOCK_N != 0) ? L1_BLOCK_N : BLOCK_N;
     // Compile-time constants from shapes
-    static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / kL1BlockN;
+    // L1 tiles are counted with ceil as well: a 768-wide L1 pass leaves a
+    // narrower trailing block when 2*ih does not divide by it
+    // (hy4: 4096 = 5x768 + 256, run on 8 math warps by the kernel).  Only the
+    // count and the arrival-mask width depend on this -- n_block_idx is passed
+    // through as the column tile index, never multiplied by kL1BlockN here.
+    static constexpr uint32_t kNumL1BlockNs =
+        (L1_SHAPE_N + kL1BlockN - 1) / kL1BlockN;
+    static constexpr uint32_t kL1TailWidth = L1_SHAPE_N % kL1BlockN;
     // L2 tiles are counted with ceil: a 768-wide tile does not divide 5120
     // (6x768 + 512), so the kernel maps the last tile back to
     // L2_SHAPE_N - BLOCK_N and lets it overlap its predecessor. Exact
@@ -40,7 +47,8 @@ struct MegaMoEScheduler {
     static constexpr uint32_t kNumL1BlockKs = L1_SHAPE_K / BLOCK_K;
     static constexpr uint32_t kNumL2BlockKs = L2_SHAPE_K / BLOCK_K;
 
-    static_assert(L1_SHAPE_N % kL1BlockN == 0, "Invalid shape");
+    static_assert(kL1TailWidth == 0 || kL1TailWidth % (8 * 16) == 0,
+                  "L1 tail width must be zero or tile 8 math warps x 16 columns");
     static_assert(L2_SHAPE_N >= BLOCK_N, "Invalid shape");
     static_assert(kNumL2BlockNs * BLOCK_N - L2_SHAPE_N < BLOCK_N,
                   "L2 tail overlap must stay below one tile");

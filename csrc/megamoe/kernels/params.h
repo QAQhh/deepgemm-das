@@ -142,14 +142,26 @@ struct MegaMoeParams {
     const int* cumulative_local_expert_recv_stats;  // may be nullptr
 };
 
-// SM90 candidate BLOCK_M values (kept for pool capacity calc compatibility)
-static constexpr int kNumCandidateBlockMs = 6;
-static constexpr int kCandidateBlockM[kNumCandidateBlockMs] = {16, 32, 64, 96, 128, 192};
-// NOTE: the env-only HT BM256 variant needs kMaxCandidateBlockM=256 and
-// kLCMCandidateBlockM=768 (it is commented out of dispatch by default).
-static constexpr int kMaxCandidateBlockM = 192;
+// BLOCK_M values actually reachable by the launcher:
+//   LL: 16 / 32 / 48   (DG_MEGA_BLOCK_M, mega_moe.cu)
+//   HT: 64 / 128       (DG_MEGA_HT_BM)
+// 96 / 192 were inherited from the SM90 candidate list but never dispatched.
+static constexpr int kNumCandidateBlockMs = 5;
+static constexpr int kCandidateBlockM[kNumCandidateBlockMs] = {16, 32, 48, 64, 128};
+// NOTE: the env-only HT BM144/160/256 variants need a larger max (>= the tile)
+// and a matching kLCMCandidateBlockM; they are commented out of dispatch by
+// default.  With 128 here, DG_MEGA_HT_BM=160 trips the "must divide the
+// pool/ring token capacity" check in mega_moe.cu on purpose.
+static constexpr int kMaxCandidateBlockM = 128;
 static constexpr int kMinCandidateBlockM = 16;
-static constexpr int kLCMCandidateBlockM = 192;
+// LCM of the candidate BM list above = 384 (16/32/48/64/128 all divide it).
+// This must be the true LCM: the pool capacity is aligned to it and the
+// launcher asserts every candidate BLOCK_M divides that capacity.  It used to
+// read 192, which is NOT a multiple of 128, so the check only passed by
+// accident of the V4.1 rounding; other topk/expert ratios are not that lucky
+// and aborted with "HT BLOCK_M=128 must divide the pool/ring token capacity".
+// Same fix as megamoe/patches/minimax_m31_support_20261104.patch.
+static constexpr int kLCMCandidateBlockM = 384;
 
 // HCU warp size
 static constexpr int kWarpSize = 64;
@@ -244,7 +256,7 @@ __host__ __device__ static inline uint32_t get_num_max_pool_tokens(
 // the pool would exceed this capacity (below that, the full staging area is
 // smaller than the cap anyway and allocation stays ring-free and sync-free).
 // The capacity is aligned so every candidate BLOCK_M divides it (384 is a
-// multiple of 16/32/48/64/128/192).
+// multiple of 16/32/48/64/128).
 static constexpr uint32_t kL1RingAlign = 384;
 static constexpr uint32_t kL1RingLookaheadWaves = 3;
 __host__ __device__ static inline uint32_t get_l1_ring_pool_tokens(

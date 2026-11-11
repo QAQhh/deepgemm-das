@@ -1,287 +1,402 @@
 # megamoe
 
-HCU gfx938 MegaMoE (FP8 W8A8) 实现，基于 NVIDIA SM90 MegaMoE 流程移植，使用 V1 channel-wise GEMM / MFMA 和 DeepEP low-latency dispatch/combine。
+HCU gfx938 上的 MegaMoE（FP8 W8A8）实现：把 dispatch → grouped GEMM → SiLU/quant → grouped GEMM → combine 融合成单个 kernel，LL / HT 共用一套 split-block 主体。对称内存支持**节点内 HIP IPC** 与**超节点 HIP fabric** 两条传输路径，运行时切换。
 
-## 目录结构
+本文档覆盖代码结构、编译安装、测试脚本与超节点 EP8 / EP16 / EP32 测试。
 
-MegaMoE 已合入 DeepGEMM 主包（参照 NV `deep_gemm.mega` 布局），编译安装
-`deepgemm` 时会连带构建 `deepgemm.mega` 子模块：
+## 1. 代码结构
+
+### 1.1 目录树（当前生效）
 
 ```
 DeepGEMM/
+├── setup.py                          # 主包构建，含 deepgemm.mega._C 扩展
 ├── csrc/megamoe/
-│   ├── mega_moe.cu                  # PyTorch C++ 扩展入口，host 端 launch
+│   ├── mega_moe.cu                   # host launcher + pybind11（IPC/fabric buffer、launch、build config）
 │   └── kernels/
-│       ├── params.h                 # 运行时参数、常量、debug 宏定义
-│       ├── mega_moe_kernel_unified.cuh  # 统一 LL/HT 融合 kernel 主体
-│       ├── mega_moe_preprocess.cuh  # bf16->FP8/INT8 量化 + topk 拷贝 kernel
+│       ├── params.h                  # 运行时参数、常量、debug 宏
+│       ├── mega_moe_kernel_unified.cuh  # 统一 LL/HT split-block 融合 kernel 主体
+│       ├── mega_moe_preprocess.cuh  # bf16→FP8/INT8 channel-wise 量化 + topk 拷贝
 │       ├── scheduler.cuh            # expert 级 token 调度器
-│       ├── workspace.cuh            # workspace 内存布局
-│       ├── buffer_layout.cuh        # sym_buffer / pool 布局
-│       ├── comm.cuh                 # HIP IPC rank barrier、grid sync
-│       ├── gemm_device.cuh          # LL GEMM 设备函数
-│       ├── gemm_device_ht.cuh       # HT GEMM 设备函数
-│       └── activation_device.cuh    # SiLU + per-token quant
+│       ├── workspace.cuh            # workspace 元数据布局（IPC 细粒度区 + local 区）
+│       ├── buffer_layout.cuh        # sym_buffer / pool 布局与切片
+│       ├── comm.cuh                 # rank barrier / 子集 barrier / grid sync
+│       ├── gemm_device.cuh          # LL MFMA FP8 GEMM 设备函数
+│       ├── gemm_device_ht.cuh       # HT GEMM 设备函数（Marlin w6 / LDS）
+│       ├── activation_device.cuh    # SwiGLU + per-token channel-wise FP8 量化
+│       └── warp_reduce.cuh          # 64-lane warp 归约原语（DeepEP utils.cuh 等价实现）
 ├── deepgemm/mega/
-│   ├── __init__.py                  # 对外导出 API
-│   └── mega_moe.py                  # Python API：SymmBuffer、权重 permute、fp8_mega_moe
+│   ├── __init__.py                   # 对外导出 9 个符号
+│   └── mega_moe.py                   # SymmBuffer、权重变换、fp8_mega_moe
 ├── megamoe/
-│   └── README.md                    # 本文档（历史：megamoe 独立子项目）
-├── op_test/
-│   ├── test_mega_moe_fp8.py         # 端到端正确性 + 性能测试（主测试脚本）
-│   ├── test_mega_moe_int8.py        # INT8 W8A8 测试（需 DG_MEGA_BUILD_INT8=1 编译）
-│   ├── test_small.py                # 小规模 all-1s 正确性测试
-│   ├── stress_imbalance_5h.sh       # 5h 极端不均衡 token 压测
-│   ├── stress_balanced_5h.sh        # 5h 均衡 token 压测（2048/16384 为主）
-│   ├── interfere_spin_rotate.sh     # GPU 干扰程序（压测脚本内部启动）
-│   ├── spin_occupier.hip            # 干扰 kernel 源（首次运行自动编译）
-│   └── low_latency_moe.py           # 参考路径（DeepEP dispatch + grouped GEMM + combine）
-└── setup.py                         # 主包构建脚本（含 deepgemm.mega._C 扩展）
+│   └── README.md                     # 本文档
+└── op_test/
+    ├── test_mega_moe_fp8.py          # 主测试：正确性 + ref/fused 性能对比
+    ├── test_mega_moe_int8.py         # INT8 W8A8（需 DG_MEGA_BUILD_INT8=1 编译）
+    ├── stress_balanced_8h.sh         # 8h 随机压测（均衡 / 不均衡 + GPU 干扰）
+    ├── interfere_spin_rotate.sh      # GPU 干扰程序（压测脚本内部调用）
+    ├── spin_occupier.hip             # 干扰 kernel 源
+    ├── test_deepgemm_*.py            # GEMM 单算子用例
+    └── unified_test/  tune_test/     # 单算子用例与调优配置
 ```
 
-## 1. 编译及安装
+### 1.2 模块职责
 
-### 环境要求
+| 层 | 入口 | 职责 |
+|---|---|---|
+| Python API | `deepgemm/mega/mega_moe.py` | `SymmBuffer` 分配缓冲 / 交换句柄 / 安装 peer 指针；权重变换；`fp8_mega_moe` |
+| Host launcher | `csrc/megamoe/mega_moe.cu` | 计算 buffer 尺寸、IPC/fabric 分配、按 `expected_tokens_per_expert` 选 LL/HT 分档、launch |
+| Device kernel | `kernels/mega_moe_kernel_unified.cuh` | dispatch-pull → L1 SwiGLU/quant → L2 → combine-reduce，跨 rank system-scope 同步 |
+| 测试 | `op_test/test_mega_moe_fp8.py` | DeepEP 参考路径 vs 融合 kernel，精度 + 耗时 |
 
-- HCU gfx938 GPU（如 BW1101）
-- DTK / ROCm 工具链（`/opt/dtk` 或 `/opt/rocm`）
-- PyTorch with HIP backend
-- `aicc` 编译器（优先）或 `hipcc`
-- `ninja` 构建工具
+`deepgemm/mega/__init__.py` 导出：`SymmBuffer`、`get_symm_buffer_for_mega_moe`、`transform_weights_for_mega_moe`、`transform_fp8_weights_for_mega_moe`、`transform_int8_weights_for_mega_moe`、`interleave_gate_up_weights`、`interleave_gate_up_scales`、`fp8_mega_moe`、`mega_moe_preprocess`。
 
-### Release 编译（默认，无 debug 打印）
+### 1.3 外部依赖（不在本仓库）
 
-MegaMoE 随主包一起构建，生成扩展 `deepgemm.mega._C`：
+- `deep_ep`（HCU 移植版）、`lightop`、`rocshmem`：预装在容器 `site-packages`，仓库内只有调用、环境变量和少量等价移植代码，**没有源码**。DeepEP 参考路径与 rocshmem 的 MNVL 行为由这些包决定。
+- `torch` HIP backend、DTK `<hip/hip_hsa_ext.h>`（提供 `hipFabricHandle_t` 与 `hipHsaExtRpcMemoryCreate` / `AttachDevice` / `Detach`）。
 
-**方式一：生成 whl 包安装（推荐）**
+## 2. 编译与安装
 
-```bash
-cd DeepGEMM   # 仓库根目录
-GPU_ARCHS=gfx938 python setup.py bdist_wheel
-pip install dist/deepgemm-*.whl
-```
+### 2.1 环境要求
 
-**方式二：原地编译**
+| 项 | 要求 |
+|---|---|
+| GPU | HCU gfx938（BW1100 72CU / BW1101 / BW1301_LC 64CU） |
+| 工具链 | DTK / ROCm（`/opt/dtk`）、`aicc` 或 `hipcc`、`ninja` |
+| Python | torch with HIP backend |
+| 外部包 | `deep_ep`、`lightop`（跑参考路径必需） |
 
-```bash
-cd DeepGEMM   # 仓库根目录
-GPU_ARCHS=gfx938 python setup.py build_ext --inplace
-```
+### 2.2 构建
 
-常用构建裁剪（缩短编译时间，二选一或组合）：
-
-```bash
-# 只编 FP8 split HT+LL（跳过 INT8 实例，推荐日常测试用）
-DG_MEGA_SKIP_INT8=1 python3 setup.py bdist_wheel
-```
-
-> **注意**：切换 `DG_MEGA_*` 编译标志重编前须删除旧的编译对象
-> `build/temp.linux-*/csrc/megamoe/mega_moe.o`，否则 ninja 检测不到
-> 标志变化会直接复用旧对象。重编前建议先重启容器/清掉残留的
-> `setup.py`/`ninja` 进程，避免并发构建踩同一产物。
-
-编译完成后：
-- `deepgemm/mega/_C.cpython-*.so` 会生成在 `deepgemm/mega/` 目录下
-  （供 `PYTHONPATH=<repo根>` 直接加载）
-- `pip install .` / `bdist_wheel` 安装时 `deepgemm.mega` 一并安装
-- **安装 whl 后测试脚本无需再设 PYTHONPATH**
-
-### Debug 编译（带 device-side printf 诊断）
+`deepgemm.mega._C` 随主包一起构建。目标架构由 **`PYTORCH_ROCM_ARCH`** 指定（`setup.py:234`）；`GPU_ARCHS` 只被 `deepgemm/utils.py` 用于运行时 JIT 探测，**不影响本扩展构建**。
 
 ```bash
 cd DeepGEMM
-GPU_ARCHS=gfx938 DG_MEGAMOE_DBUG=1 DG_DBUG_LEVEL=2 python setup.py build_ext --inplace
+PYTORCH_ROCM_ARCH=gfx938 python3 setup.py bdist_wheel
+pip3 install --force-reinstall --no-deps dist/deepgemm-*.whl
+
+# 或原地编译（配合 PYTHONPATH=. 跑测试）
+PYTORCH_ROCM_ARCH=gfx938 python3 setup.py build_ext --inplace
 ```
 
-Debug 宏说明：
+> 不设架构时 `setup.py` 探测当前 GPU 并过滤可编译架构，兜底 `gfx936`；多架构用分号分隔，例如 `PYTORCH_ROCM_ARCH="gfx936;gfx938"`。
 
-| 环境变量 | 值 | 说明 |
-|----------|-----|------|
-| `DG_MEGAMOE_DBUG` | `1` | 编译时启用 debug 宏，生成 `printf` 调用 |
-| `DG_DBUG_LEVEL` | `1` | TRACE 级别：仅打印各阶段数值 trace |
-| `DG_DBUG_LEVEL` | `2` | 全量 debug：调度信息、barrier、所有元数据（默认） |
+### 2.3 构建开关（全部可选，实现见 `setup.py:771-835`）
 
-> **注意**：`DG_MEGAMOE_DBUG=0` 或不设置时，所有 `DG_DBUG_PRINTF`、`DG_TRACE_PRINTF` 及相关 `if` 分支编译为 `((void)0)`，release 库中无任何多余分支开销。
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `PYTORCH_ROCM_ARCH` | 自动探测 | 目标架构，生成 `--offload-arch=` |
+| `SAVE_TEMPS` | `1` | `=0` 关闭 `--save-temps` |
+| `DG_MEGAMOE_DBUG` + `DG_DBUG_LEVEL` | `0` / `2` | 编译 device 侧 printf 诊断（`1`=TRACE，`2`=全量） |
+| `DG_MEGA_BUILD_LL=0` / `DG_MEGA_SKIP_LL=1` | 编译 LL | 跳过 low-latency 实例 |
+| `DG_MEGA_BUILD_HT=0` / `DG_MEGA_SKIP_HT=1` | 编译 HT | 跳过 high-throughput 实例 |
+| `DG_MEGA_BUILD_INT8=1` | `0`（默认跳过） | 编译 INT8 实例 |
+| `DG_MEGA_SKIP_INT8=1` | — | 强制跳过 INT8 |
+| `DG_MEGA_PROF` / `DG_MEGA_PROF_BUILD` | `0` | per-block 阶段耗时 profiling |
+| `DG_MEGA_HANG_PRINT` 等诊断宏 | `0` | 另有 `DG_MEGA_GW_NORESCALE`、`DG_MEGA_L1_NOQUANT`、`DG_MEGA_GW_SWAPMG`、`DG_MEGA_GWDUMP`、`DG_MEGA_HT_MG`、`DG_MEGA_HT_MG2`、`DG_MEGA_DUMP_SILU`、`DG_MEGA_W12P_DBG` |
+| `MAX_JOBS` / `AICC` / `HIPCC` / `ROCM_HOME` | 自动 | 工具链与并行度 |
 
-### 常用编译选项
+> **注意**：历史构建脚本里的 `DG_MEGA_BUILD_72CU=0`、`DG_MEGA_BUILD_V41_ONLY=1`、`DG_MEGA_SKIP_NONSPLIT=1` 属于**本地 patch** 引入的 shape / 实例裁剪，当前 `setup.py` 未包含，要用必须先 apply 对应 patch。BW1301_LC 原生 64CU，不需要 `ROC_GLOBAL_CU_MASK`。
+>
+> 切换任何编译开关重编前，先删 `build/temp.linux-*/csrc/megamoe/mega_moe.o`，否则 ninja 会复用旧对象。
 
-| 环境变量 | 说明 | 默认值 |
-|----------|------|--------|
-| `GPU_ARCHS` | 目标 GPU 架构 | 自动检测或 `gfx938` |
-| `MAX_JOBS` | ninja 并行编译数 | 自动 |
-| `ROCM_HOME` / `ROCM_PATH` | DTK/ROCm 安装路径 | `/opt/dtk` 或 `/opt/rocm` |
-| `AICC` | 指定 aicc 编译器路径 | 自动查找 |
-| `DG_MEGA_BUILD_INT8` | `=1` 编译 INT8 实例 | `0`（默认跳过） |
-| `DG_MEGA_SKIP_INT8` | `=1` 强制跳过 INT8 | 默认已跳过 |
-| `DG_MEGA_BUILD_LL=0` / `DG_MEGA_SKIP_LL=1` | 跳过 low-latency kernel | 编译 |
-| `DG_MEGA_BUILD_HT=0` / `DG_MEGA_SKIP_HT=1` | 跳过 high-throughput kernel | 编译 |
-| `DG_MEGA_PROF` / `DG_MEGA_PROF_BUILD` | `=1` per-block 阶段耗时 profiling | `0` |
-| `DG_MEGA_HANG_PRINT` | `=1` hang 现场 kernel 内打印诊断 | `0` |
-
-### 验证安装
+### 2.4 验证安装
 
 ```bash
-python -c "import deepgemm.mega; print('OK')"
+cd /tmp && python3 -c "import deepgemm.mega as m, deepgemm.mega._C as C; \
+print(m.__file__); print(C.get_mega_moe_hip_build_config()); \
+print('fabric bindings:', hasattr(C, 'allocate_hip_fabric_buffer'))"
 ```
 
-## 2. 测试脚本运行说明
+必须在 `/tmp`（仓库外）验证，避免仓库内源码抢先加载。正常输出 `fabric_peer_memory: True`、`fabric bindings: True` —— **fabric 路径默认编译，没有构建开关、不需要链接 `hsa-runtime64`**。`get_mega_moe_hip_build_config()` 还返回 `operator`、`package`、三种 `*_scale_mode`、`has_fp8_api`、`has_fp4_api`、`fusion_boundary`。
 
-### test_mega_moe_fp8.py
+## 3. 测试脚本 `op_test/test_mega_moe_fp8.py`
 
-端到端正确性 + 性能测试。对比 **DeepEP 参考路径**（dispatch → grouped GEMM → SiLU+quant → grouped GEMM → combine）与 **融合 kernel 路径**（`fp8_mega_moe`）的输出精度和耗时。
+端到端对比 **DeepEP 参考路径**（dispatch → grouped GEMM → SiLU+quant → grouped GEMM → combine）与 **融合 kernel**（`fp8_mega_moe`）的精度和耗时。
 
-#### 运行方式
+### 3.1 运行方式与参数
 
 ```bash
-# pip 安装 whl 后（推荐）：无需 PYTHONPATH，任意目录可跑
-cd DeepGEMM   # 仓库根目录
-HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 op_test/test_mega_moe_fp8.py <num_ranks> <local_tokens>
+cd DeepGEMM
+HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 op_test/test_mega_moe_fp8.py <num_ranks> <local_tokens> [--print-recv-counts]
 
-# 未安装、用仓库内 inplace .so 时：PYTHONPATH 指向仓库根目录
-HIP_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH=. python3 op_test/test_mega_moe_fp8.py <num_ranks> <local_tokens>
+# 未安装 whl、用仓库内 inplace .so 时
+PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_fp8.py 4 512
 ```
 
-#### 命令行参数
+| 参数 | 位置 | 默认 | 说明 |
+|---|---|---|---|
+| `num_ranks` | argv[1] | `4` | 全局 world size（多机时也填全局值） |
+| `local_tokens` | argv[2] | `512` | 每 rank 均衡 token 数；`DG_TOKEN_COUNTS` 设置后仅作上限校验 |
+| `--print-recv-counts` | argv[3:] | — | 打印各 rank 收到的 token 分布 |
 
-| 参数 | 位置 | 类型 | 默认值 | 说明 |
-|------|------|------|--------|------|
-| `num_ranks` | argv[1] | int | `4` | 使用的 GPU 数量（即 rank 数） |
-| `local_tokens` | argv[2] | int | `512` | 每个 rank 的均衡 token 数；`DG_TOKEN_COUNTS` 设置后仅作上限校验 |
-| `--print-recv-counts` | argv[3:] | flag | - | 打印各 rank 收到的 token 分布 |
+### 3.2 默认配置与 shape
 
-> mode 自动选择：`local_tokens`（或其上界）较小走 LL（low-latency）路径，
-> 较大走 HT（high-throughput）路径；分界由 kernel 内 `expected_tokens`
-> 决定。
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `hidden` | `5120` | V4.1 生产配置 |
+| `intermediate_hidden` | `2304` | |
+| `num_topk` | `6` | |
+| `num_experts` | `num_ranks * 48` | 不设 `DG_TEST_SHAPE` 时，每 rank 恒为 48 |
+| `num_local_experts` | `num_experts // num_ranks` | |
+| `DG_TEST_SHAPE` | 空 | `"hidden,intermediate_hidden,num_topk,num_experts"`，要求 `num_experts % num_ranks == 0` |
 
-#### 环境变量
+超节点用 `DG_TEST_SHAPE=5120,2304,6,384` 把总专家固定为 384，于是 EP8 / EP16 / EP32 分别是 48 / 24 / 12 本地专家（见 4.3）。
 
-| 环境变量 | 说明 | 示例/默认值 |
-|----------|------|------|
-| `HIP_VISIBLE_DEVICES` | 指定可见 GPU | `0,1,2,3,4,5,6,7` |
-| `DG_TOKEN_COUNTS` | 每 rank token 数（逗号分隔 8 个，测不均衡配置） | `"2048,1,1,1,1,1,1,1"` |
-| `MASTER_PORT` | 分布式通信端口（多轮测试需错开） | `29500` |
-| `BENCH_WARMUP` / `BENCH_ITERS` | warmup / 计时迭代轮数 | `2` / `20` |
-| `BENCH_ITER_BARRIER` | `=1`（默认）每轮迭代前 `dist.barrier()`；`=0` 撤销同步压测更真实 | `1` |
-| `DG_HANG_WATCHDOG_S` | 看门狗周期（秒）：定期 dump python 栈 + hang_record/workspace 快照 | 不开启 |
-| `DG_WATCHDOG_DIR` | 看门狗快照输出目录 | 自动创建 |
-| `ROCSHMEM_HEAP_SIZE` | DeepEP symmetric heap 大小（大 token 需调大） | `7000000000` |
-| `ROCSHMEM_GDR_DISABLE_XDP` | 关闭 XDP（稳定性） | `1` |
-| `DG_DBUG_LEVEL` | debug 库运行时打印级别（需 debug 编译） | `1` 或 `2` |
-| `GPU_ARCHS` | GPU 架构（编译时用） | `gfx938` |
+### 3.3 LL / HT 模式
 
-#### 测试配置（硬编码在 `test_low_latency_ep` 函数中）
+**ref 路径与 fused kernel 各选各的**，不要混淆：
 
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| `local_experts` | 48 | 每个 rank 的 expert 数 |
-| `hidden_size` | 7168 | 隐藏层维度 |
-| `intermediate_size` | 3072 | 中间层维度 |
-| `top_k` | 6 | 每个 token 选 top-6 expert |
-| `num_experts` | `num_ranks * 48` | 全局 expert 总数 |
-| `tokens` | `num_ranks * local_tokens` | 全局 token 总数 |
-| `test_async` | `True` | 使用异步模式 |
+- **ref 路径**由 `DG_REF_MODE` 决定：
 
-#### 运行示例
+  | 值 | 行为 |
+  |---|---|
+  | `framework`（默认） | `tokens_mode_sel <= DG_DEEPEP_LL_CAP`（默认 128）走 LL，否则 normal |
+  | `ll` | 强制 LL ref（token 数超过 `DG_DEEPEP_LL_CAP` 会报错） |
+  | `normal` | 强制 normal / HT ref |
+
+  日志 `[REF-FW] DG_REF_MODE=ll -> low_latency` 可确认实际选择。
+- **fused kernel** 由 C++ host launcher 按 `expected_tokens_per_expert` 自动分档（`mega_moe.cu:580-631`）：`<=12` → LL BM16、`<=24` → LL BM32、`<=56` → HT BM64、`>56` → HT BM128；覆盖阈值 `DG_MEGA_HT_EXPECTED` 默认 **13.0**，Python 侧没有阈值。
+
+因此 `32` token 走 LL、`4096` token 走 HT。
+
+### 3.4 环境变量（按读取方分类）
+
+**A. 测试脚本读取**（`op_test/test_mega_moe_fp8.py`）
+
+| 变量 | 默认 | 用途 |
+|---|---|---|
+| `HIP_VISIBLE_DEVICES` | 全部可见 | 指定可见卡 |
+| `DG_REF_MODE` / `DG_DEEPEP_LL_CAP` | `framework` / `128` | ref 路径选择 |
+| `DG_TEST_SHAPE` | 空 | shape 覆盖 |
+| `DG_DEEPEP_BUFFER_BYTES` | `2e9` | DeepEP normal NVL buffer；32 卡必须 `4e9` |
+| `DG_DEEPEP_QPS` | `48` | normal ref 的 `num_qps_per_rank` |
+| `DG_TOKEN_COUNTS` / `DG_MAX_TOKENS` | 空 / `0` | 不均衡 token 配置与容量上限 |
+| `MASTER_ADDR` / `MASTER_PORT` | `localhost` / `29500` | 分布式 rendezvous |
+| `DG_MEGA_NNODES` / `DG_MEGA_NODE_RANK` | `1` / `0` | 多机启动（见 4.5） |
+| `BENCH_WARMUP` / `BENCH_ITERS` | `5` / `20` | warmup / 计时轮数 |
+| `BENCH_ITER_BARRIER` | `1` | 每轮前 `dist.barrier()` |
+| `BENCH_REF_CUDAGRAPH_LL` / `_NORMAL` | `1` / `0` | ref 路径 CUDA graph |
+| `BENCH_FUSED_CUDAGRAPH` / `BENCH_KINETO` | `1` / `1` | fused 计时方式 |
+| `SKIP_REF` / `CORRECTNESS_ITERS` | `0` / `1` | 跳过 ref / 重复精度对比 |
+| `DG_HANG_WATCHDOG_S` / `DG_WATCHDOG_DIR` | 不开 | hang 现场快照 |
+| `DG_INIT_MODE` / `DG_RANDN_INIT` / `DG_SEED` | `randn` / `1234` | 数据分布与随机种子 |
+| `DG_TEST_ATOL` / `DG_TEST_ATOL_FRAC` / `DG_TEST_RTOL` | 见 3.5 | 精度容差 |
+
+**B. 外部 DeepEP / rocshmem 读取（测试脚本本身不读）**
+
+| 变量 | 用途 |
+|---|---|
+| `ROCSHMEM_IPC_MNVL=1` | **LL ref 的 rocshmem MNVL**（超节点必需） |
+| `ROCSHMEM_IPC_MNVL_NPES` | 默认 32；`group_size <= NPES` 时 DeepEP 自动设 `ROCSHMEM_BACKEND=ipc`，8 / 16 / 32 卡都合法 |
+| `DEEP_EP_NORMAL_MNVL=1` | **16 / 32 卡 HT(normal) ref 必需**，否则 DeepEP 误判成多节点走 internode 而 VMFault |
+| `ROCSHMEM_HEAP_SIZE` / `ROCSHMEM_GDR_DISABLE_XDP` | LL heap 大小（常用 `7000000000`）/ 关 XDP |
+| `ROCSHMEM_DISABLE_HDP_FLUSH` | LL 分支里脚本会 `setdefault` 为 `1` |
+| `DEEPEP_ENABLE_LL_LAYERED_OPT` | LL 分支里脚本 `setdefault` 为 `1`；**EP16 / EP32 的 LL ref 必须显式设 `0`**（layered LL kernel 假设 8 GPU/节点，否则 VMFault） |
+
+**C. `deepgemm/mega/mega_moe.py` 读取**
+
+| 变量 | 用途 |
+|---|---|
+| `DG_MEGA_PEER_MEMORY` | 选择 IPC / fabric（见 4.2） |
+| `MEGAMOE_HCU_PEER_MEMORY` | 上者的兼容别名 |
+| `DG_MEGA_CFG_ALLGATHER` / `DG_MEGA_TOPK_STATS` | token 总数 all-gather / topk 统计 |
+
+C++ host launcher 另有一批**运行时**调优开关（`DG_MEGA_HT_EXPECTED`、`DG_MEGA_HT_BM*`、`DG_MEGA_LL_LB`、`DG_MEGA_PROF` 等，见 `mega_moe.cu:577-910`），与构建期 `DG_MEGA_BUILD_*` 是两套东西。
+
+### 3.5 输出与判定
+
+每个 rank 打印：
+
+1. `DeepEP + GEMM + SILU + GEMM ref total ... ms`
+2. `fused_mega_moe total ... ms`
+3. 精度统计（`abs_diff`、`Per-row max abs_diff`、`ratio`、worst row）
+4. `speedup (ref_median / fused_median)` 与 `speedup (ref_min / fused_min)`
+5. `test rank N async mode True PASS` / `FAIL`
+
+判定公式 `|ref - y| <= atol + atol_frac * amax|ref| + rtol * |ref|`，并要求两侧无 NaN/Inf。默认 randn 分布下 `atol=0.00355`、`atol_frac=0.03`、`rtol=0.02`（NV 分布下 `atol=0`、`atol_frac=0.02`），可由 `DG_TEST_ATOL*` 覆盖。一个用例的 PASS 行数应等于 `num_ranks`。
+
+### 3.6 其它测试脚本
+
+| 脚本 | 用途 |
+|---|---|
+| `test_mega_moe_int8.py` | INT8 W8A8（需 `DG_MEGA_BUILD_INT8=1` 编译） |
+| `test_deepgemm_*.py` | GEMM 单算子用例 |
+
+### 3.7 压测
 
 ```bash
-# 8 卡均衡 2048 token（HT 路径）
-HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 op_test/test_mega_moe_fp8.py 8 2048
-
-# 8 卡不均衡：rank0 2048、其余 1 token
-DG_TOKEN_COUNTS="2048,1,1,1,1,1,1,1" \
-  python3 op_test/test_mega_moe_fp8.py 8 2048
-
-# 8 卡 + 看门狗（hang 现场快照到 ./wd_out）
-DG_HANG_WATCHDOG_S=60 DG_WATCHDOG_DIR=./wd_out \
-  python3 op_test/test_mega_moe_fp8.py 8 16384
-
-# 4 卡 + debug 打印（需 debug 编译）
-HIP_VISIBLE_DEVICES=0,1,2,3 DG_DBUG_LEVEL=2 python3 op_test/test_mega_moe_fp8.py 4
+bash op_test/stress_balanced_8h.sh [hours=8] [log_root]
 ```
 
-#### 输出说明
+8 卡随机循环：3 种 shape（默认 / V4 `4096,2048,6,256` / V4.1 `5120,2304,6,384`）× 均衡或不均衡 token，全程跑 GPU 干扰程序并开看门狗。最大 token `<=128` 时容量为 256、`<=16384` 为 16384，其余按实际值。
 
-每个 rank 输出以下信息：
+| 环境变量 | 默认值 |
+|---|---|
+| `HIP_VISIBLE_DEVICES` | `0,1,2,3,4,5,6,7` |
+| `DG_HANG_WATCHDOG_S` | `60` |
+| `BENCH_ITER_BARRIER` | `0` |
+| `ROCSHMEM_GDR_DISABLE_XDP` / `ROCSHMEM_HEAP_SIZE` | `1` / `7000000000` |
 
-1. **参考路径耗时**：`DeepEP + GEMM + SILU + GEMM ref total (including GPU execution): Xms`
-2. **融合 kernel 耗时**：`fused_mega_moe total (including GPU execution): Xms`
-3. **精度对比**：
-   - `abs_diff: max=X mean=X median=X` — 绝对误差统计
-   - `Per-row max abs_diff: max=X mean=X` — 逐行最大绝对误差
-   - `ratio (fus/ref where |ref|>1e-3): min=X max=X mean=X` — 比值统计
-   - `Worst row N` — 误差最大行的前 16 个元素对比
-4. **PASS/FAIL**：`ep_per_rank rank N async mode True PASS` 或 `FAIL`
+判定：cfg 最大 token ≥8192 → `timeout 900s`，否则 `400s`；`rc=124` → `REPRO-HANG`；`rc=0` 且 ≥8 个 PASS → `PASS`；其余 → `BAD` 并自动重试 1 次。
 
-通过标准：`torch.allclose(combine_ref, combined_x, atol=1e-1, rtol=2e-1)`
+输出落在脚本 `log_root` 下按 session 建的子目录：`hangs.txt`、`interfere/`、每轮 `t<轮>_<kind>_<shape>_<max>_try<N>/{run.log,result.txt,wd/}`。脚本退出（含 Ctrl-C）自动清理干扰与残留进程。独立跑干扰程序用 `bash op_test/interfere_spin_rotate.sh [log_dir]`（首次自动 hipcc 编译 `spin_occupier`），复用前用 `hy-smi` 确认 HCU% 归 0。
 
-### test_small.py
+## 4. 超节点测试（EP8 / EP16 / EP32）
 
-小规模 all-1s 正确性测试，用于快速验证 kernel 逻辑。
+### 4.1 环境与前置约定
+
+适用环境：两台 16 卡节点（下文记作 `node0` / `node1`），每台 16 × BW1301_LC（64CU、gfx938），容器名统一记作 `your_docker`；两机代码路径保持一致（下文以 `/root/yuwenjun/DeepGEMM` 为例，主机与容器同路径共享，`scp` 直达），跨机 rendezvous 用 `node0` 的管理网 IP。两机合起来是 32 卡超节点，日志**分别**落在两机本地，不要只在一台汇总。
+
+**跑前必须**在**每个节点**做 `hy-smi` 双采样（宿主机 PATH 里没有，写全路径），要使用的卡全部 `HCU% ≤ 5` 且 `VRAM% ≤ 15` 才开跑：
 
 ```bash
-HIP_VISIBLE_DEVICES=0,1 python3 op_test/test_small.py 2
+/opt/hyhal/bin/hy-smi
+sleep 6
+/opt/hyhal/bin/hy-smi
 ```
 
-| 参数 | 位置 | 说明 |
-|------|------|------|
-| `num_ranks` | argv[1] | GPU 数量，默认 1 |
+> 只用部分卡时，判定**实际要用的那几张**即可，例如 `node0` 物理卡 8–15 空闲时设 `HIP_VISIBLE_DEVICES=8,9,...,15`（映射为逻辑 0–7）。
+> 共享机上 VRAM 会被常驻推理服务静态预留（sglang `--mem-fraction-static 0.94` 可从 39% 涨到 97%），此时即使 `HCU% = 0` 也没有可用显存，强行跑 16 卡 / EP32 会 OOM 并可能挤崩他人服务。
 
-测试配置：`local_tokens=16, local_experts=8, hidden_size=7168, intermediate_size=3072, top_k=6`
+### 4.2 peer memory：默认 IPC 与强制 fabric
 
-## 3. 压测（hang 复现 / 长时间稳定性）
+| | 默认 IPC | 强制 fabric（超节点） |
+|---|---|---|
+| 环境变量 | 不设 `DG_MEGA_PEER_MEMORY` 或 `=ipc` | `DG_MEGA_PEER_MEMORY=rpc`（等价 `fabric` / `mnvl` / `1` / `true` / `on` / `yes`） |
+| 兼容别名 | — | `MEGAMOE_HCU_PEER_MEMORY=rpc` |
+| 底层 API | `hipIpcGetMemHandle` / `hipIpcOpenMemHandle` | `hipHsaExtRpcMemoryCreate` / `AttachDevice` / `Detach` |
+| 内存属性 | `hipDeviceMallocUncached` | 同样 `hipDeviceMallocUncached` |
+| 适用范围 | 同一节点 | 跨节点必需；同节点也可用于验证 fabric 语义 |
+| 日志标记 | `SymmBuffer ipc:` | `SymmBuffer fabric:` |
 
-压测脚本循环跑 `test_mega_moe_fp8.py`，每轮同时启动 GPU 干扰程序
-（`spin_occupier` 在 8 卡间轮转，占 15s/闲 15s，block 数 30→72 递增，
-放大跨 rank launch 偏斜），并开启看门狗抓取 hang 现场。
+要点：
+
+- fabric **默认编译进 `deepgemm.mega._C`**，不需要构建开关、不链接 `hsa-runtime64`；`get_mega_moe_hip_build_config()['fabric_peer_memory']` 应为 `True`。
+- 传输由**环境变量显式选择**，EP / rank 数不会自动切换；`_require_fabric_support()` 发现旧 `.so` 没有 `allocate_hip_fabric_buffer` 会直接抛错，**不会静默回退 IPC**。
+- 两条路径的数据缓冲与信号缓冲都用同一套 `dist.all_gather_object` 交换句柄，kernel 侧的 system-scope 屏障不变。
+
+### 4.3 EP 规模参数矩阵
+
+用 `DG_TEST_SHAPE=5120,2304,6,384` 固定总专家 384：
+
+| 档 | `num_ranks` | 节点数 | 本地专家 | `DG_DEEPEP_BUFFER_BYTES` | HT(normal) ref | LL ref |
+|---|---|---|---|---|---|---|
+| EP8 | 8 | 1 | 48 | 默认 `2e9` | 不需要 MNVL | `ROCSHMEM_IPC_MNVL=1` |
+| EP16 | 16 | 1 | 24 | `2e9`（`4e9` 亦可） | **`DEEP_EP_NORMAL_MNVL=1` 必须** | `ROCSHMEM_IPC_MNVL=1` |
+| EP32 | 32 | 2 | 12 | **`4e9` 必须** | `DEEP_EP_NORMAL_MNVL=1` | `ROCSHMEM_IPC_MNVL=1` |
+
+> 32 卡时 DeepEP 的 `num_channels * num_ranks * ...` 随 rank 线性翻倍，默认 `2e9` 会触发 NVL buffer 容量断言（报错落在 `intranode_combine`）。
+> **EP16 / EP32 跑 LL 必须额外设 `DEEPEP_ENABLE_LL_LAYERED_OPT=0`**：测试脚本在 LL 分支把该变量 `setdefault` 成 `1`，而 layered LL kernel 假设 8 GPU/节点，16 / 32 卡会在 `deep_ep.Buffer` 创建后 VMFault；实测单设 `DEEP_EP_NORMAL_MNVL=1` 无效。
+> 不设 `DG_TEST_SHAPE` 时 `num_experts = num_ranks * 48`，本地专家恒为 48，EP16 / EP32 会变成 768 / 1536 专家，**不是**上表的生产配置。
+
+### 4.4 单机 EP8 / EP16：默认 IPC 与强制 fabric
+
+公共环境（以 EP16 为例；EP8 把 `HIP_VISIBLE_DEVICES` 换成 `0..7`、`num_ranks` 换成 `8`）：
 
 ```bash
-# 极端不均衡 token 压测（单 rank 大 token、其余 rank 1 token）
-bash op_test/stress_imbalance_5h.sh [hours=5] [log_root]
-
-# 均衡 token 压测（均衡 2048 / 均衡 16384 为主，穿插 3 个含 2048/16384 的不均衡配置）
-bash op_test/stress_balanced_5h.sh [hours=5] [log_root]
+cd /root/yuwenjun/DeepGEMM
+export DG_TEST_SHAPE=5120,2304,6,384      # 总专家 384 → EP16 24/rank
+export DG_DEEPEP_BUFFER_BYTES=4e9
+export HIP_VISIBLE_DEVICES=$(seq -s, 0 15)
+export ROCSHMEM_HEAP_SIZE=7000000000
+export ROCSHMEM_GDR_DISABLE_XDP=1
 ```
 
-### 压测环境变量（脚本已设默认值，可覆盖）
-
-| 环境变量 | 默认值 | 说明 |
-|----------|--------|------|
-| `HIP_VISIBLE_DEVICES` | `0,1,2,3,4,5,6,7` | 8 卡 |
-| `DG_HANG_WATCHDOG_S` | `60` | 看门狗快照周期 |
-| `BENCH_ITER_BARRIER` | `0` | 关闭迭代前 barrier（更接近真实并发） |
-| `ROCSHMEM_GDR_DISABLE_XDP` | `1` | 关闭 XDP |
-| `ROCSHMEM_HEAP_SIZE` | `7000000000` | symmetric heap |
-
-### 超时与判定
-
-| 条件 | 判定 |
-|------|------|
-| `timeout` 杀掉（cfg 最大 token ≥8192 → 900s，否则 400s） | `REPRO-HANG` |
-| rc=0 且 8 个 rank 全部 `PASS` | `PASS` |
-| 其他（含 rc=137 被外部 kill） | `BAD`，自动重试 1 次 |
-
-### 输出结构
-
-```
-megamoe/log/stress_*/<session_id>/
-├── hangs.txt                  # 每次 run 的 verdict/rc/耗时/cfg 汇总
-├── interfere/                 # 干扰程序日志
-└── t<轮>_p<位置>_<cfg>_try<N>/
-    ├── run.log                # 该次测试完整输出
-    ├── result.txt             # verdict 摘要
-    └── wd/                    # 看门狗快照（hang_record + workspace + python 栈）
-```
-
-> 目录名含轮次 `i` + 轮内位置 `p` + 重试次数 `try`，同配置在同轮内
-> 多次出现也不会覆盖日志。脚本退出（含 Ctrl-C）会自动清理
-> `spin_occupier`/`test_mega_moe_fp8`/`spawn_main` 残留进程。
-
-### 手动干扰（独立使用）
+**HT 4096 token**（默认 `DG_REF_MODE=framework` → normal ref，fused 也走 HT）：
 
 ```bash
-bash op_test/interfere_spin_rotate.sh [log_dir]   # 首次自动 hipcc 编译 spin_occupier
-pkill -f interfere_spin_rotate; pkill -9 -f spin_occupier   # 停止
+# 默认 IPC（16 卡 HT ref 必须开 MNVL）
+DEEP_EP_NORMAL_MNVL=1 timeout 240 python3 op_test/test_mega_moe_fp8.py 16 4096
+
+# 强制 fabric：只多一个环境变量
+DG_MEGA_PEER_MEMORY=rpc DEEP_EP_NORMAL_MNVL=1 \
+  timeout 240 python3 op_test/test_mega_moe_fp8.py 16 4096
 ```
 
-> 被杀的 host 进程可能在 GPU 上残留几秒 spinning kernel，复用前用
-> `hy-smi` 确认 HCU% 归 0。
+**LL 32 token**（ref 与 fused 都走 LL）：
+
+```bash
+export DG_REF_MODE=ll
+export ROCSHMEM_IPC_MNVL=1                # LL ref 的 rocshmem MNVL
+export DEEPEP_ENABLE_LL_LAYERED_OPT=0     # EP16 LL 必需（layered LL 假设 8 GPU/节点）
+
+# 默认 IPC
+timeout 240 python3 op_test/test_mega_moe_fp8.py 16 32
+
+# 强制 fabric
+DG_MEGA_PEER_MEMORY=rpc timeout 240 python3 op_test/test_mega_moe_fp8.py 16 32
+```
+
+> EP8 的 HT 用例不需要 `DEEP_EP_NORMAL_MNVL`；EP8 的 LL 用例也不需要 `DEEPEP_ENABLE_LL_LAYERED_OPT=0`（8 卡实测可直接跑）。
+> `ROCSHMEM_IPC_MNVL=1` 时 DeepEP `buffer.py` 在 `group_size <= ROCSHMEM_IPC_MNVL_NPES(32)` 下自动设 `ROCSHMEM_BACKEND=ipc`，8 / 16 / 32 卡都合法。
+
+### 4.5 双机 EP32（强制 fabric）
+
+`num_ranks=32` 是**全局** world size，每台 launcher 只 spawn `32 / 2 = 16` 个本地进程；两机 `HIP_VISIBLE_DEVICES` 都是 `0..15`，`DG_MEGA_NODE_RANK` 负责全局 rank 偏移。两机必须**同时**启动，装**同一个 whl**。
+
+```bash
+# ===== 两机共同环境 =====
+cd /root/yuwenjun/DeepGEMM
+export DG_MEGA_NNODES=2
+export MASTER_ADDR=<node0_ip>              # node0 管理网 IP
+export MASTER_PORT=29532
+export DG_MEGA_PEER_MEMORY=rpc           # 跨节点必须强制 fabric
+export DG_TEST_SHAPE=5120,2304,6,384     # 32 卡 → 12 experts/rank
+export DG_DEEPEP_BUFFER_BYTES=4e9        # 32 卡必需
+export HIP_VISIBLE_DEVICES=$(seq -s, 0 15)
+export ROCSHMEM_HEAP_SIZE=7000000000
+export ROCSHMEM_GDR_DISABLE_XDP=1
+export DEEP_EP_NORMAL_MNVL=1
+
+# ===== HT 4096：两机同时 =====
+DG_MEGA_NODE_RANK=0 timeout 300 python3 op_test/test_mega_moe_fp8.py 32 4096   # node0
+DG_MEGA_NODE_RANK=1 timeout 300 python3 op_test/test_mega_moe_fp8.py 32 4096   # node1
+
+# ===== LL 32：两机各再加三个变量，同时跑 =====
+export DG_REF_MODE=ll ROCSHMEM_IPC_MNVL=1
+export DEEPEP_ENABLE_LL_LAYERED_OPT=0     # EP32 LL 必需
+DG_MEGA_NODE_RANK=0 timeout 300 python3 op_test/test_mega_moe_fp8.py 32 32     # node0
+DG_MEGA_NODE_RANK=1 timeout 300 python3 op_test/test_mega_moe_fp8.py 32 32     # node1
+```
+
+从本地后台同时拉起（把上面的命令存成两机同一份 `/root/yuwenjun/ep32.sh`，`DG_MEGA_NODE_RANK` 由 `docker exec -e` 传入）：
+
+```bash
+ssh node0 'docker exec -d -e DG_MEGA_NODE_RANK=0 your_docker bash /root/yuwenjun/ep32.sh'
+ssh node1 'docker exec -d -e DG_MEGA_NODE_RANK=1 your_docker bash /root/yuwenjun/ep32.sh'
+```
+
+约束：`num_ranks % DG_MEGA_NNODES == 0`；两机 `MASTER_PORT` 相同且未被占用；日志分别落两机本地（`master_node0.log` / `master_node1.log`），不要只在一台汇总。跨机 LL 记得同时设 `DEEPEP_ENABLE_LL_LAYERED_OPT=0`；`DEEP_EP_NORMAL_MNVL=1` 是 HT ref 的拓扑开关，实测单独设置并不能解决 LL 的 VMFault。
+
+### 4.6 结果核对与常见坑
+
+每个用例检查：
+
+- `SymmBuffer ipc:` / `SymmBuffer fabric:` —— 确认实际传输路径；
+- `[REF-FW] DG_REF_MODE=... -> low_latency/normal` —— 确认 ref 模式；
+- `test rank N async mode True PASS` 共 `num_ranks` 条，`FAIL` 为 0；
+- `speedup (ref_min / fused_min)` 用于性能对比，共享机有干扰时以 `ref_min` 为准。
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `DG_MEGA_PEER_MEMORY=rpc` 抛 "no fabric buffer bindings" | 装了旧 whl，重新 `bdist_wheel` + `pip3 install --force-reinstall --no-deps`，在 `/tmp` 下验证 `fabric_peer_memory` |
+| 16 / 32 卡 HT ref `Invalid address access: (nil)` VMFault | 缺 `DEEP_EP_NORMAL_MNVL=1` |
+| 32 卡 DeepEP NVL buffer 容量断言 | `DG_DEEPEP_BUFFER_BYTES=4e9` |
+| LL ref rocshmem 初始化失败 | `ROCSHMEM_IPC_MNVL=1` + `ROCSHMEM_HEAP_SIZE=7000000000` |
+| 16 / 32 卡 LL 在 `deep_ep.Buffer` 创建后 `Invalid address access` VMFault | 缺 `DEEPEP_ENABLE_LL_LAYERED_OPT=0`；单设 `DEEP_EP_NORMAL_MNVL=1` 无效 |
+| 专家数意外翻倍 | 没设 `DG_TEST_SHAPE`，默认 `num_ranks*48` |
+| 多机 NCCL 卡在 init | 两机 `MASTER_ADDR` / `MASTER_PORT` 不一致、端口被占、或 launcher 没同时起 |
+| 显存 OOM / 挤崩他人服务 | `hy-smi` 显示 VRAM 被静态预留，等空闲再跑（见 4.1） |
+
+## 附：查证索引
+
+| 想查什么 | 位置 |
+|---|---|
+| 构建开关 / 架构解析 | `setup.py:771-835`、`setup.py:233-241` |
+| fabric build config / buffer API | `csrc/megamoe/mega_moe.cu:1415-1427`、`:209-302`、`:1474-1481` |
+| LL/HT 分档与运行时开关 | `csrc/megamoe/mega_moe.cu:577-631` |
+| peer memory 选择与校验 | `deepgemm/mega/mega_moe.py:79-140` |
+| 测试脚本默认值 / 环境变量 | `op_test/test_mega_moe_fp8.py:30-115` |
+| 多机启动 / shape 覆盖 | `op_test/test_mega_moe_fp8.py:1730-1780` |
