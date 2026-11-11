@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-// BF16 compact split-head kernel split_head<..., Compact>.
+// BF16 compact split-head kernel split_head.
 // Device code; compact launcher only.
 
 #pragma once
@@ -13,8 +13,7 @@ namespace deepgemm::mqa::bf16 {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
 // Two four-wave partitions process disjoint head ranges. A fixed-order LDS
 // reduction combines them within the CTA, without atomics or extra launches.
-template <int BM, int BN, int GroupHeads, bool EvenM, bool EvenN, bool CleanLogits,
-          bool Compact>
+template <int BM, int BN, int GroupHeads, bool EvenM, bool EvenN>
 __global__ __launch_bounds__(512) void split_head(MqaBf16Params p) {
     // make_grid enforces the int32 dimension range used by these kernels.
     p.m = int(p.m);
@@ -35,7 +34,7 @@ __global__ __launch_bounds__(512) void split_head(MqaBf16Params p) {
     const int by = (blockIdx.x + blockIdx.y) % gridDim.x;
     const int row_begin = bx * BM;
     const int col_begin = by * BN;
-    constexpr float neg_inf = -__builtin_inff();
+
     constexpr int WN = BN / WavesPerPart;
     // Final Q/weight reads complete before the same storage becomes output scratch.
     union SharedStorage {
@@ -61,22 +60,10 @@ __global__ __launch_bounds__(512) void split_head(MqaBf16Params p) {
     TileWindow tile{true, true};
     // BM is 16/32/64, so restrict classifier lanes even for a complete M tile.
     // With EvenM=true, valid_m is a compile-time constant.
-    if constexpr (Compact)
-        tile = common::compact_window(p, row_begin, col_begin, valid_m, valid_n, lane, cached_window);
-    else
-        tile = classify_window<false, CleanLogits>(p, row_begin, col_begin, valid_m, valid_n, lane);
+    tile = common::compact_window(p, row_begin, col_begin, valid_m, valid_n, lane, cached_window);
     const bool tile_full = tile.full;
-    if (!tile.any) {
-        if constexpr (CleanLogits) {
-            for (int i = threadIdx.x; i < valid_m * valid_n;
-                 i += Parts * PartThreads) {
-                const int row = row_begin + i / valid_n;
-                const int col = col_begin + i % valid_n;
-                store1(p.out + int64_t(row) * p.out_stride_m + col, neg_inf);
-            }
-        }
+    if (!tile.any)
         return;
-    }
     constexpr int NT = BN / (WavesPerPart * 16), MT = BM / 16;
     const I4 kv_resource = make_kv_resource(
         reinterpret_cast<const uint16_t *>(p.kv) + int64_t(col_begin) * 128);
@@ -96,8 +83,8 @@ __global__ __launch_bounds__(512) void split_head(MqaBf16Params p) {
     }
     F4 accum[MT][NT] = {};
     F4 zero = {};
-    // Keep one shared zero-C tuple resident across the head loop.
-    asm volatile("" : "+v"(zero));
+    // Keep a scheduling boundary before the head loop; C allocation is compiler-managed.
+    __builtin_amdgcn_sched_barrier(0);
     constexpr int Copies = (BM * GroupHeads * 16 + PartThreads - 1) / PartThreads;
     I4 next_q[Copies];
     const uint16_t *q_block = reinterpret_cast<const uint16_t *>(p.q) + int64_t(row_begin) * Heads * 128;
@@ -115,7 +102,7 @@ __global__ __launch_bounds__(512) void split_head(MqaBf16Params p) {
                                 head_base + tid / BM];
 #pragma unroll 1
     for (int group = 0; group < LocalHeads; group += GroupHeads) {
-        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __builtin_amdgcn_s_waitcnt(0);
 #pragma unroll
         for (int c = 0; c < Copies; ++c) {
             const int i = tid + c * PartThreads;
@@ -201,8 +188,7 @@ __global__ __launch_bounds__(512) void split_head(MqaBf16Params p) {
     __syncthreads();
     if (part > 0)
         return;
-    const bool vector_out = output_vector_aligned<4>(p.out, p.out_stride_m);
-    const bool pair_out = !EvenN && p.n % 4 == 2;
+
     // Permute the key lanes as in INT8 so each accumulator owns four
     // consecutive keys. Both LDS phases transfer aligned F4 packets.
     constexpr int PacketsPerRow = WN / 4;
@@ -231,51 +217,13 @@ __global__ __launch_bounds__(512) void split_head(MqaBf16Params p) {
                                ((lane % PacketsPerRow) ^ swizzle(consumer_row))];
             const int out_row = row_begin + r * 16 + consumer_row;
             const int out_col = col_begin + wave * WN + consumer_col;
-            if constexpr (Compact) {
-                // All lanes in the consumer group must participate in the shuffle.
-                // In split_head this is reached only by the wave-uniform part 0.
-                if (EvenM || row_begin + r * 16 + packet * (64 / PacketsPerRow) < p.m) {
-                    const auto bounds = common::compact_shuffle(
-                        cached_window, r * 16 + consumer_row, tile_full);
-                    if ((EvenM || out_row < p.m) && (EvenN || out_col < p.n))
-                        common::compact_store4(p, out_row, out_col, result, bounds, tile_full);
-                }
-            } else {
-            if ((EvenM || out_row < p.m) && (EvenN || out_col < p.n)) {
-                Window bounds{};
-                if constexpr (CleanLogits)
-                    if (!tile_full)
-                        bounds = load_window(p.ks, p.ke, p.n, out_row);
-                if constexpr (CleanLogits) {
-                    if (!tile_full) {
-#pragma unroll
-                        for (int e = 0; e < 4; ++e)
-                            if (!(bounds.start <= out_col + e && out_col + e < bounds.end))
-                                result[e] = neg_inf;
-                    }
-                }
-                float *dst = p.out + int64_t(out_row) * p.out_stride_m + out_col;
-                if (EvenN || out_col + 3 < p.n) {
-                    if (pair_out) {
-                        // Keep the F4 LDS mapping and emit two contiguous F2 stores.
-                        // memcpy retains support for four-byte-aligned output views.
-                        const common::F2 first = {result[0], result[1]};
-                        const common::F2 second = {result[2], result[3]};
-                        __builtin_memcpy(dst, &first, sizeof(first));
-                        __builtin_memcpy(dst + 2, &second, sizeof(second));
-                    } else
-                        store_logits4(dst, result, vector_out);
-                } else if (pair_out) {
-                    // N % 4 == 2 leaves exactly two columns in the final packet.
-                    const common::F2 last = {result[0], result[1]};
-                    __builtin_memcpy(dst, &last, sizeof(last));
-                } else {
-#pragma unroll
-                    for (int e = 0; e < 4; ++e)
-                        if (out_col + e < p.n)
-                            store1(dst + e, result[e]);
-                }
-            }
+            // All lanes in the consumer group must participate in the shuffle.
+            // In split_head this is reached only by the wave-uniform part 0.
+            if (EvenM || row_begin + r * 16 + packet * (64 / PacketsPerRow) < p.m) {
+                const auto bounds = common::compact_shuffle(
+                    cached_window, r * 16 + consumer_row, tile_full);
+                if ((EvenM || out_row < p.m) && (EvenN || out_col < p.n))
+                    common::compact_store4(p, out_row, out_col, result, bounds, tile_full);
             }
         }
         // Drain reads before the next M16 overwrites this wave's scratch.

@@ -10,6 +10,7 @@ using common::I4;
 using common::F2;
 using common::F4;
 using arch::wait_vm;
+using arch::wait_vm_barrier;
 using arch::barrier;
 using arch::finish_kv_half;
 using arch::finish_weight;
@@ -35,14 +36,11 @@ __device__ __forceinline__ F4 pk_mul(F4 a, F4 b) {
     return result;
 }
 
-// Keep both FP32 pairs live across ReLU so LLVM can allocate adjacent VGPRs.
+// Keep a scheduling boundary before the paired MMAC results are consumed.
 // gfx938 packed FMA has no op_sel broadcast: both weight lanes are explicit.
 __device__ __forceinline__ F4 accumulate_relu_ready(F4 sum, F4 dot, F2 weight) {
     // The paired-dot caller issues four independent MMACs before consuming
     // its first dot, then four independent maxes before consuming the second.
-    // The actual binary audit verifies this latency cover for every dot.
-    __builtin_hcu_sched_barrier(0);
-    asm volatile("; MQA_RELU_PAIRED" ::"v"(dot) : "memory");
     __builtin_hcu_sched_barrier(0);
     F4 activated;
 #pragma unroll
@@ -55,8 +53,6 @@ __device__ __forceinline__ F4 accumulate_relu_ready(F4 sum, F4 dot, F2 weight) {
 
 // Shared by the dense and compact QH kernels.
 __device__ __forceinline__ F4 qh_accumulate(F4 sum, F4 dot, F4 weight) {
-    __builtin_hcu_sched_barrier(0);
-    asm volatile("; MQA_QH_RELU_PAIRED" ::"v"(dot) : "memory");
     __builtin_hcu_sched_barrier(0);
     F4 activated;
 #pragma unroll

@@ -89,25 +89,8 @@ __device__ __forceinline__ void relu_weighted_sum(const I4 &dot, float w, F4 &ac
     }
 }
 
-__device__ __forceinline__ void prefetch4(I4 *dst, const int8_t *ptr, int offset, bool valid) {
-    using resource_t = uint32_t __attribute__((ext_vector_type(4)));
-    const uint64_t address = reinterpret_cast<uint64_t>(ptr);
-    resource_t resource = {
-        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address))),
-        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address >> 32)) + 0x41000000u,
-        0x80000000u, 0x00020000u};
-    if (valid) {
-        I4 value;
-        asm volatile("buffer_load_dwordx4 %0, %1, %2, 0 offen"
-                     : "=v"(value)
-                     : "v"(offset), "s"(resource)
-                     : "memory");
-        *dst = value;
-    }
-}
-
 // Shared by dense and compact kernels.
-template <bool PACK> __device__ __forceinline__ void weighted(const I4 &d, const F4 &w, F4 &a) {
+__device__ __forceinline__ void weighted(const I4 &d, const F4 &w, F4 &a) {
     // Preserve the original per-head rounding and head reduction order.
     using pair_t = float __attribute__((ext_vector_type(2)));
     const pair_t negative_bias = {-kDotBiasValue, -kDotBiasValue};

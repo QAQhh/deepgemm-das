@@ -88,9 +88,9 @@ __global__ __launch_bounds__(256) void tiled(MqaBf16Params p) {
     }
     F4 accum[MT][NT] = {};
     F4 zero = {};
-    // Keep one shared zero-C tuple resident across the head loop.
+    // Keep a scheduling boundary before the head loop; C allocation is compiler-managed.
     if constexpr (GroupHeads == 1)
-        asm volatile("" : "+v"(zero));
+        __builtin_amdgcn_sched_barrier(0);
     constexpr int Copies = (BM * GroupHeads * 16 + 255) / 256;
     I4 next_q[Copies];
     const uint16_t *q_block = reinterpret_cast<const uint16_t *>(p.q) + int64_t(row_begin) * Heads * 128;
@@ -107,7 +107,7 @@ __global__ __launch_bounds__(256) void tiled(MqaBf16Params p) {
         next_weight = p.weights[int64_t(row_begin + tid % BM) * p.weights_stride_m + tid / BM];
 #pragma unroll 1
     for (int group = 0; group < Heads; group += GroupHeads) {
-        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __builtin_amdgcn_s_waitcnt(0);
 #pragma unroll
         for (int c = 0; c < Copies; ++c) {
             const int i = tid + c * 256;
@@ -161,8 +161,8 @@ __global__ __launch_bounds__(256) void tiled(MqaBf16Params p) {
                             if (GroupHeads == 1 && fragment == 0 && step == 0) {
                                 dot[r][t] = mmac_first(q[step], kr[t][fragment * 2 + step], zero);
                                 if constexpr (BM == 32 && (BN == 64 || BN == 256)) {
-                                    // Keep the first result visible before scheduling later dot work.
-                                    asm volatile("" : "+v"(dot[r][t]));
+                                    // Keep a scheduling boundary after the first MMAC.
+                                    __builtin_amdgcn_sched_barrier(0);
                                 }
                             } else {
                                 mmac_bf16(q[step], kr[t][fragment * 2 + step], dot[r][t]);

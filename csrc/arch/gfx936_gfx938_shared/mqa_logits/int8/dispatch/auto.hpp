@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-// INT8 auto rule table and mqa_auto_config, used by resolve() in the dense launcher.
+// INT8 auto rule table shared by dense and compact dispatch.
 // Host only; reads shapes, strides and pointers, never tensor values.
 
 #pragma once
@@ -9,9 +9,8 @@
 
 namespace deepgemm::mqa::int8 {
 
-// Retune flags: M16/M32/M64, N64/N128/N256, packed rows, output16,
-// scale, clean, both bounds, N4/N2, short-M32-tail, M64 offsets, M8/M4/M2, N16/N32,
-// Q16, K16 and exactly one of the measured dense/guarded-stride layouts.
+// Retune flags retain the bit positions used by kAutoRules.
+// Only bits consumed by rule masks or the final override are computed.
 static inline uint32_t auto_retune_flags(const common::MqaParams &p) {
     const bool dense = p.h >= 1 && p.h <= 128 && p.q_stride_m == p.h * 128 &&
         p.q_stride_h == 128 && p.kv_stride_n == 128 &&
@@ -20,23 +19,20 @@ static inline uint32_t auto_retune_flags(const common::MqaParams &p) {
     const bool known_layout = p.h >= 1 && p.h <= 128 && p.n >= 0 && p.n <= INT32_MAX &&
         ((p.weights_stride_m == p.h && p.out_stride_m == p.n && out_mod == 0) ||
          (p.weights_stride_m == p.h + 5 && p.out_stride_m == p.n + 8 && out_mod == 4));
-    return (uint32_t(p.m % 16 == 0) << 0) | (uint32_t(p.m % 32 == 0) << 1) |
-        (uint32_t(p.m % 64 == 0) << 2) | (uint32_t(p.n % 64 == 0) << 3) |
-        (uint32_t(p.n % 128 == 0) << 4) | (uint32_t(p.n % 256 == 0) << 5) |
-        (uint32_t(dense) << 6) | (uint32_t((reinterpret_cast<uintptr_t>(p.out) & 15) == 0) << 7) |
-        (uint32_t(p.kv_scale != nullptr) << 8) | (uint32_t(p.clean_logits == 1) << 9) |
+    return (uint32_t(p.m % 16 == 0) << 0) |
+        (uint32_t(p.n % 64 == 0) << 3) |
+        (uint32_t(dense) << 6) |
+        (uint32_t((reinterpret_cast<uintptr_t>(p.out) & 15) == 0) << 7) |
+        (uint32_t(p.kv_scale != nullptr) << 8) |
+        (uint32_t(p.clean_logits == 1) << 9) |
         (uint32_t(p.ks != nullptr && p.ke != nullptr) << 10) |
-        (uint32_t(p.n % 4 == 0) << 11) | (uint32_t(p.n % 2 == 0) << 12) |
-        (uint32_t(p.m % 32 > 0 && p.m % 32 <= 16) << 13) |
+        (uint32_t(p.n % 4 == 0) << 11) |
         (uint32_t(p.weights_stride_m >= p.h && p.weights_stride_m <= (int64_t(1) << 23)) << 14) |
-        (uint32_t(p.m % 8 == 0) << 15) | (uint32_t(p.m % 4 == 0) << 16) |
-        (uint32_t(p.m % 2 == 0) << 17) | (uint32_t(p.n % 16 == 0) << 18) |
-        (uint32_t(p.n % 32 == 0) << 19) |
+        (uint32_t(p.m % 8 == 0) << 15) |
         (uint32_t((reinterpret_cast<uintptr_t>(p.q) & 15) == 0) << 20) |
         (uint32_t((reinterpret_cast<uintptr_t>(p.kv) & 15) == 0) << 21) |
         (uint32_t(known_layout) << 22);
 }
-
 
 enum class AutoArea : uint8_t { Logical, PaddedM16, PaddedM32, PaddedM64 };
 enum AutoFlag : uint32_t {
@@ -55,7 +51,8 @@ inline constexpr int64_t kMaxArea = std::numeric_limits<int64_t>::max();
 // M/N/H and area bounds are inclusive. As in FP8, the first matching row wins.
 // Area and alignment flags preserve the measured INT8 tail-tile choices.
 // Tiled group_heads is capped by H after matching; small-KV configs are exact.
-// Both cleaning modes use the same rules. KS/KE values are not read on the host.
+// Retuned entries may distinguish cleaning modes. Compact lookup uses clean_logits=0.
+// The host uses KS/KE pointer presence without reading the window bounds.
 struct AutoRule {
     int32_t h_min, h_max, m_min, m_max, n_min, n_max;
     KernelConfig config;

@@ -122,16 +122,16 @@ __global__ __launch_bounds__(256) void m16(MqaInt8Params p) {
                                                   make_kv_resource(q_block + group * 128), 0,
                                                   q_src[c], false, false));
     };
-    auto store_q = [&](int stage, const I4 (&q)[Copies]) {
+    auto store_q = [&](const I4 (&q)[Copies]) {
 #pragma unroll
         for (int c = 0; c < Copies; ++c)
             if (q_active(c))
-                *reinterpret_cast<I4 *>(shared + stage * StageBytes + q_dst[c]) = q[c];
+                *reinterpret_cast<I4 *>(shared + q_dst[c]) = q[c];
     };
-    // Reuse a register-valued C operand for the first MMAC of every head.
-    // gfx936 MMAC does not accept an inline constant for C.
+    // Reuse the bias C value for the first MMAC of every head.
+    // The compiler materializes the VGPR C operand required by gfx936 MMAC.
     I4 dot_bias = dot_init();
-    asm volatile("" : "+v"(dot_bias));
+    __builtin_amdgcn_sched_barrier(0);
     // One d-step of the (M16, N16) tile t; d-step 0 starts from the bias register.
     auto mma = [&](int d, const I4 &qd, int t, I4 &dot) {
         const I2 qr = d % 2 ? I2{qd[2], qd[3]} : I2{qd[0], qd[1]};
@@ -140,9 +140,8 @@ __global__ __launch_bounds__(256) void m16(MqaInt8Params p) {
         if (d == 0) {
             // Preserve bias C; allow the compiler to allocate D.
             dot = __builtin_hcu_mmac_i32_16x16x32_i8(qr, k, dot_bias);
-            // Preserve the first builtin result as an opaque scheduling edge;
-            // the empty marker emits no MMAC or floating-point operation.
-            asm volatile("" : "+v"(dot));
+            // Keep machine instructions from moving across the first MMAC.
+            __builtin_amdgcn_sched_barrier(0);
         } else {
             mmac_i8(qr, k, dot);
         }
@@ -157,7 +156,7 @@ __global__ __launch_bounds__(256) void m16(MqaInt8Params p) {
     float next_weight = load_weight(0);
 #pragma unroll 1
     for (int group = 0; group < Heads; group += GroupHeads) {
-        store_q(0, next_q);
+        store_q(next_q);
         if (tid < Rows)
             weights_lds[tid] = next_weight;
         __syncthreads();

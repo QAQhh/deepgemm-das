@@ -68,15 +68,16 @@ template <MLSKind Kind> struct MLSAccessor {
 
     __device__ __forceinline__ static void matrix_load(Descriptor descriptor, uint32_t destination) {
         const uint32_t offset = destination | 0x80000000u;
+        using LdsByte = char __attribute__((address_space(3)));
+        auto *dst = reinterpret_cast<LdsByte *>(uintptr_t(offset));
+        // Preserve the transposed LDS address bit and t=1, r=glc=slc=0.
+        // The gfx938 compiler emits the MLS instruction's leading s_nop 0.
         if constexpr (Kind == MLSKind::B8_64x32_T1_F1)
-            asm volatile("s_nop 0\n\tmatrix_load_64x32_b8 %0, %1, moffset:0 t lds"
-                         : : "s"(descriptor), "s"(offset) : "memory");
+            __builtin_hcu_matrix_load_64x32_b8(descriptor, dst, 0, true, false, false, false);
         else if constexpr (Kind == MLSKind::B8_128x16_T1_F0)
-            asm volatile("s_nop 0\n\tmatrix_load_128x16_b8 %0, %1, moffset:0 t lds"
-                         : : "s"(descriptor), "s"(offset) : "memory");
+            __builtin_hcu_matrix_load_128x16_b8(descriptor, dst, 0, true, false, false, false);
         else
-            asm volatile("s_nop 0\n\tmatrix_load_64x16_b8 %0, %1, moffset:0 t lds"
-                         : : "s"(descriptor), "s"(offset) : "memory");
+            __builtin_hcu_matrix_load_64x16_b8(descriptor, dst, 0, true, false, false, false);
     }
 
     // OffsetBytes is an immediate relative to the caller's LDS base. It may
@@ -90,17 +91,13 @@ template <MLSKind Kind> struct MLSAccessor {
     }
 };
 
-enum class BufferEmitMode { Builtin, InlineAsm };
-
 template <int BytesPerAccess> struct BufferValue;
 template <> struct BufferValue<4> { using type = float; };
 template <> struct BufferValue<8> { using type = F2; };
 template <> struct BufferValue<16> { using type = F4; };
 
-template <int BytesPerAccess, BufferEmitMode Mode> struct BufferLoadAccessor {
+template <int BytesPerAccess> struct BufferLoadAccessor {
     static_assert(BytesPerAccess == 4 || BytesPerAccess == 8 || BytesPerAccess == 16);
-    static_assert(Mode == BufferEmitMode::Builtin || BytesPerAccess == 4,
-                  "Only scalar inline-ASM buffer loads are verified");
     using Value = typename BufferValue<BytesPerAccess>::type;
     using Descriptor = I4;
     static constexpr uint32_t kOOBOffset = UINT32_MAX;
@@ -114,7 +111,6 @@ template <int BytesPerAccess, BufferEmitMode Mode> struct BufferLoadAccessor {
 
     // Builtins expose their result dependency to the compiler.
     __device__ __forceinline__ static Value load(Descriptor descriptor, uint32_t offset) {
-        static_assert(Mode == BufferEmitMode::Builtin, "Use the voffset/soffset ASM overload");
         if constexpr (BytesPerAccess == 16)
             return __builtin_bit_cast(
                 F4, __builtin_amdgcn_buffer_load_dwordx4(descriptor, 0, offset, false, false));
@@ -126,18 +122,14 @@ template <int BytesPerAccess, BufferEmitMode Mode> struct BufferLoadAccessor {
                 float, __builtin_amdgcn_buffer_load_dword(descriptor, 0, offset, false, false));
     }
 
-    // Scalar soffset keeps the lane's voffset unchanged across prefetched heads.
-    // The caller must explicitly wait with the returned VGPR as an operand.
-    __device__ __forceinline__ static Value load(Descriptor descriptor, uint32_t voffset,
-                                                 uint32_t soffset) {
-        static_assert(Mode == BufferEmitMode::InlineAsm && BytesPerAccess == 4,
-                      "This ASM load is verified only for one dword");
-        float value;
-        asm volatile("buffer_load_dword %0, %1, %2, %3 offen"
-                     : "=&v"(value)
-                     : "v"(voffset), "s"(descriptor), "s"(soffset)
-                     : "memory");
-        return value;
+    // The builtin takes a byte offset, not separate voffset/soffset operands.
+    // Preserve the OOB sentinel when adding the head offset: UINT32_MAX plus
+    // a nonzero head offset would wrap into an otherwise valid weight row.
+    __device__ __forceinline__ static Value load(Descriptor descriptor, uint32_t row_offset,
+                                                 uint32_t head_offset) {
+        static_assert(BytesPerAccess == 4, "Head offsets are used only for scalar weights");
+        const uint32_t offset = row_offset == kOOBOffset ? kOOBOffset : row_offset + head_offset;
+        return load(descriptor, offset);
     }
 };
 
@@ -168,43 +160,47 @@ __device__ __forceinline__ float relu(float value) {
     return result;
 }
 
-// Counts apply to this wave's outstanding operations, not to a named load.
-// Before s_barrier, the caller must satisfy the target's pending-memory and
-// LDS ownership requirements. The scheduler barriers only constrain ordering.
-template <int VMCnt = -1, int LGKMCnt = -1, bool SBarrier = true>
+// Synchronize the workgroup after the caller satisfies pending-memory
+// and LDS ownership requirements. Scheduling barriers constrain ordering.
 __device__ __forceinline__ void barrier() {
-    static_assert(VMCnt >= -1 && LGKMCnt >= -1);
     __builtin_hcu_sched_barrier(0);
-    if constexpr (VMCnt >= 0)
-        asm volatile("; MQA_VM_DRAIN\n\ts_waitcnt vmcnt(%0)" : : "i"(VMCnt) : "memory");
-    if constexpr (LGKMCnt >= 0)
-        asm volatile("s_waitcnt lgkmcnt(%0)" : : "i"(LGKMCnt) : "memory");
-    if constexpr (SBarrier)
-        asm volatile("; MQA_WG_BARRIER\n\ts_barrier" ::: "memory");
+    __builtin_amdgcn_s_barrier();
     __builtin_hcu_sched_barrier(0);
 }
 
-__device__ __forceinline__ void wait_vm() { barrier<0, -1, false>(); }
+// The zero wait immediate drains the current wave's VM, EXP and LGKM counters.
+__device__ __forceinline__ void wait_vm() {
+    __builtin_hcu_sched_barrier(0);
+    __builtin_amdgcn_s_waitcnt(0);
+    __builtin_hcu_sched_barrier(0);
+}
 
-// Register operands keep compiler-managed DS/VMEM results live until the
-// matching dependency point. A memory clobber alone does not express this.
+// Complete the wave's pending operations before the workgroup barrier.
+__device__ __forceinline__ void wait_vm_barrier() {
+    wait_vm();
+    __builtin_amdgcn_s_barrier();
+    __builtin_hcu_sched_barrier(0);
+}
+
+// Finish this wave's matrix DS reads before the caller reuses the LDS half.
+// Scheduling boundaries keep requests ahead of the VM, EXP and LGKM drain.
 __device__ __forceinline__ void finish_kv_half(I4 x0, I4 x1, I4 x2, I4 x3) {
     __builtin_hcu_sched_barrier(0);
-    asm volatile("; MQA_KV_HALF_READY %0 %1 %2 %3" : : "v"(x0), "v"(x1), "v"(x2), "v"(x3)
-                 : "memory");
+    __builtin_amdgcn_s_waitcnt(0);
     __builtin_hcu_sched_barrier(0);
 }
 
+// Drain VM, EXP and LGKM before the weight handoff.
 __device__ __forceinline__ void finish_weight(float &x) {
     __builtin_hcu_sched_barrier(0);
-    asm volatile("; MQA_WEIGHT_READY\n\ts_waitcnt vmcnt(0)" : "+v"(x) : : "memory");
+    __builtin_amdgcn_s_waitcnt(0);
     __builtin_hcu_sched_barrier(0);
 }
 
+// Drain VM, EXP and LGKM before the scale group is consumed.
 __device__ __forceinline__ void finish_scales(F4 (&x)[4]) {
     __builtin_hcu_sched_barrier(0);
-    asm volatile("; MQA_KV_SCALES_READY\n\ts_waitcnt vmcnt(0)"
-                 : "+v"(x[0]), "+v"(x[1]), "+v"(x[2]), "+v"(x[3]) : : "memory");
+    __builtin_amdgcn_s_waitcnt(0);
     __builtin_hcu_sched_barrier(0);
 }
 #endif

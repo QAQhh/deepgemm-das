@@ -6,12 +6,11 @@
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__)
 #include "../../utils/small_kv.hpp"
 #include "../../utils/compact_store.hpp"
-namespace deepgemm::mqa {
-namespace fp8 {
+namespace deepgemm::mqa::fp8::compact {
 
 // Swap the MMAC free dimensions: A is N, B is flattened (query, head).
 // lane = p + 16*g owns N=p and QH=4*g+j in each 16-row fragment.
-template <int H, int BN, bool Clean, bool UnitScale, bool FullTile, bool Compact>
+template <int H, int BN, bool UnitScale, bool FullTile>
 __global__ __launch_bounds__(256) void mqa_qh(MqaFp8Params p) {
     static_assert(H == 8 || H == 16 || H == 32 || H == 64);
     static_assert(BN == 64 || BN == 128 || BN == 256);
@@ -23,16 +22,12 @@ __global__ __launch_bounds__(256) void mqa_qh(MqaFp8Params p) {
     const int64_t m0 = int64_t(blockIdx.y) * BM, n0 = int64_t(blockIdx.x) * BN;
     const int vm = FullTile ? BM : tail_rows<BM>(p.m - m0);
     const int vn = FullTile ? BN : tail_rows<BN>(p.n - n0);
-    std::conditional_t<Compact, RowWindow, EmptyWindow> cached_window;
+    RowWindow cached_window;
     const TileWindow tile = [&] {
-        if constexpr (Compact) return compact_window<false>(p,m0,n0,vm,vn,lane,cached_window);
-        else return small_window<Clean>(p, m0, n0, vm, vn, lane);
+        return compact_window<false>(p, m0, n0, vm, vn, lane, cached_window);
     }();
-    if (!tile.any) {
-        if constexpr (Clean)
-            empty_output(p, m0, n0, vm, vn);
+    if (!tile.any)
         return;
-    }
     I4 kv[NF][2];
     small_kv<BN, FullTile>(p, lds, n0, vn, wave, kv);
     const int qr = FullTile ? 16 : tail_rows<16>(vm * H - wave * 16);
@@ -43,8 +38,7 @@ __global__ __launch_bounds__(256) void mqa_qh(MqaFp8Params p) {
             MLS128x16B8::make_descriptor<!FullTile>(p.q + (m0 * H + wave * 16) * 128,
                                                      128, qr),
             lds + wave * 2048);
-    wait_vm();
-    barrier();
+    wait_vm_barrier();
     I4 q[4][2];
     F4 weights[4];
     const I4 wd = ScalarBufferLoad::make_descriptor(p.weights + m0 * p.weights_stride_m);
@@ -61,7 +55,7 @@ __global__ __launch_bounds__(256) void mqa_qh(MqaFp8Params p) {
         }
     }
     F4 zero = {};
-    asm volatile("s_nop 2" : "+v"(zero));
+    __builtin_hcu_sched_barrier(0);
 #pragma unroll
     for (int nf = 0; nf < NF; ++nf) {
         F4 sums[Groups] = {};
@@ -87,49 +81,32 @@ __global__ __launch_bounds__(256) void mqa_qh(MqaFp8Params p) {
             const int mr = H == 8 ? group * 2 + g / 2 : group;
             const int nc = wave * WN + nf * 16 + np;
             const bool leader = H == 8 ? (g % 2 == 0) : (g == 0);
-            if constexpr (Compact) {
-                if constexpr (H >= 16) {
-                    const RowWindow w = {
-                        int32_t(__builtin_amdgcn_readlane(cached_window.start, group)),
-                        int32_t(__builtin_amdgcn_readlane(cached_window.end, group))};
-                    const int32_t col = int32_t(n0) + nc;
-                    if (leader && (FullTile || (mr < vm && nc < vn)) &&
-                        w.start <= col && col < w.end) {
-                        if constexpr (!UnitScale)
-                            value *= ScalarBufferLoad::load(
-                                ScalarBufferLoad::make_descriptor(p.kv_scale+n0), uint32_t(nc)*4);
-                        store1(p.out+(m0+mr)*p.out_stride_m+int64_t(col-w.start),value);
-                    }
-                } else if (FullTile || group * 2 < vm) {
-                    const RowWindow w = compact_shuffle(cached_window,mr,tile.full);
-                    const int32_t col = int32_t(n0) + nc;
-                    if (leader && (FullTile || (mr < vm && nc < vn)) &&
-                        (tile.full || (w.start <= col && col < w.end))) {
-                        if constexpr (!UnitScale)
-                            value *= ScalarBufferLoad::load(
-                                ScalarBufferLoad::make_descriptor(p.kv_scale+n0), uint32_t(nc)*4);
-                        store1(p.out+(m0+mr)*p.out_stride_m+int64_t(col-w.start),value);
-                    }
+            if constexpr (H >= 16) {
+                const RowWindow w = {
+                    int32_t(__builtin_amdgcn_readlane(cached_window.start, group)),
+                    int32_t(__builtin_amdgcn_readlane(cached_window.end, group))};
+                const int32_t col = int32_t(n0) + nc;
+                if (leader && (FullTile || (mr < vm && nc < vn)) &&
+                    w.start <= col && col < w.end) {
+                    if constexpr (!UnitScale)
+                        value *= ScalarBufferLoad::load(
+                            ScalarBufferLoad::make_descriptor(p.kv_scale+n0), uint32_t(nc)*4);
+                    store1(p.out+(m0+mr)*p.out_stride_m+int64_t(col-w.start),value);
                 }
-            } else {
-            if (leader && (FullTile || (mr < vm && nc < vn))) {
-                if constexpr (!UnitScale)
-                    value *= ScalarBufferLoad::load(
-                        ScalarBufferLoad::make_descriptor(p.kv_scale + n0), uint32_t(nc) * 4);
-                if constexpr (Clean) {
-                    if (!tile.full) {
-                        const Window w = load_window(p.ks, p.ke, p.n, m0 + mr);
-                        if (!(w.start <= n0 + nc && n0 + nc < w.end))
-                            value = -__builtin_inff();
-                    }
+            } else if (FullTile || group * 2 < vm) {
+                const RowWindow w = compact_shuffle(cached_window,mr,tile.full);
+                const int32_t col = int32_t(n0) + nc;
+                if (leader && (FullTile || (mr < vm && nc < vn)) &&
+                    (tile.full || (w.start <= col && col < w.end))) {
+                    if constexpr (!UnitScale)
+                        value *= ScalarBufferLoad::load(
+                            ScalarBufferLoad::make_descriptor(p.kv_scale+n0), uint32_t(nc)*4);
+                    store1(p.out+(m0+mr)*p.out_stride_m+int64_t(col-w.start),value);
                 }
-                store1(p.out + (m0 + mr) * p.out_stride_m + n0 + nc, value);
-            }
             }
         }
     }
 }
 
-} // namespace fp8
-} // namespace deepgemm::mqa
+} // namespace deepgemm::mqa::fp8::compact
 #endif

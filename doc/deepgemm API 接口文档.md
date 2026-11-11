@@ -666,213 +666,96 @@ def page_mqa_logits_sparse_mask_grouped_int8(
 
 单测：`python3 op_test/test_paged_mqa_logits.py`，直接输出正确性、Graph 和计时结果。
 
-## Non-paged MQA logits（gfx936/gfx938）
+### 非分页 Attention 接口（gfx936/gfx938）
 
-`deepgemm.mqa_logits` computes FP32 windowed scores for contiguous, non-paged
-Q/K inputs. The implementation is adapted from the current Tensor-scores
-BF16/INT8/FP8 kernels. It uses the existing `deepgemm.op` extension.
+#### `mqa_logits`
 
-```python
-from deepgemm import mqa_logits
+来源：`op_test/test_mqa_logits.py`
 
-dense = mqa_logits(Q, K, Weights, ks, ke, kv_scale=kv_scale)
-compact = mqa_logits(Q, K, Weights, ks, ke,
-                     kv_scale=kv_scale, max_seqlen_k=W)
-```
-
-The signature preserves the source wrapper's argument order and names:
+实现迁自 LightOp 的非分页 `mqa_logits` beta 版本。Q/K 使用连续存储，支持完整输出和按窗口压缩输出。计算各 head 的 QK 点积，经 ReLU 后按 Weights 加权求和；不包含 softmax 或 value 聚合。
 
 ```python
-mqa_logits(Q, K, Weights, ks, ke,
-           kv_scale=None, clean_logit=True, D_out=None,
-           *, max_seqlen_k=None)
+def mqa_logits(
+    Q: torch.Tensor,                   # [M, H, 128]
+    K: torch.Tensor,                   # [N, 128]
+    Weights: torch.Tensor,             # [M, H] float32
+    ks: torch.Tensor,                  # [M] int32，每行窗口起点
+    ke: torch.Tensor,                  # [M] int32，每行窗口终点，不含该位置
+    kv_scale: Optional[torch.Tensor] = None,
+    clean_logit: bool = True,
+    D_out: Optional[torch.Tensor] = None,
+    *,
+    max_seqlen_k: Optional[int] = None,
+) -> torch.Tensor:
 ```
 
-### Input and output contract
+参数：
 
-- `Q` has shape `[M,H,128]`, `K` has shape `[N,128]`, with matching dtype and
-  contiguous packed rows. `H` is a power of two in `[1,128]`.
-- `Weights` is FP32 `[M,H]`; quantized Q scales are already included in it.
-  Its columns are contiguous; supported padded row strides are retained.
-- `ks` and `ke` are contiguous device int32 vectors covering M rows. Bounds
-  are clamped to `[0,N]` on the device, including empty or reversed windows.
-- BF16 runs on gfx936/gfx938 and rejects `kv_scale`. INT8 runs on gfx936/gfx938
-  and requires contiguous FP32 per-KV-token scales. FP8 E4M3FN runs on gfx938
-  and accepts optional per-KV-token scales.
-- Dense output is FP32 `[M,N]`. `D_out` can reuse a compatible larger or
-  strided buffer; existing alignment, overlap and span checks apply.
-  `clean_logit=True` writes `-inf` outside the window. With `False`, only
-  window values are defined; skipped tiles preserve existing contents.
-- A positive integer `max_seqlen_k=W` selects compact output. Storage is
-  allocated with row stride `align(W,256)` and exposed as `[M,W]`. Column j
-  represents global KV column `clamp(ks[m])+j`. `D_out` is rejected and
-  `clean_logit` is ignored. Only the valid prefix is defined; tails are not
-  cleared. The caller must supply enough capacity for every clamped window.
-- Calls use the current PyTorch stream and remain asynchronous. Graph replay
-  reads the current device bounds; the host does not copy bounds to choose a kernel.
+- `M` 为 query 数，`N` 为 KV token 数，均可为零；`H` 为 head 数，支持 `1/2/4/8/16/32/64/128`，head 维度固定为 `128`。
+- `Q`、`K` 的 dtype 必须相同，且按上述形状连续存储。`Weights` 为 FP32 `[M, H]`，列连续，允许行间 padding。
+- `ks`、`ke` 为连续 INT32 向量，各至少包含 `M` 个元素，表示每行的半开窗口 `[ks[m], ke[m])`。
+  起点和终点分别在设备端裁剪到 `[0, N]`；裁剪后终点不大于起点时，该行窗口为空。
+- `kv_scale` 为按 KV token 排列的 FP32 scale，传入时须连续且至少包含 `N` 个元素。各 dtype 的要求见下表。
+  量化 Q 的 scale 须由调用方提前乘入 `Weights`，接口不单独接收 Q scale。
+- `clean_logit=True` 时，完整输出中窗口外的位置填为 `-inf`；`False` 时只保证窗口内结果有效，窗口外不保证初始化或保留原值。
+- `D_out` 为可选的 FP32 输出缓冲区，仅用于完整输出。须为二维，大小至少覆盖 `[M, N]`，列步长为 `1`、行步长不小于 `N`，输出使用的区域不能与任何输入重叠。
+  传入更大的缓冲区时返回其前 `[M, N]` 区域的视图；未传入时由算子分配输出。
+- `max_seqlen_k=None` 使用完整输出；传入正整数 `W` 时使用压缩输出，范围为 `[1, 2**31-1]`，不接受布尔值。压缩模式的约束见下文。
 
-### Source ownership
+支持组合：
+
+| Q / K dtype | GPU 架构 | kv_scale |
+| --- | --- | --- |
+| BF16 / BF16 | gfx936、gfx938 | 必须为 `None` |
+| INT8 / INT8 | gfx936、gfx938 | 必须传入每个 KV token 的 FP32 scale |
+| FP8 E4M3FN / FP8 E4M3FN | gfx938 | 可选；未传入时按 `1` 处理 |
+
+所有输入及 `D_out` 须位于同一 GPU。BF16 的 Q/K 地址须 16 字节对齐，INT8/FP8 的 Q/K 地址须 4 字节对齐；其余张量地址须 4 字节对齐。
+接口使用当前 PyTorch stream 异步执行，支持 Graph 捕获和回放；回放时读取设备上当前的 `ks`、`ke`。
+
+返回 FP32 `[M, N]`，每列对应原始 KV 序列中的同一位置。
+
+计算语义（Q/K 使用实际存储值；`scale[n]` 为 `kv_scale[n]`，未传入时为 `1`）：
 
 ```text
-deepgemm/mqa_logits.py
-    -> deepgemm.op.mqa_logits / mqa_logits_compact
-    -> csrc/arch/wrapper/mqa_logits_dispatch.cu
-    -> dtype Tensor adapter
-    -> resolve / resolve_compact -> launch
-    -> dense or compact: make_grid -> select_kernel -> HIP launch
-    -> kernel template in kernels/dense/*.hpp or kernels/compact/*.hpp
-
-csrc/include/mqa_logits/
-  dispatch.h, bf16.h, int8.h, fp8.h
-  common/
-    params.hpp, types.hpp, window.hpp, epilogue.hpp
-    compact_store.hpp, memory.hpp, output.hpp
-
-csrc/arch/gfx936_gfx938_shared/mqa_logits/
-  bf16/       # BF16 dtype root
-  int8/       # INT8 dtype root
-
-csrc/arch/gfx938/mqa_logits/  # FP8 dtype root
+s[m] = min(max(ks[m], 0), N)
+e[m] = min(max(ke[m], 0), N)
+logits[m, n] = sum_h(Weights[m, h] * max(dot(Q[m, h, :], K[n, :]), 0)) * scale[n]
+有效位置：s[m] <= n < e[m]
+其余位置：-inf（clean_logit=True）
 ```
 
-Within each dtype root, the files follow Lightop's `mqa_logits/beta` organization:
+调用示例：
 
-```text
-mqa_logits_<dtype>_interface.cu
-dispatch/
-  config.hpp
-  auto.hpp
-  selectors.hpp
-  launch.cu
-kernels/
-  dense/
-    ...       # tiled/SmallKV/SplitHead or M16/M32/M64/grouped/QH
-  compact/
-    ...       # compact implementations of the corresponding kernel families
-utils/
-  ...         # ops, or FP8 compute/load/window/arch helpers
-              # FP8 also keeps shared small_kv/m64_epilogue and compact_store here
+```python
+# BF16 时 kv_scale=None；INT8/FP8 按上表传入 scale。
+logits = deepgemm.mqa_logits(
+    Q, K, Weights, ks, ke,
+    kv_scale=kv_scale, clean_logit=True,
+)
+
+# 复用调用方分配的完整输出缓冲区。
+logits = deepgemm.mqa_logits(
+    Q, K, Weights, ks, ke,
+    kv_scale=kv_scale, clean_logit=True, D_out=out,
+)
 ```
 
-`common/types.hpp` contains the original vector types. The gfx938 MLS, DS,
-FP8 MMAC and synchronization wrappers remain in FP8's `utils/arch.hpp`.
-The other shared headers retain their existing HIP/wave64 assumptions.
-FP8's compact store is in `utils/compact_store.hpp`; BF16/INT8 use the common store.
+压缩输出（`max_seqlen_k=W`）：
 
-The same file roles apply to BF16, INT8 and FP8:
+- 返回 FP32 `[M, W]`，行步长为 `ceil(W/256)*256` 个元素，因此返回值可能不连续。
+- 令 `L[m]=max(e[m]-s[m], 0)`，第 `m` 行的第 `j` 列对应原始 KV 位置 `s[m]+j`；仅 `0 <= j < L[m]` 的前缀有效。
+- 调用方必须保证 `W >= L[m]` 对所有行成立。接口不会在主机端读取窗口来检查容量，Graph 回放时也须满足该约束。
+- 输出由算子分配，不接受 `D_out`；`clean_logit` 在此模式下不起作用。有效前缀后的区域不保证初始化，不能作为有效 logits 使用。
+- 完整输出和压缩输出使用各自的内核选择器。FP8 的 grouped M16 仅用于完整输出，压缩输出使用普通 M16、M64 或 QH 内核。
 
-| File | Responsibility |
-| --- | --- |
-| `mqa_logits_<dtype>_interface.cu` | Validate tensors, allocate/reuse output, pack parameters and obtain the current stream; `compute_dense_output` and `compute_packed_output` call `launch`. |
-| `dispatch/config.hpp` | Configuration/kernel types, grid validation and declarations of `resolve`, `resolve_compact`, `launch` and `launch_compact`. |
-| `dispatch/auto.hpp` | Auto rule tables and `mqa_auto_config`; included by the shared launch translation unit. |
-| `dispatch/selectors.hpp` | Select concrete kernels in separate `dense` and `compact` namespaces, preserving each mode's template, alignment and cleaning conditions. |
-| `dispatch/launch.cu` | Define `resolve`, `resolve_compact`, `launch` and `launch_compact`; instantiate and launch both kernel families. |
-| `kernels/dense/*.hpp` | Dense kernel templates. BF16 shares `tiled.hpp` across BM16/BM32/BM64, with separate `small_kv.hpp` and `split_head.hpp`. |
-| `utils/*.hpp` | Dtype-specific device helpers shared by dense and compact kernels. |
-| `kernels/compact/*.hpp` | Compact kernel templates. |
-
-For FP8, start at
-[`mqa_logits_fp8_interface.cu`](../csrc/arch/gfx938/mqa_logits/mqa_logits_fp8_interface.cu),
-then read [`dispatch/launch.cu`](../csrc/arch/gfx938/mqa_logits/dispatch/launch.cu),
-[`dispatch/auto.hpp`](../csrc/arch/gfx938/mqa_logits/dispatch/auto.hpp) and
-[`dispatch/selectors.hpp`](../csrc/arch/gfx938/mqa_logits/dispatch/selectors.hpp).
-
-`resolve_compact` normalizes a copy of the parameters for dense rule selection,
-then calls `resolve`. The real output pointer is already assigned when resolving
-either mode; the original compact output stride and width are passed to the
-kernel. Dtype-specific validation, rule tables and thread-block sizes are retained.
-
-Each dtype has one launch translation unit and one selector header. Kernel
-definitions remain in `kernels/dense/` and `kernels/compact/`. The selector's
-`dense` and `compact` namespaces keep their host helper names separate; `launch`
-and `launch_compact` call the corresponding `select_kernel`. Compact template
-arguments are explicit so both kernel overloads can coexist. Identical SmallKV
-weighting, FP8 KV-load and QH accumulation helpers are shared through `utils/`; their calculation
-bodies are preserved. `config.hpp` and `auto.hpp` remain shared.
-
-The host dispatcher belongs to the wrapper source group, following the current
-DeepGEMM build layout. The four BF16/INT8
-translation units belong to `gfx936_gfx938_shared`, and the two FP8 units
-belong to `gfx938`. Build macros remove calls to unavailable dtype adapters.
-Existing W8A16/W4A8-only builds exclude the new source units and bindings.
-BF16, INT8 and FP8 inherit the unified `deepgemm.op` 768-VGPR compiler mode
-(`-mllvm -support-768-vgprs=true`); there is no MQA-specific 512-VGPR override.
-This compiler mode does not force each kernel to allocate 768 registers.
-
-The BF16 adapter and kernel names match Tensor-scores/Lightop:
-`deepgemm::mqa::bf16::mqa_logits_bf16`, `tiled`, `small_kv` and `split_head`.
-Dense and compact SmallKV include the gfx936 scheduling boundary for
-`H=128, TN=64, EvenN=true`. The INT8 and FP8 implementations already match
-the 2026-11-10 Tensor-scores source; the existing gfx938 BF16 compact window
-load fix is retained.
-
-On gfx938, dense and compact SmallKV also place a compiler scheduling boundary
-after query/weight loads for `H=64/128, TN=64, EvenN=true`. This addresses the
-768-VGPR scheduling regression while preserving the head accumulation order,
-tail path and gfx936 implementation. Both architectures keep the unified 768
-build mode; these boundaries do not add a runtime synchronization barrier.
-
-### Checks
-
-```bash
-python3 -m pytest -q op_test/test_mqa_logits.py
+```python
+# W 由调用方提供，须覆盖所有行裁剪后的窗口长度。
+logits_compact = deepgemm.mqa_logits(
+    Q, K, Weights, ks, ke,
+    kv_scale=kv_scale, max_seqlen_k=W,
+)
 ```
 
-This command requires a freshly built `deepgemm.op` and a supported device.
-
-### Correctness and performance matrix
-
-The same test file also runs a standalone matrix, following Lightop's
-`test/mqa_logits/test_mqa_logits.py` quantization and benchmark structure:
-
-```bash
-# Check and time the quick matrix on the visible device.
-python3 op_test/test_mqa_logits.py
-
-# Run Lightop's 56 M/N/H shapes with INT8, and save per-case results.
-python3 op_test/test_mqa_logits.py --suite lightop --dtype int8 --csv mqa_int8.csv
-
-# Check a SmallKV shape in both layouts and all four window patterns.
-python3 op_test/test_mqa_logits.py --dtype bf16 --shape 1 4096 128 \
-    --output both --window all --no-benchmark
-
-# Measure a caller-supplied dense output. Repeat --shape to select several shapes.
-python3 op_test/test_mqa_logits.py --dtype bf16 --shape 17 513 64 \
-    --output dense --reuse-output --clean-logit false --timing both
-```
-
-The quick matrix includes all supported head counts, M/N tails and H128 SmallKV
-cases. `--suite lightop` uses M=(16,32,64,127),
-N=(66,4096,8192,16384,32768,65536,131072), H=(8,64). `--shape M N H` overrides
-the preset; D is fixed at 128. `--window` selects full, causal, sliding or signed
-bounds, with causal as the default; `all` runs each pattern. `--dtype all` skips
-FP8 on gfx936 with an explicit message. Requesting `--dtype fp8` there is an error.
-
-Each selected case checks every defined output before timing. INT8 and FP8 use
-per-token Q/K scales, with Q scales folded into Weights. The chunked FP32
-reference uses the actual stored quantized values and disables TF32; it does not
-compare a quantized kernel against the original unquantized inputs. Dense clean
-mode checks the `-inf` mask. Dense non-clean mode checks window values; compact
-checks only valid prefixes and its padded row stride. The original pytest
-regressions remain available independently, including output guards, strides,
-empty inputs and Graph replay after device-window changes.
-
-By default, timing uses 10 warmups and 5 rounds of 20 iterations. `--warmup`,
-`--rounds` and `--iterations` change these values. `eager_event_us` is the median
-GPU-event interval per ordinary API call, including device work and possible
-host submission gaps; it is not a synchronized CPU wall-clock measurement.
-`graph_us` is the median event interval per captured call during Graph replay.
-Graph and eager valid outputs are compared outside timing. Capture uses at most
-32 calls and limits the estimated output allocations to 64 MiB unless a single
-output already exceeds that size. Dense allocation remains inside the call
-unless `--reuse-output` is set; compact always uses library-owned output.
-
-Results include device/Torch/HIP and native-module identity, shape, window,
-seed, error metrics, timing samples and medians. Useful TFLOPS counts only
-`2 * H * 128 * valid_output_values`, not the actual padded kernel operations.
-Inputs remain resident and the test does not flush caches or lock clocks.
-Results are printed, with optional CSV output via `--csv`; no results file is
-written by default. Compare runs on the same hardware, compiler and settings
-when reporting a speedup. The standalone matrix does not automatically compare
-two library versions or replace the full pytest regression suite.
+单测：`python3 -m pytest -q op_test/test_mqa_logits.py`。
+正确性与测速：`python3 op_test/test_mqa_logits.py`，直接输出逐用例的正确性及计时结果；更多选项见 `--help`。

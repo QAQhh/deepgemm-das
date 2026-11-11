@@ -7,7 +7,6 @@
 #include "mqa_logits/common/params.hpp"
 #include "mqa_logits/common/compact_store.hpp"
 #include <type_traits>
-#include <type_traits>
 
 namespace deepgemm::mqa::int8 {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
@@ -26,7 +25,7 @@ namespace deepgemm::mqa::int8 {
 // the previous one; weights are lane-per-row buffer loads broadcast by ds_bpermute; and
 // the head loop runs M16-row by M16-row with row r+1's Q read ahead. Keeping all sixteen
 // 16x16 dot tiles live (the BM<=32 order) would exceed 192 VGPRs, i.e. four CTAs per CU.
-template <int Heads, bool EvenM, bool EvenN, bool CleanLogits, bool Compact>
+template <int Heads, bool EvenM, bool EvenN>
 __global__ __launch_bounds__(256) void m64(MqaInt8Params p) {
     constexpr int BM = 64, BN = 256;
     const int tid = threadIdx.x;
@@ -36,7 +35,7 @@ __global__ __launch_bounds__(256) void m64(MqaInt8Params p) {
     const int by = (blockIdx.x + blockIdx.y) % gridDim.x;
     const int row_begin = bx * BM;
     const int col_begin = by * BN;
-    constexpr float neg_inf = -__builtin_inff();
+
     constexpr int WN = BN / 4, NT = BN / 64, MT = BM / 16;
     // Two unpadded Q stages, with weights held in registers.
     constexpr int Rows = BM;
@@ -48,27 +47,12 @@ __global__ __launch_bounds__(256) void m64(MqaInt8Params p) {
     __shared__ __align__(16) int8_t shared[InputBytes > OutputBytes ? InputBytes : OutputBytes];
     const int valid_m = EvenM ? BM : tail_rows<BM>(int64_t(p.m) - row_begin);
     const int valid_n = EvenN ? BN : tail_rows<BN>(int64_t(p.n) - col_begin);
-    std::conditional_t<Compact, common::RowWindow, common::EmptyWindow> cached_window;
+    common::RowWindow cached_window;
     TileWindow tile{true, true};
-    if constexpr (Compact) {
-        tile = common::compact_window(p, row_begin, col_begin, valid_m, valid_n, lane, cached_window);
-    } else {
-        tile = classify_window<EvenM, CleanLogits>(p, row_begin, col_begin, valid_m, valid_n, lane);
-    }
+    tile = common::compact_window(p, row_begin, col_begin, valid_m, valid_n, lane, cached_window);
     const bool tile_full = tile.full;
-    if (!tile.any) {
-        const int vm = valid_m;
-        const int vn = valid_n;
-        if constexpr (!Compact && CleanLogits) {
-            if (EvenN || p.n % 4 == 0)
-                fill_empty_tile<4>(p.out, p.out_stride_m, row_begin, col_begin, vm, vn, wave, lane);
-            else if (p.n % 2 == 0)
-                fill_empty_tile<2>(p.out, p.out_stride_m, row_begin, col_begin, vm, vn, wave, lane);
-            else
-                fill_empty_tile<1>(p.out, p.out_stride_m, row_begin, col_begin, vm, vn, wave, lane);
-        }
+    if (!tile.any)
         return;
-    }
     const I4 kv_resource = make_kv_resource(p.kv + int64_t(col_begin) * 128);
     // F4 epilogue: B column j of N16 tile t holds key t*16 + 4*(j%4) + j/4, so a lane's
     // accumulator holds four consecutive keys.
@@ -129,10 +113,10 @@ __global__ __launch_bounds__(256) void m64(MqaInt8Params p) {
         for (int c = 0; c < Copies; ++c)
             *reinterpret_cast<I4 *>(shared + stage * StageBytes + q_dst[c]) = q[c];
     };
-    // Reuse a register-valued C operand for the first MMAC of every head.
-    // gfx936 MMAC does not accept an inline constant for C.
+    // Reuse the bias C value for the first MMAC of every head.
+    // The compiler materializes the VGPR C operand required by gfx936 MMAC.
     I4 dot_bias = dot_init();
-    asm volatile("" : "+v"(dot_bias));
+    __builtin_amdgcn_sched_barrier(0);
     // One d-step of the (M16, N16) tile t; d-step 0 starts from the bias register.
     auto mma = [&](int d, const I4 &qd, int t, I4 &dot) {
         const I2 qr = d % 2 ? I2{qd[2], qd[3]} : I2{qd[0], qd[1]};
@@ -141,9 +125,8 @@ __global__ __launch_bounds__(256) void m64(MqaInt8Params p) {
         if (d == 0) {
             // Preserve bias C; allow the compiler to allocate D.
             dot = __builtin_hcu_mmac_i32_16x16x32_i8(qr, k, dot_bias);
-            // Preserve the first builtin result as an opaque scheduling edge;
-            // the empty marker emits no MMAC or floating-point operation.
-            asm volatile("" : "+v"(dot));
+            // Keep machine instructions from moving across the first MMAC.
+            __builtin_amdgcn_sched_barrier(0);
         } else {
             mmac_i8(qr, k, dot);
         }
@@ -223,44 +206,11 @@ __global__ __launch_bounds__(256) void m64(MqaInt8Params p) {
         if (h + 1 < heads)
             head_step(std::integral_constant<int, 1>{}, h + 1);
     }
-    const bool vector_out = !Compact && output_vector_aligned<4>(p.out, p.out_stride_m);
-    const bool pair_out = !Compact && !EvenN && p.n % 4 == 2;
+
     // Masks and writes one scaled F4 packet: row out_row, keys [packet_col, packet_col + 4).
-    using StoreWindow = std::conditional_t<Compact, common::RowWindow, Window>;
+    using StoreWindow = common::RowWindow;
     auto emit = [&](int out_row, int packet_col, F4 result, const StoreWindow &bounds) {
-        if constexpr (Compact) {
-            common::compact_store4(p, out_row, packet_col, result, bounds, tile_full);
-            return;
-        }
-        if constexpr (!Compact && CleanLogits) {
-            if (!tile_full) {
-#pragma unroll
-                for (int e = 0; e < 4; ++e)
-                    if (!(bounds.start <= packet_col + e && packet_col + e < bounds.end))
-                        result[e] = neg_inf;
-            }
-        }
-        float *dst = p.out + int64_t(out_row) * p.out_stride_m + packet_col;
-        if (EvenN || packet_col + 3 < p.n) {
-            if (pair_out) {
-                // Keep the F4 packet and emit two contiguous F2 stores.
-                // memcpy retains support for four-byte-aligned output views.
-                const common::F2 first = {result[0], result[1]};
-                const common::F2 second = {result[2], result[3]};
-                __builtin_memcpy(dst, &first, sizeof(first));
-                __builtin_memcpy(dst + 2, &second, sizeof(second));
-            } else
-                store_logits4(dst, result, vector_out);
-        } else if (pair_out) {
-            // N % 4 == 2 leaves exactly two columns in the final packet.
-            const common::F2 last = {result[0], result[1]};
-            __builtin_memcpy(dst, &last, sizeof(last));
-        } else {
-#pragma unroll
-            for (int e = 0; e < 4; ++e)
-                if (packet_col + e < p.n)
-                    store1(dst + e, result[e]);
-        }
+        common::compact_store4(p, out_row, packet_col, result, bounds, tile_full);
     };
     // An F4-aligned XOR swizzle turns the MMAC row ownership into consecutive-lane row
     // segments. For eight consecutive lanes both phases touch eight distinct 16-byte
@@ -286,15 +236,11 @@ __global__ __launch_bounds__(256) void m64(MqaInt8Params p) {
                 output[consumer_row * Slots + ((lane % Slots) ^ swizzle(consumer_row))];
             const int out_row = row_begin + r * 16 + consumer_row;
             StoreWindow bounds{};
-            if constexpr (Compact) {
-                if (EvenM || row_begin + r * 16 + packet * (64 / Slots) < p.m)
-                    bounds = common::compact_shuffle(cached_window, r * 16 + consumer_row, tile_full);
-            }
+            if (EvenM || row_begin + r * 16 + packet * (64 / Slots) < p.m)
+                bounds = common::compact_shuffle(cached_window, r * 16 + consumer_row, tile_full);
             if ((EvenM || out_row < p.m) && (EvenN || out_col < p.n)) {
                 const F4 result = pk_mul4(value, scale);
-                if constexpr (!Compact && CleanLogits)
-                    if (!tile_full)
-                        bounds = load_window(p.ks, p.ke, p.n, out_row);
+
                 emit(out_row, out_col, result, bounds);
             }
         }

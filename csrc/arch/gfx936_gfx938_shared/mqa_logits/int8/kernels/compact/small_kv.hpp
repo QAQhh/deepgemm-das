@@ -5,13 +5,11 @@
 #include "../../utils/ops.hpp"
 #include "mqa_logits/common/params.hpp"
 #include "mqa_logits/common/compact_store.hpp"
-#include <limits>
 
 namespace deepgemm::mqa::int8 {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
 // Heads form MMAC columns. H8 can place two adjacent queries in 16 columns.
-template <int H, int TN, int WAVES, bool PAIR, bool PACK, bool EvenM, bool EvenN,
-          bool CleanLogits, bool Compact>
+template <int H, int TN, int WAVES, bool PAIR, bool EvenM, bool EvenN>
 __device__ __forceinline__ void run_compact(const int8_t *__restrict__ q, const int8_t *__restrict__ k,
                                     const float *__restrict__ weights,
                                     const int32_t *__restrict__ ks, const int32_t *__restrict__ ke,
@@ -25,58 +23,30 @@ __device__ __forceinline__ void run_compact(const int8_t *__restrict__ q, const 
     if (!EvenM && row >= m)
         return;
     int lo[Q], hi[Q];
-    const int vm = EvenM ? Q : tail_rows<Q>(int64_t(m) - row);
+
     const int vn = EvenN ? TN : tail_rows<TN>(int64_t(n) - begin);
-    MqaInt8Params window_params{};
-    window_params.ks = ks;
-    window_params.ke = ke;
-    window_params.n = n;
-    TileWindow tile{true, true};
-    if constexpr (Compact) {
-        tile = {false, true};
+
+    TileWindow tile{false, true};
 #pragma unroll
-        for (int j = 0; j < Q; ++j) {
-            lo[j] = hi[j] = 0;
-            // A wave handles one query (or a pair); the row predicate is uniform.
-            if (EvenM || row + j < m) {
-                int32_t s = ks ? ks[row + j] : 0;
-                int32_t e = ke ? ke[row + j] : n;
-                s = s < 0 ? 0 : (s > n ? n : s);
-                e = e < 0 ? 0 : (e > n ? n : e);
-                const int64_t limit = int64_t(s) + output_width;
-                e = int32_t(e < limit ? e : limit);
-                lo[j] = __builtin_amdgcn_readfirstlane(s);
-                hi[j] = __builtin_amdgcn_readfirstlane(e);
-                tile.any |= lo[j] < hi[j] && lo[j] < begin + vn && hi[j] > begin;
-                tile.full &= lo[j] <= begin && hi[j] >= begin + vn;
-            }
-        }
-    } else {
-        tile = small_window<CleanLogits>(window_params, row, begin, vm, vn, lane);
-#pragma unroll
-        for (int j = 0; j < Q; j++) {
-            lo[j] = hi[j] = 0;
-            if constexpr (CleanLogits)
-                if ((EvenM || row + j < m) && !tile.full) {
-                    const Window w = load_window(ks, ke, n, row + j);
-                    lo[j] = int(w.start);
-                    hi[j] = int(w.end);
-                }
+    for (int j = 0; j < Q; ++j) {
+        lo[j] = hi[j] = 0;
+        // A wave handles one query (or a pair); the row predicate is uniform.
+        if (EvenM || row + j < m) {
+            int32_t s = ks ? ks[row + j] : 0;
+            int32_t e = ke ? ke[row + j] : n;
+            s = s < 0 ? 0 : (s > n ? n : s);
+            e = e < 0 ? 0 : (e > n ? n : e);
+            const int64_t limit = int64_t(s) + output_width;
+            e = int32_t(e < limit ? e : limit);
+            lo[j] = __builtin_amdgcn_readfirstlane(s);
+            hi[j] = __builtin_amdgcn_readfirstlane(e);
+            tile.any |= lo[j] < hi[j] && lo[j] < begin + vn && hi[j] > begin;
+            tile.full &= lo[j] <= begin && hi[j] >= begin + vn;
         }
     }
     const bool valid = tile.any, tile_full = tile.full;
-    if (!valid) {
-        if constexpr (!Compact && CleanLogits) {
-#pragma unroll
-            for (int j = 0; j < Q; ++j)
-                if (EvenM || row + j < m)
-                    for (int c = lane; c < TN; c += 64)
-                        if (EvenN || begin + c < n)
-                            store1(out + int64_t(row + j) * out_stride_m + begin + c,
-                                   -__builtin_inff());
-        }
+    if (!valid)
         return;
-    }
     const I4 kv_resource = make_kv_resource(k + int64_t(begin) * 128);
     I2 kr[NT][4];
     F4 acc[NT];
@@ -95,12 +65,12 @@ __device__ __forceinline__ void run_compact(const int8_t *__restrict__ q, const 
         }
     }
     if constexpr (H <= 16) {
-    #pragma unroll
+#pragma unroll
         for (int h = 0; h < H; h += 16) {
             I2 qr[4];
             const int qrrow = row + (PAIR ? (lane % 16) / 8 : 0),
                       head = h + (PAIR ? lane % 8 : lane % 16);
-    #pragma unroll
+#pragma unroll
             for (int d = 0; d < 4; d++) {
                 qr[d] = {0, 0};
                 if ((EvenM || qrrow < m) && head < H)
@@ -108,30 +78,29 @@ __device__ __forceinline__ void run_compact(const int8_t *__restrict__ q, const 
                                               d * 32);
             }
             F4 w;
-    #pragma unroll
+#pragma unroll
             for (int e = 0; e < 4; e++) {
                 const int colh = h + lane / 16 + e * 4, wr = row + (PAIR ? colh / 8 : 0),
                           wh = PAIR ? colh % 8 : colh;
                 w[e] = ((EvenM || wr < m) && wh < H) ? weights[int64_t(wr) * weights_stride_m + wh] : 0;
             }
-    #pragma unroll
+#pragma unroll
             for (int t = 0; t < NT; t++) {
                 I4 dot = dot_init();
-    #pragma unroll
+#pragma unroll
                 for (int d = 0; d < 4; d++)
                     mmac_i8(kr[t][d], qr[d], dot);
                 if constexpr (PrefetchScale) {
                     // The one-head-block cases have no next-head Q to overlap.
                     // Let their PK chain and unchanged head reduction cover the
                     // final scale load instead; only in-range KV columns are read.
-                    asm volatile("" : "+v"(dot), "+v"(w));
-                    __builtin_hcu_sched_barrier(0);
+                    __builtin_amdgcn_sched_barrier(0);
                     const int col = begin + t * 16 + lane % 16;
                     if (EvenN || col < n)
                         prefetched_scale[t] = scales[col];
                     __builtin_hcu_sched_barrier(0);
                 }
-                weighted<PACK>(dot, w, acc[t]);
+                weighted(dot, w, acc[t]);
             }
         }
     } else if constexpr (H == 128 && TN == 32 && !EvenN) {
@@ -160,7 +129,7 @@ __device__ __forceinline__ void run_compact(const int8_t *__restrict__ q, const 
 #pragma unroll
             for (int d = 0; d < 4; d++)
                 mmac_i8(kr[t][d], qr[d], dot);
-            weighted<PACK>(dot, w, acc[t]);
+            weighted(dot, w, acc[t]);
         }
     }
     } else {
@@ -198,7 +167,7 @@ __device__ __forceinline__ void run_compact(const int8_t *__restrict__ q, const 
 #pragma unroll
                 for (int d = 0; d < 4; d++)
                     mmac_i8(kr[t][d], queries[b][d], dot);
-                weighted<PACK>(dot, head_weights[b], acc[t]);
+                weighted(dot, head_weights[b], acc[t]);
             }
         }
     }
@@ -213,26 +182,17 @@ __device__ __forceinline__ void run_compact(const int8_t *__restrict__ q, const 
             v += __shfl_xor(v, 32, 64);
             if (lane < 16 && (EvenN || col < n) && (EvenM || row + j < m)) {
                 float value;
-                if constexpr (CleanLogits)
-                    value = (tile_full || (lo[j] <= col && col < hi[j])) ? v * (PrefetchScale ? prefetched_scale[t] : scales[col])
-                                                                         : -__builtin_inff();
-                else
-                    value = v * (PrefetchScale ? prefetched_scale[t] : scales[col]);
-                if constexpr (Compact) {
-                    if (tile_full || (lo[j] <= col && col < hi[j]))
-                        store1(out + int64_t(row + j) * out_stride_m + (col - lo[j]), value);
-                } else {
-                    store1(out + int64_t(row + j) * out_stride_m + col, value);
-                }
+                value = v * (PrefetchScale ? prefetched_scale[t] : scales[col]);
+                if (tile_full || (lo[j] <= col && col < hi[j]))
+                    store1(out + int64_t(row + j) * out_stride_m + (col - lo[j]), value);
             }
         }
     }
 }
 
-template <int H, int TN, int WAVES, bool PAIR, bool EvenM, bool EvenN, bool CleanLogits,
-          bool Compact>
+template <int H, int TN, int WAVES, bool PAIR, bool EvenM, bool EvenN>
 __global__ __launch_bounds__(WAVES * 64) void small_kv(MqaInt8Params p) {
-    run_compact<H, TN, WAVES, PAIR, false, EvenM, EvenN, CleanLogits, Compact>(
+    run_compact<H, TN, WAVES, PAIR, EvenM, EvenN>(
         reinterpret_cast<const int8_t *>(p.q), reinterpret_cast<const int8_t *>(p.kv),
         p.weights, p.ks, p.ke, p.kv_scale, p.out, int(p.m), int(p.n), p.weights_stride_m,
         p.out_stride_m, p.output_width);

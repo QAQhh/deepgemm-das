@@ -5,10 +5,10 @@
 #include "arch.hpp"
 
 namespace deepgemm::mqa::fp8 {
-using ScalarBufferLoad = arch::BufferLoadAccessor<4, arch::BufferEmitMode::Builtin>;
-// Keep lane voffset fixed across heads and put the head stride in soffset.
-// A masked lane uses kOOBOffset; finish_weight must consume each loaded VGPR.
-using WeightBufferLoad = arch::BufferLoadAccessor<4, arch::BufferEmitMode::InlineAsm>;
+using ScalarBufferLoad = arch::BufferLoadAccessor<4>;
+// The three-argument overload adds the head offset while preserving masked rows.
+// finish_weight waits for pending memory operations at the head boundary.
+using WeightBufferLoad = ScalarBufferLoad;
 
 // Assemble four adjacent scales using the widest fully valid buffer requests.
 // Each issued request is either entirely valid or uses the OOB sentinel.
@@ -23,11 +23,11 @@ __device__ __forceinline__ common::F4 load_scale_buffer(common::I4 descriptor, i
         if constexpr (!EvenN)
             offset = col + j < valid_n ? offset : ScalarBufferLoad::kOOBOffset;
         if constexpr (AlignN == 4) {
-            value = arch::BufferLoadAccessor<16, arch::BufferEmitMode::Builtin>::load(
+            value = arch::BufferLoadAccessor<16>::load(
                 descriptor, offset);
         } else if constexpr (AlignN == 2) {
             const common::F2 pair =
-                arch::BufferLoadAccessor<8, arch::BufferEmitMode::Builtin>::load(
+                arch::BufferLoadAccessor<8>::load(
                     descriptor, offset);
             value[j] = pair[0];
             value[j + 1] = pair[1];

@@ -38,8 +38,7 @@ __global__ __launch_bounds__(256) void mqa_qh(MqaFp8Params p) {
             MLS128x16B8::make_descriptor<!FullTile>(p.q + (m0 * H + wave * 16) * 128,
                                                      128, qr),
             lds + wave * 2048);
-    wait_vm();
-    barrier();
+    wait_vm_barrier();
     I4 q[4][2];
     F4 weights[4];
     const I4 wd = ScalarBufferLoad::make_descriptor(p.weights + m0 * p.weights_stride_m);
@@ -56,7 +55,7 @@ __global__ __launch_bounds__(256) void mqa_qh(MqaFp8Params p) {
         }
     }
     F4 zero = {};
-    asm volatile("s_nop 2" : "+v"(zero));
+    __builtin_hcu_sched_barrier(0);
 #pragma unroll
     for (int nf = 0; nf < NF; ++nf) {
         F4 sums[Groups] = {};

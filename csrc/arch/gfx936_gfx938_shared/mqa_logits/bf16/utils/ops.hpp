@@ -107,15 +107,13 @@ __device__ __forceinline__ void prefetch4(I4 *dst, const uint16_t *ptr, int offs
         __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address >> 32)) + 0x41000000u,
         0x80000000u, 0x00020000u};
     if (valid) {
-        I4 value;
         // Q uses no explicit SLC modifier, following the measured gfx936 policy.
         // KV enables SLC separately in load_kv4/load_kv2.
+        // Expose the loaded value to the compiler for dependency scheduling.
         // The caller waits for VMEM before publishing these vectors through LDS.
-        asm volatile("buffer_load_dwordx4 %0, %1, %2, 0 offen"
-                     : "=v"(value)
-                     : "v"(offset), "s"(resource)
-                     : "memory");
-        *dst = value;
+        *dst = __builtin_bit_cast(
+            I4, __builtin_amdgcn_buffer_load_dwordx4(
+                    __builtin_bit_cast(I4, resource), 0, offset, false, false));
     }
     return;
 }

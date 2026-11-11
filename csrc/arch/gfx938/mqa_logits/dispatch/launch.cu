@@ -9,7 +9,7 @@
 namespace deepgemm::mqa::fp8 {
 KernelConfig resolve(const MqaFp8Params &p) {
     KernelConfig config;
-    mqa_auto_config(p, config);
+    mqa_auto_config(p, config, true);
     return config;
 }
 
@@ -19,7 +19,9 @@ KernelConfig resolve_compact(const MqaFp8Params &p) {
     selection.clean_logits = 0;
     selection.output_compressed = 0;
     selection.output_width = 0;
-    return resolve(selection);
+    KernelConfig config;
+    mqa_auto_config(selection, config, false);
+    return config;
 }
 
 hipError_t launch(const MqaFp8Params &p, const KernelConfig &config, hipStream_t stream,

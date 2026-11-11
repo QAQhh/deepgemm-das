@@ -4,12 +4,11 @@
 #pragma once
 #include "../../utils/ops.hpp"
 #include "mqa_logits/common/params.hpp"
-#include <limits>
 
 namespace deepgemm::mqa::int8 {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
 // Heads form MMAC columns. H8 can place two adjacent queries in 16 columns.
-template <int H, int TN, int WAVES, bool PAIR, bool PACK, bool EvenM, bool EvenN, bool CleanLogits>
+template <int H, int TN, int WAVES, bool PAIR, bool EvenM, bool EvenN, bool CleanLogits>
 __device__ __forceinline__ void run(const int8_t *__restrict__ q, const int8_t *__restrict__ k,
                                     const float *__restrict__ weights,
                                     const int32_t *__restrict__ ks, const int32_t *__restrict__ ke,
@@ -71,12 +70,12 @@ __device__ __forceinline__ void run(const int8_t *__restrict__ q, const int8_t *
         }
     }
     if constexpr (H <= 16) {
-    #pragma unroll
+#pragma unroll
         for (int h = 0; h < H; h += 16) {
             I2 qr[4];
             const int qrrow = row + (PAIR ? (lane % 16) / 8 : 0),
                       head = h + (PAIR ? lane % 8 : lane % 16);
-    #pragma unroll
+#pragma unroll
             for (int d = 0; d < 4; d++) {
                 qr[d] = {0, 0};
                 if ((EvenM || qrrow < m) && head < H)
@@ -84,30 +83,29 @@ __device__ __forceinline__ void run(const int8_t *__restrict__ q, const int8_t *
                                               d * 32);
             }
             F4 w;
-    #pragma unroll
+#pragma unroll
             for (int e = 0; e < 4; e++) {
                 const int colh = h + lane / 16 + e * 4, wr = row + (PAIR ? colh / 8 : 0),
                           wh = PAIR ? colh % 8 : colh;
                 w[e] = ((EvenM || wr < m) && wh < H) ? weights[int64_t(wr) * weights_stride_m + wh] : 0;
             }
-    #pragma unroll
+#pragma unroll
             for (int t = 0; t < NT; t++) {
                 I4 dot = dot_init();
-    #pragma unroll
+#pragma unroll
                 for (int d = 0; d < 4; d++)
                     mmac_i8(kr[t][d], qr[d], dot);
                 if constexpr (PrefetchScale) {
                     // The one-head-block cases have no next-head Q to overlap.
                     // Let their PK chain and unchanged head reduction cover the
                     // final scale load instead; only in-range KV columns are read.
-                    asm volatile("" : "+v"(dot), "+v"(w));
-                    __builtin_hcu_sched_barrier(0);
+                    __builtin_amdgcn_sched_barrier(0);
                     const int col = begin + t * 16 + lane % 16;
                     if (EvenN || col < n)
                         prefetched_scale[t] = scales[col];
                     __builtin_hcu_sched_barrier(0);
                 }
-                weighted<PACK>(dot, w, acc[t]);
+                weighted(dot, w, acc[t]);
             }
         }
     } else if constexpr (H == 128 && TN == 32 && !EvenN) {
@@ -136,7 +134,7 @@ __device__ __forceinline__ void run(const int8_t *__restrict__ q, const int8_t *
 #pragma unroll
             for (int d = 0; d < 4; d++)
                 mmac_i8(kr[t][d], qr[d], dot);
-            weighted<PACK>(dot, w, acc[t]);
+            weighted(dot, w, acc[t]);
         }
     }
     } else {
@@ -174,7 +172,7 @@ __device__ __forceinline__ void run(const int8_t *__restrict__ q, const int8_t *
 #pragma unroll
                 for (int d = 0; d < 4; d++)
                     mmac_i8(kr[t][d], queries[b][d], dot);
-                weighted<PACK>(dot, head_weights[b], acc[t]);
+                weighted(dot, head_weights[b], acc[t]);
             }
         }
     }
@@ -202,7 +200,7 @@ __device__ __forceinline__ void run(const int8_t *__restrict__ q, const int8_t *
 
 template <int H, int TN, int WAVES, bool PAIR, bool EvenM, bool EvenN, bool CleanLogits>
 __global__ __launch_bounds__(WAVES * 64) void small_kv(MqaInt8Params p) {
-    run<H, TN, WAVES, PAIR, false, EvenM, EvenN, CleanLogits>(
+    run<H, TN, WAVES, PAIR, EvenM, EvenN, CleanLogits>(
         reinterpret_cast<const int8_t *>(p.q), reinterpret_cast<const int8_t *>(p.kv),
         p.weights, p.ks, p.ke, p.kv_scale, p.out, int(p.m), int(p.n), p.weights_stride_m,
         p.out_stride_m);

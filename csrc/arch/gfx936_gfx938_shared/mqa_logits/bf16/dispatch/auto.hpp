@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-// BF16 auto rule table and mqa_auto_config, used by resolve() in the dense launcher.
+// BF16 auto rule table shared by dense and compact dispatch.
 // Host only; reads shapes, strides and pointers, never tensor values.
 
 #pragma once
@@ -9,9 +9,8 @@
 
 namespace deepgemm::mqa::bf16 {
 
-// Retune flags: M16/M32/M64, N64/N128/N256, packed rows, output16,
-// scale, clean, both bounds, N4/N2, short-M32-tail, M64 offsets, M8/M4/M2, N16/N32,
-// Q16, K16 and exactly one of the measured dense/guarded-stride layouts.
+// Retune flags retain the bit positions used by kAutoRules.
+// Only bits consumed by rule masks or the final override are computed.
 static inline uint32_t auto_retune_flags(const common::MqaParams &p) {
     const bool dense = p.h >= 1 && p.h <= 128 && p.q_stride_m == p.h * 128 &&
         p.q_stride_h == 128 && p.kv_stride_n == 128 &&
@@ -20,23 +19,18 @@ static inline uint32_t auto_retune_flags(const common::MqaParams &p) {
     const bool known_layout = p.h >= 1 && p.h <= 128 && p.n >= 0 && p.n <= INT32_MAX &&
         ((p.weights_stride_m == p.h && p.out_stride_m == p.n && out_mod == 0) ||
          (p.weights_stride_m == p.h + 5 && p.out_stride_m == p.n + 8 && out_mod == 4));
-    return (uint32_t(p.m % 16 == 0) << 0) | (uint32_t(p.m % 32 == 0) << 1) |
-        (uint32_t(p.m % 64 == 0) << 2) | (uint32_t(p.n % 64 == 0) << 3) |
-        (uint32_t(p.n % 128 == 0) << 4) | (uint32_t(p.n % 256 == 0) << 5) |
-        (uint32_t(dense) << 6) | (uint32_t((reinterpret_cast<uintptr_t>(p.out) & 15) == 0) << 7) |
-        (uint32_t(p.kv_scale != nullptr) << 8) | (uint32_t(p.clean_logits == 1) << 9) |
+    return (uint32_t(p.m % 16 == 0) << 0) |
+        (uint32_t(p.n % 128 == 0) << 4) |
+        (uint32_t(dense) << 6) |
+        (uint32_t((reinterpret_cast<uintptr_t>(p.out) & 15) == 0) << 7) |
+        (uint32_t(p.kv_scale != nullptr) << 8) |
+        (uint32_t(p.clean_logits == 1) << 9) |
         (uint32_t(p.ks != nullptr && p.ke != nullptr) << 10) |
-        (uint32_t(p.n % 4 == 0) << 11) | (uint32_t(p.n % 2 == 0) << 12) |
         (uint32_t(p.m % 32 > 0 && p.m % 32 <= 16) << 13) |
-        (uint32_t(p.weights_stride_m >= p.h && p.weights_stride_m <= (int64_t(1) << 23)) << 14) |
-        (uint32_t(p.m % 8 == 0) << 15) | (uint32_t(p.m % 4 == 0) << 16) |
-        (uint32_t(p.m % 2 == 0) << 17) | (uint32_t(p.n % 16 == 0) << 18) |
-        (uint32_t(p.n % 32 == 0) << 19) |
         (uint32_t((reinterpret_cast<uintptr_t>(p.q) & 15) == 0) << 20) |
         (uint32_t((reinterpret_cast<uintptr_t>(p.kv) & 15) == 0) << 21) |
         (uint32_t(known_layout) << 22);
 }
-
 
 enum class AutoGrid : uint8_t { None, M16N64, M16N128, M16N256, M32N128 };
 
@@ -159,6 +153,8 @@ static constexpr AutoRule kAutoRules[] = {
     {16, 16, 1, 7, 513, 5760, {KernelKind::SmallKV, 1, 32, 1, 1, false}, 0, kMaxGrid, AutoGrid::None, 7342016, 7341760, 769, 5760},
     // bf16_refined_028; unit-step boundary validated
     {32, 32, 1, 3, 513, 1792, {KernelKind::SmallKV, 1, 32, 1, 1, false}, 0, kMaxGrid, AutoGrid::None, 7342016, 7341760, 513, 1792},
+    // Packed clean=false: use the bounded alternative and retain the fallback.
+    {2, 2, 1, 7, 513, 3594, {KernelKind::SmallKV, 1, 16, 1, 1, false}, 0, kMaxGrid, AutoGrid::None, 7342016, 7341248, 769, 3594},
     {1, 128, 0, 7, 513, kMaxDim, {KernelKind::SmallKV, 1, 64, 1, 1}},
     // Remaining high-H short windows use wider small-KV tiles.
     // bf16_refined_030; unit-step boundary validated
@@ -232,12 +228,14 @@ static constexpr AutoRule kAutoRules[] = {
     {64, 64, 1024, 1026, 737, 896, {KernelKind::Tiled, 16, 128, 4, 4, false}, 0, kMaxGrid, AutoGrid::None, 7342016, 7341760, 754688, 917504},
     // bf16_refined_069; unit-step boundary validated
     {128, 128, 1024, 1026, 737, 896, {KernelKind::Tiled, 16, 128, 4, 4, false}, 0, kMaxGrid, AutoGrid::None, 7342016, 7341760, 754688, 917504},
+    // Packed clean=false: use the bounded alternative and retain the fallback.
+    {32, 32, 1024, 1027, 737, 897, {KernelKind::Tiled, 16, 128, 4, 4, false}, 0, kMaxGrid, AutoGrid::None, 7342016, 7341248, 754688, 918528},
     {16, 128, 1024, kMaxDim, 737, kMaxDim, {KernelKind::Tiled, 32, 256, 1}},
     // Remaining H8 long-window batches use BM32/BN128.
     // bf16_refined_070; unit-step boundary validated
     {8, 8, 449, 1023, 16384, 65535, {KernelKind::Tiled, 64, 256, 1, 4, false}, 0, kMaxGrid, AutoGrid::None, 7342016, 7341760, 10486273, 67042305},
     {8, 8, 64, kMaxDim, 16384, kMaxDim, {KernelKind::Tiled, 32, 128, 1}},
-    // Remaining short windows use compact BM16/BN64 tiles.
+    // Short-window rules and the BM16/BN64 tiled fallback.
     // bf16_refined_071; unit-step boundary validated
     {1, 1, 16, 96, 1, 7, {KernelKind::SmallKV, 1, 16, 1, 1, false}, 0, kMaxGrid, AutoGrid::None, 7342016, 7341760, 16, 112},
     // bf16_refined_073; unit-step boundary validated

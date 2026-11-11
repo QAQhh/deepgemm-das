@@ -90,8 +90,8 @@ __global__ __launch_bounds__(512) void split_head(MqaBf16Params p) {
     }
     F4 accum[MT][NT] = {};
     F4 zero = {};
-    // Keep one shared zero-C tuple resident across the head loop.
-    asm volatile("" : "+v"(zero));
+    // Keep a scheduling boundary before the head loop; C allocation is compiler-managed.
+    __builtin_amdgcn_sched_barrier(0);
     constexpr int Copies = (BM * GroupHeads * 16 + PartThreads - 1) / PartThreads;
     I4 next_q[Copies];
     const uint16_t *q_block = reinterpret_cast<const uint16_t *>(p.q) + int64_t(row_begin) * Heads * 128;
@@ -109,7 +109,7 @@ __global__ __launch_bounds__(512) void split_head(MqaBf16Params p) {
                                 head_base + tid / BM];
 #pragma unroll 1
     for (int group = 0; group < LocalHeads; group += GroupHeads) {
-        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __builtin_amdgcn_s_waitcnt(0);
 #pragma unroll
         for (int c = 0; c < Copies; ++c) {
             const int i = tid + c * PartThreads;

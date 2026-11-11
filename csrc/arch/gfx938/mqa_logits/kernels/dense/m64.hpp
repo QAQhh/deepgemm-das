@@ -114,7 +114,7 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
     const uint8_t *q_head0 = p.q + q_row * q_row_stride + qk64 * 64;
     const int q_lds = q32 * 4096 + qk64 * 2048;
     // Rebase once per CTA in 64 bits; the host checks the 64-row byte span.
-    // Keep an OOB lane at -1 across all heads, moving only scalar soffset.
+    // WeightBufferLoad preserves an OOB row offset when adding each head offset.
     const I4 weight_descriptor =
         WeightBufferLoad::make_descriptor(p.weights + m0 * p.weights_stride_m);
     uint32_t weight_offset = uint32_t(lane) * uint32_t(p.weights_stride_m) * 4;
@@ -125,8 +125,7 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
         MLS64x32B8::make_descriptor<!is_even_m>(q_head0, int(q_row_stride), q_valid_rows),
         shared_base + q_lds);
     current_weight = WeightBufferLoad::load(weight_descriptor, weight_offset, 0);
-    finish_weight(current_weight);
-    barrier();
+    wait_vm_barrier();
 
     F4 sums[4][4] = {};
     auto compute_head = [&](auto prefetch_tag, int head, int stage) {
@@ -135,7 +134,7 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
         // M16 and shuffle the ready W before next-head GMEM address work.
         // Matrix DS, shuffle and builtin MMAC retain compiler-managed dependencies.
         // Keep Q double buffered and preserve the paired-dot scheduling boundaries.
-        I4 queries[2][2];
+        I4 queries[4][2];
         float weights[2];
         const uint32_t q_stage = shared_base + stage * 8192;
         queries[0][0] = MLS64x32B8::ds_read_format<0>(q_stage);
@@ -143,15 +142,9 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
         weights[0] = shuffle_weight(current_weight, lane % 16);
         __builtin_hcu_sched_barrier(0);
 
-        // Prefetch the next head's Q into the other LDS stage and its
-        // per-row W into a pending VGPR. The current head uses current_weight;
-        // the VM drain below completes pending_weight before it is rotated.
-        if constexpr (prefetch) {
-            MLS64x32B8::matrix_load(
-                MLS64x32B8::make_descriptor<!is_even_m>(q_head0 + (head + 1) * HeadDim,
-                                                         int(q_row_stride), q_valid_rows),
-                shared_base + (stage ^ 1) * 8192 + q_lds);
-        }
+        // Start the next head's weight load now. Its Q MLS is issued below,
+        // after the remaining current-head Q fragments have been read.
+        // The head-end wait completes both loads before weight rotation.
         if constexpr (prefetch) {
             pending_weight =
                 WeightBufferLoad::load(weight_descriptor, weight_offset, uint32_t(head + 1) * 4);
@@ -160,24 +153,16 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
         // Immediate DS offsets let all four M16 reads share the stage's M0.
         auto compute_m16 = [&](auto m_tag) {
             constexpr int m16 = decltype(m_tag)::value;
-            const int current = m16 & 1;
-            // Consume the prefetched Q/weight group together before this M16.
-            // These value constraints let the compiler emit one readiness wait.
-            if constexpr (m16 > 0) {
-                asm volatile("" : "+v"(queries[current][0]),
-                             "+v"(queries[current][1]), "+v"(weights[current]));
-                __builtin_hcu_sched_barrier(0);
-            }
-            const F2 weight_pair = {weights[current], weights[current]};
+            constexpr int current = m16;
+            // Readiness waits are inserted by the compiler for the actual uses.
+            const F2 weight_pair = {weights[current & 1], weights[current & 1]};
             auto compute_dot = [&](int n16) {
                 F4 dot = {};
-                // Inline MMAC is opaque to DCC's VALU->MMAC hazard recognizer.
-                // Fused epilogues can leave only a non-stalling wait between
-                // zero-C initialization and this first peeled-head dot.
-                // Cover it once; the rolled head mainloop is unchanged.
+                // Keep the first peeled dot behind a scheduling boundary; the MMAC
+                // builtin exposes its zero-C input dependency to the compiler.
                 if constexpr (CleanLogits && !prefetch && m16 == 0) {
                     if (n16 == 0)
-                        asm volatile("s_nop 2" : "+v"(dot));
+                        __builtin_hcu_sched_barrier(0);
                 }
                 dot = mmac<0>(queries[current][0], kv[n16][0], dot);
                 dot = mmac<1>(queries[current][0], kv[n16][0], dot);
@@ -185,8 +170,7 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
                 dot = mmac<1>(queries[current][1], kv[n16][1], dot);
                 // Finish this dot before scheduling its independent paired dot.
                 // The second chain then covers the first dot's MMAC-to-ReLU gap.
-                asm volatile("" : "+v"(dot));
-                __builtin_hcu_sched_barrier(0);
+                __builtin_amdgcn_sched_barrier(0);
                 return dot;
             };
 #pragma unroll
@@ -194,12 +178,22 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
                 F4 dot0 = compute_dot(n16);
                 if (m16 < 3 && n16 == 0) {
                     constexpr int next_m = m16 + 1;
-                    constexpr int next_offset = (next_m / 2) * 4096 + (next_m % 2) * 1024;
-                    queries[current ^ 1][0] = MLS64x32B8::ds_read_format<next_offset>(q_stage);
-                    queries[current ^ 1][1] =
-                        MLS64x32B8::ds_read_format<next_offset + 2048>(q_stage);
-                    weights[current ^ 1] = shuffle_weight(current_weight, next_m * 16 + lane % 16);
+                    if constexpr (m16 == 0) {
+                        queries[1][0] = MLS64x32B8::ds_read_format<1024>(q_stage);
+                        queries[1][1] = MLS64x32B8::ds_read_format<3072>(q_stage);
+                        queries[2][0] = MLS64x32B8::ds_read_format<4096>(q_stage);
+                        queries[2][1] = MLS64x32B8::ds_read_format<6144>(q_stage);
+                        queries[3][0] = MLS64x32B8::ds_read_format<5120>(q_stage);
+                        queries[3][1] = MLS64x32B8::ds_read_format<7168>(q_stage);
+                    }
+                    weights[(current ^ 1) & 1] = shuffle_weight(current_weight, next_m * 16 + lane % 16);
                     __builtin_hcu_sched_barrier(0);
+                    if constexpr (prefetch && m16 == 0) {
+                        MLS64x32B8::matrix_load(
+                            MLS64x32B8::make_descriptor<!is_even_m>(q_head0 + (head + 1) * HeadDim,
+                                                                     int(q_row_stride), q_valid_rows),
+                            shared_base + (stage ^ 1) * 8192 + q_lds);
+                    }
                 }
                 F4 dot1 = compute_dot(n16 + 1);
                 sums[m16][n16] = accumulate_relu_ready(sums[m16][n16], dot0, weight_pair);
@@ -218,17 +212,9 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p) {
         // finish compiler-owned LDS requests before epilogue scratch reuse.
         if constexpr (!prefetch)
             __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
-        // Complete the final head accumulation before the window branches.
-        // Empty constraints emit no instruction; they prevent IR sinking the
-        // 64 ReLU outputs alongside the 64 previous sums into the epilogue.
-        if constexpr (CleanLogits && !prefetch) {
-#pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-#pragma unroll
-                for (int ni = 0; ni < 4; ++ni)
-                    asm volatile("" : "+v"(sums[mi][ni]));
-            }
-        }
+        // Keep one scheduling boundary before the final window branches.
+        if constexpr (CleanLogits && !prefetch)
+            __builtin_amdgcn_sched_barrier(0);
         // Tail still releases Q read by all waves before output reuses LDS.
         barrier();
         if constexpr (prefetch)

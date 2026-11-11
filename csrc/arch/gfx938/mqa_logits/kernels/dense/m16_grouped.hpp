@@ -25,9 +25,8 @@ __global__ __launch_bounds__(256) void mqa_m16_grouped(MqaFp8Params p) {
     static_assert(WGroup == 0 || (FullTile && !PreloadH8));
     constexpr int NF = BN / 64, WN = BN / 4;
     constexpr bool SplitK = BN == 128;
-    // H8/BN64 keeps all eight Q tiles separate from four KV slots. The
-    // producer waves issue Q before KV. KV moves to VGPRs before the output
-    // swizzle reuses its 16 KiB LDS span; Q remains resident throughout.
+    // KV staging and the output swizzle share the same LDS offset.
+    // Grouped weights use the separate shared array below.
     constexpr uint32_t KvOffset = PreloadH8 ? 16384u : 0u;
     constexpr uint32_t OutOffset = KvOffset;
     constexpr int LdsBytes = PreloadH8 ? 32768 : (SplitK ? 8192 : 16384);
@@ -111,8 +110,14 @@ __global__ __launch_bounds__(256) void mqa_m16_grouped(MqaFp8Params p) {
         barrier();
     F4 sums[NF] = {};
     F4 zero = {};
-    // Keep the zero-C initialization and its existing one-time VALU delay.
-    asm volatile("s_nop 2" : "+v"(zero));
+    if constexpr (NF > 1) {
+        // The public entry validates D=128. Preserve exact +0 bits while
+        // materializing a runtime zero quartet outside the head loop.
+        const float exact_zero = __builtin_bit_cast(float, uint32_t(p.d) - 128u);
+        zero = F4{exact_zero, exact_zero, exact_zero, exact_zero};
+    }
+    // Keep the zero-C scheduling boundary; MMAC builtin dependencies manage readiness.
+    __builtin_hcu_sched_barrier(0);
     float next_group_weight = 0;
 #pragma clang loop unroll_count(WGroup == 8 ? 8 : 1)
     for (int local = 0; local < count; ++local) {
@@ -141,8 +146,7 @@ __global__ __launch_bounds__(256) void mqa_m16_grouped(MqaFp8Params p) {
                 sums[nf] = accumulate_relu_ready(sums[nf], d0, F2{w, w});
                 sums[nf + 1] = accumulate_relu_ready(sums[nf + 1], d1, F2{w, w});
             } else {
-                // BN64 has only one independent dot; retain a conservative dependency gap.
-                asm volatile("s_nop 8" ::"v"(d0) : "memory");
+                // The accumulation helper supplies the single-dot scheduling boundary.
                 sums[nf] = accumulate_relu_ready(sums[nf], d0, F2{w, w});
             }
         }

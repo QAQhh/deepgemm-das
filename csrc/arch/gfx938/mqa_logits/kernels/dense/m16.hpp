@@ -77,13 +77,20 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
     if constexpr (!PreloadH8)
         prefetch_q(0, 0);
     float weight = WeightBufferLoad::load(wd, wo, 0);
-    finish_weight(weight);
-    if constexpr (!PreloadH8)
-        barrier();
+    if constexpr (PreloadH8)
+        finish_weight(weight);
+    else
+        wait_vm_barrier();
     F4 sums[NF] = {};
     F4 zero = {};
-    // Keep the zero-C initialization and its existing one-time VALU delay.
-    asm volatile("s_nop 2" : "+v"(zero));
+    if constexpr (NF > 1) {
+        // The public entry validates D=128. Preserve exact +0 bits while
+        // materializing a runtime zero quartet outside the head loop.
+        const float exact_zero = __builtin_bit_cast(float, uint32_t(p.d) - 128u);
+        zero = F4{exact_zero, exact_zero, exact_zero, exact_zero};
+    }
+    // Keep the zero-C scheduling boundary; MMAC builtin dependencies manage readiness.
+    __builtin_hcu_sched_barrier(0);
     for (int local = 0; local < count; ++local) {
         const int stage = PreloadH8 ? local : (local & 1), head = local;
         I4 q0 = MLS128x16B8::ds_read_format<>(lds + stage * 2048);
@@ -104,8 +111,7 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
                 sums[nf] = accumulate_relu_ready(sums[nf], d0, F2{w, w});
                 sums[nf + 1] = accumulate_relu_ready(sums[nf + 1], d1, F2{w, w});
             } else {
-                // BN64 has only one independent dot; retain a conservative dependency gap.
-                asm volatile("s_nop 8" ::"v"(d0) : "memory");
+                // The accumulation helper supplies the single-dot scheduling boundary.
                 sums[nf] = accumulate_relu_ready(sums[nf], d0, F2{w, w});
             }
         }

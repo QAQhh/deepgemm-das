@@ -3,6 +3,7 @@
 
 #pragma once
 #include "config.hpp"
+#include <cstddef>
 #include <limits>
 
 namespace deepgemm::mqa::fp8 {
@@ -40,9 +41,10 @@ static inline uint32_t auto_retune_flags(const common::MqaParams &p) {
 // are inclusive. The first matching row within an H/clean group wins. Untuned
 // regions retain the previous selection or the M64:256 fallback.
 // A true layout flag requires D=128, N divisible by 256, and tightly packed
-// Q, K, weights, and output rows. Grouped M16 rules also need K scale and a
-// 16-byte-aligned output base, so their selected BN actually reaches the
-// grouped kernel. KS/KE values are never read on the host.
+// Q, K, weights, and output rows. Rules tuned for grouped M16 also require
+// KV scales and 16-byte output alignment. The dense selector checks
+// grouped eligibility separately. Compact uses its own M16 selector.
+// KS/KE values remain on the device.
 struct AutoRule {
     int32_t m_min, m_max, n_min, n_max;
     KernelKind kind;
@@ -345,7 +347,7 @@ static constexpr AutoRule kAutoRules[] = {
 static constexpr uint16_t kAutoRuleOffsets[] = {0, 3, 6, 10, 15, 19, 23, 48, 75, 93, 110, 129, 149, 172, 199, 201, 203};
 static_assert(kAutoRuleOffsets[16] == sizeof(kAutoRules) / sizeof(kAutoRules[0]));
 
-static inline void mqa_auto_config(const MqaFp8Params& p, KernelConfig& c) {
+static inline void mqa_legacy_auto_config(const MqaFp8Params& p, KernelConfig& c) {
     c = {KernelKind::M64, 256};
     if (p.clean_logits > 1) return;
     unsigned h_group;
@@ -380,6 +382,124 @@ static inline void mqa_auto_config(const MqaFp8Params& p, KernelConfig& c) {
         c = {r.kind, r.block_n};
         return;
     }
+}
+
+
+// Exact-shape overrides for aligned, packed inputs. Compact lookup uses
+// clean_logits=0 and skips the dense-only table below. Other shapes and
+// layouts keep the configuration selected by the legacy table.
+struct RetunedRule {
+    int64_t m, n, h;
+    bool clean, unit_scale;
+    KernelKind previous_kind;
+    uint32_t previous_n;
+    KernelKind kind;
+    uint32_t block_n;
+};
+static constexpr RetunedRule kRetunedRules[] = {
+    {1, 65, 128, true, false, KernelKind::M16, 128, KernelKind::M16, 64},
+    {16, 31, 16, false, false, KernelKind::M64, 256, KernelKind::QH, 64},
+    {16, 31, 32, false, false, KernelKind::M64, 256, KernelKind::QH, 64},
+    {16, 31, 64, true, false, KernelKind::M64, 256, KernelKind::QH, 64},
+    {16, 31, 128, true, false, KernelKind::M16, 128, KernelKind::M16, 64},
+    {16, 512, 1, false, false, KernelKind::M16, 128, KernelKind::M16, 64},
+    {16, 512, 128, true, false, KernelKind::M16, 128, KernelKind::M16, 64},
+    {16, 512, 128, false, false, KernelKind::M16, 128, KernelKind::M16, 64},
+    {17, 65, 128, true, false, KernelKind::M16, 128, KernelKind::M16, 64},
+    {31, 32768, 1, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {31, 32768, 1, false, false, KernelKind::M64, 256, KernelKind::M16, 128},
+    {31, 32768, 2, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {31, 32768, 2, false, false, KernelKind::M64, 256, KernelKind::M16, 128},
+    {31, 32768, 4, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {31, 32768, 4, false, false, KernelKind::M64, 256, KernelKind::M16, 128},
+    {31, 32768, 8, true, false, KernelKind::M16, 128, KernelKind::M16, 256},
+    {31, 32768, 16, true, false, KernelKind::M16, 128, KernelKind::M16, 256},
+    {31, 32768, 32, false, false, KernelKind::QH, 256, KernelKind::M16, 128},
+    {64, 384, 64, true, false, KernelKind::QH, 256, KernelKind::QH, 128},
+    {64, 384, 64, false, false, KernelKind::QH, 256, KernelKind::QH, 128},
+    {64, 384, 128, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {64, 384, 128, false, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {64, 16384, 1, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {64, 16384, 2, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {64, 16384, 4, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {64, 16384, 16, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {64, 16384, 32, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {64, 16384, 128, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {127, 511, 32, true, false, KernelKind::QH, 64, KernelKind::QH, 128},
+    {127, 511, 32, false, false, KernelKind::QH, 256, KernelKind::QH, 128},
+    {127, 511, 128, true, false, KernelKind::M64, 256, KernelKind::M16, 64},
+    {127, 511, 128, false, false, KernelKind::M64, 256, KernelKind::M16, 64},
+    {128, 128, 128, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {128, 128, 128, false, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {128, 256, 32, false, false, KernelKind::QH, 256, KernelKind::QH, 64},
+    {128, 256, 64, true, false, KernelKind::QH, 256, KernelKind::QH, 128},
+    {128, 256, 64, false, false, KernelKind::QH, 256, KernelKind::QH, 128},
+    {128, 256, 128, true, false, KernelKind::M64, 256, KernelKind::M16, 64},
+    {128, 256, 128, false, false, KernelKind::M64, 256, KernelKind::M16, 64},
+    {128, 4096, 1, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {128, 4096, 2, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {128, 4096, 2, false, false, KernelKind::M64, 256, KernelKind::M16, 128},
+    {128, 4096, 4, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {128, 4096, 4, false, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {128, 4096, 128, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {128, 4096, 128, false, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {512, 1024, 1, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {512, 1024, 1, false, false, KernelKind::M64, 256, KernelKind::M16, 128},
+    {512, 1024, 2, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {512, 1024, 2, false, false, KernelKind::M64, 256, KernelKind::M16, 128},
+    {512, 1024, 4, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {512, 1024, 4, false, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {512, 1024, 8, true, false, KernelKind::M16, 64, KernelKind::M16, 256},
+    {512, 1024, 8, false, false, KernelKind::M16, 128, KernelKind::M16, 256},
+    {512, 1024, 16, true, false, KernelKind::M16, 128, KernelKind::M16, 256},
+    {512, 1024, 16, false, false, KernelKind::M16, 128, KernelKind::M16, 256},
+    {512, 1024, 32, false, false, KernelKind::QH, 256, KernelKind::M16, 256},
+    {512, 1024, 128, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {512, 1024, 128, false, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {16, 4096, 8, false, false, KernelKind::M16, 64, KernelKind::QH, 64},
+    {65, 16386, 64, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {65, 16386, 64, false, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {65, 16387, 64, true, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {65, 16387, 64, false, false, KernelKind::M64, 256, KernelKind::M16, 256},
+    {16, 4096, 8, false, true, KernelKind::M16, 64, KernelKind::QH, 64},
+    {65, 4099, 32, false, true, KernelKind::M16, 256, KernelKind::QH, 256},
+    {65, 16387, 32, false, true, KernelKind::M64, 256, KernelKind::M16, 128},
+    {64, 4096, 8, true, true, KernelKind::M16, 128, KernelKind::M16, 256},
+    {16, 12288, 8, true, true, KernelKind::M16, 128, KernelKind::M16, 256},
+    {65, 4099, 32, true, true, KernelKind::M16, 256, KernelKind::QH, 256},
+};
+
+// Additional overrides for dense output, tuned with builtin waitcnt(0).
+static constexpr RetunedRule kDenseRetunedRules[] = {
+    {16, 12288, 8, false, false, KernelKind::M16, 128, KernelKind::QH, 128},
+    {16, 12288, 8, false, true, KernelKind::M16, 128, KernelKind::QH, 128},
+    {64, 4096, 8, false, true, KernelKind::M16, 128, KernelKind::QH, 128},
+};
+
+template <std::size_t N>
+static inline void mqa_apply_retuned_rules(const MqaFp8Params &p, KernelConfig &c,
+                                          const RetunedRule (&rules)[N]) {
+    for (const auto &r : rules) {
+        if (p.m == r.m && p.n == r.n && p.h == r.h &&
+            bool(p.clean_logits) == r.clean && (!p.kv_scale) == r.unit_scale &&
+            c.kind == r.previous_kind && c.block_n == r.previous_n) {
+            c = {r.kind, r.block_n};
+            return;
+        }
+    }
+}
+
+static inline void mqa_auto_config(const MqaFp8Params &p, KernelConfig &c, bool dense_output) {
+    mqa_legacy_auto_config(p, c);
+    if (p.d != 128 || p.h < 1 || p.h > 128 || p.clean_logits > 1 || !p.ks || !p.ke ||
+        p.q_stride_m != p.h * 128 || p.q_stride_h != 128 || p.kv_stride_n != 128 ||
+        p.weights_stride_m != p.h || p.out_stride_m != p.n ||
+        ((reinterpret_cast<uintptr_t>(p.q) | reinterpret_cast<uintptr_t>(p.kv) |
+          reinterpret_cast<uintptr_t>(p.out)) & 15) != 0)
+        return;
+    mqa_apply_retuned_rules(p, c, kRetunedRules);
+    if (dense_output)
+        mqa_apply_retuned_rules(p, c, kDenseRetunedRules);
 }
 
 } // namespace deepgemm::mqa::fp8
