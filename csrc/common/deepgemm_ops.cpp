@@ -21,6 +21,7 @@
 #include <torch/extension.h>
 
 #include "deepgemm_ops.hpp"
+#include "mqa_logits/dispatch.h"
 #include "shared_ops.h"
 #include "kernel_registry_decls.h"
 #include "paged_mqa_logits/dispatch.h"
@@ -53,6 +54,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     TF32_HC_PRENORM_GEMM_PYBIND;
     EINSUM_PYBIND;
     PAGED_MQA_LOGITS_PYBIND;
+    MQA_LOGITS_PYBIND;
     PAGED_SPARSE_MQA_LOGITS_PYBIND;
     MEGA_MHC_PYBIND;
     KERNEL_REGISTRY_OPS_PYBIND;

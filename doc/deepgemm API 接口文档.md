@@ -665,3 +665,12 @@ def page_mqa_logits_sparse_mask_grouped_int8(
 此接口的 KV 容器 dtype 为 uint8，其中前 64×128 bytes 按有符号 INT8 解释；Q 不接受 INT8。
 
 单测：`python3 op_test/test_paged_mqa_logits.py`，直接输出正确性、Graph 和计时结果。
+
+## Non-paged MQA logits（gfx936/gfx938）
+
+`deepgemm.mqa_logits(Q, K, Weights, ks, ke, kv_scale=None,
+clean_logit=True, D_out=None, *, max_seqlen_k=None)` 支持 BF16、INT8
+和 FP8 E4M3FN 的非分页 MQA。BF16/INT8 支持 gfx936/gfx938，FP8 支持 gfx938。
+默认输出 FP32 `[M,N]`；`max_seqlen_k=W` 选择 `[M,W]` compact 输出，
+此时拒绝 `D_out`，忽略 `clean_logit`，只定义每行有效前缀。
+完整输入约束、调用示例、源码划分与检查命令见 [mqa_logits.md](mqa_logits.md)。

@@ -144,6 +144,7 @@ else:
     from .tf32_hc_prenorm_gemm import tf32_hc_prenorm_gemm
 
 from .legacy_compat import *
+from .mqa_logits import mqa_logits
 from .paged_mqa_logits import (
     paged_mqa_logits,
     page_mqa_logits_sparse_mask,

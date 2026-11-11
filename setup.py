@@ -28,6 +28,10 @@ COMMON_SOURCES = [
 WRAPPER_SOURCES = sorted(glob.glob('./csrc/arch/wrapper/*.cu'))
 
 GFX936_GFX938_SHARED_SOURCES = [
+    './csrc/arch/gfx936_gfx938_shared/mqa_logits/bf16/mqa_logits_bf16_interface.cu',
+    './csrc/arch/gfx936_gfx938_shared/mqa_logits/bf16/dispatch/launch.cu',
+    './csrc/arch/gfx936_gfx938_shared/mqa_logits/int8/mqa_logits_int8_interface.cu',
+    './csrc/arch/gfx936_gfx938_shared/mqa_logits/int8/dispatch/launch.cu',
     './csrc/arch/gfx936_gfx938_shared/asm_m_grouped_w16a16_gemm_nt_contiguous.cu',
     './csrc/arch/gfx936_gfx938_shared/asm_m_grouped_w8a8_gemm_nt_contiguous.cu',
     './csrc/arch/gfx936_gfx938_shared/low_latency_grouped_gemm.cu',
@@ -84,6 +88,8 @@ GFX936_SOURCES = [
 
 
 GFX938_SOURCES = [
+    './csrc/arch/gfx938/mqa_logits/mqa_logits_fp8_interface.cu',
+    './csrc/arch/gfx938/mqa_logits/dispatch/launch.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_sparse_mqa_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_prefill_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_grouped_sparse_fp8.cu',
@@ -975,6 +981,7 @@ setup(
     version=get_version(ROCM_HOME),
     description='DeepGEMM Library',
     keywords='GEMM',
+    license_files=['LICENSES/Apache-2.0', 'THIRD_PARTY_NOTICES.md'],
     packages=find_packages(),
     include_package_data=False,
     package_data={
