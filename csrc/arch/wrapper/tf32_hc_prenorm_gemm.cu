@@ -13,6 +13,11 @@ void tf32_hc_prenorm_gemm(const torch::Tensor& A, const torch::Tensor& B,
   TORCH_CHECK(A.is_cuda(), "A must be a GPU tensor");
   const c10::cuda::CUDAGuard device_guard(A.device());
   const auto dg_arch = ::deepgemm::arch::current();
+#if defined(DEEPGEMM_ENABLE_GFX928)
+  if (dg_arch == ::deepgemm::arch::Arch::kGfx928) {
+    return ::gfx928::deepgemm::tf32_hc_prenorm_gemm(A, B, D, sqr_sum, num_splits);
+  }
+#endif
 #if defined(DEEPGEMM_ENABLE_GFX936)
   if (dg_arch == ::deepgemm::arch::Arch::kGfx936) {
     return ::gfx936::deepgemm::tf32_hc_prenorm_gemm(A, B, D, sqr_sum, num_splits);
