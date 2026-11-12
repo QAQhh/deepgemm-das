@@ -2,6 +2,8 @@
 
 HCU gfx938 上的 MegaMoE（FP8 W8A8）实现：把 dispatch → grouped GEMM → SiLU/quant → grouped GEMM → combine 融合成单个 kernel，LL / HT 共用一套 split-block 主体。对称内存支持**节点内 HIP IPC** 与**超节点 HIP fabric** 两条传输路径，运行时切换。
 
+fabric 依赖 DTK 26.10+ 才提供的 `<hip/hip_hsa_ext.h>`，构建时用 `__has_include` 探测：头文件存在则 fabric 编入 `_C`，不存在则整段跳过，MegaMoE 退化为仅 HIP IPC。旧 DTK（如 26.04）因此仍可正常出包。
+
 本文档覆盖代码结构、编译安装、测试脚本与超节点 EP8 / EP16 / EP32 测试。
 
 ## 1. 代码结构
@@ -54,7 +56,7 @@ DeepGEMM/
 ### 1.3 外部依赖（不在本仓库）
 
 - `deep_ep`（HCU 移植版）、`lightop`、`rocshmem`：预装在容器 `site-packages`，仓库内只有调用、环境变量和少量等价移植代码，**没有源码**。DeepEP 参考路径与 rocshmem 的 MNVL 行为由这些包决定。
-- `torch` HIP backend、DTK `<hip/hip_hsa_ext.h>`（提供 `hipFabricHandle_t` 与 `hipHsaExtRpcMemoryCreate` / `AttachDevice` / `Detach`）。
+- `torch` HIP backend；DTK 26.10+ 的 `<hip/hip_hsa_ext.h>`（提供 `hipFabricHandle_t` 与 `hipHsaExtRpcMemoryCreate` / `AttachDevice` / `Detach`）——fabric 路径的可选依赖，**仅 DTK 26.10 起提供**，构建时用 `__has_include` 探测，缺失只影响 fabric。
 
 ## 2. 编译与安装
 
@@ -64,6 +66,7 @@ DeepGEMM/
 |---|---|
 | GPU | HCU gfx938（BW1100 72CU / BW1101 / BW1301_LC 64CU） |
 | 工具链 | DTK / ROCm（`/opt/dtk`）、`aicc` 或 `hipcc`、`ninja` |
+| DTK 版本 | **26.10+ 才有 fabric**（`<hip/hip_hsa_ext.h>`）；旧 DTK（26.04 等）照常构建，`_C` 不含 fabric 绑定，MegaMoE 只能走 HIP IPC |
 | Python | torch with HIP backend |
 | 外部包 | `deep_ep`、`lightop`（跑参考路径必需） |
 
@@ -109,7 +112,7 @@ print(m.__file__); print(C.get_mega_moe_hip_build_config()); \
 print('fabric bindings:', hasattr(C, 'allocate_hip_fabric_buffer'))"
 ```
 
-必须在 `/tmp`（仓库外）验证，避免仓库内源码抢先加载。正常输出 `fabric_peer_memory: True`、`fabric bindings: True` —— **fabric 路径默认编译，没有构建开关、不需要链接 `hsa-runtime64`**。`get_mega_moe_hip_build_config()` 还返回 `operator`、`package`、三种 `*_scale_mode`、`has_fp8_api`、`has_fp4_api`、`fusion_boundary`。
+必须在 `/tmp`（仓库外）验证，避免仓库内源码抢先加载。**DTK 26.10+** 上应输出 `fabric_peer_memory: True`、`fabric bindings: True`；在缺 `<hip/hip_hsa_ext.h>` 的旧 DTK（如 26.04）上两者均为 `False`，属预期，不是安装失败。头文件存在时 **fabric 路径默认编译，没有构建开关、不需要链接 `hsa-runtime64`**。`get_mega_moe_hip_build_config()` 还返回 `operator`、`package`、三种 `*_scale_mode`、`has_fp8_api`、`has_fp4_api`、`fusion_boundary`。
 
 ## 3. 测试脚本 `op_test/test_mega_moe_fp8.py`
 
@@ -273,8 +276,8 @@ sleep 6
 
 要点：
 
-- fabric **默认编译进 `deepgemm.mega._C`**，不需要构建开关、不链接 `hsa-runtime64`；`get_mega_moe_hip_build_config()['fabric_peer_memory']` 应为 `True`。
-- 传输由**环境变量显式选择**，EP / rank 数不会自动切换；`_require_fabric_support()` 发现旧 `.so` 没有 `allocate_hip_fabric_buffer` 会直接抛错，**不会静默回退 IPC**。
+- fabric **在 DTK 26.10+ 上默认编译进 `deepgemm.mega._C`**，不需要构建开关、不链接 `hsa-runtime64`；此时 `get_mega_moe_hip_build_config()['fabric_peer_memory']` 为 `True`。旧 DTK（26.04 等）没有 `<hip/hip_hsa_ext.h>`，构建时整段 fabric 代码被跳过，该值为 `False`。
+- 传输由**环境变量显式选择**，EP / rank 数不会自动切换；`_require_fabric_support()` 发现 `.so` 里没有 `allocate_hip_fabric_buffer`（旧 whl，或由旧 DTK 构建的包）会直接抛错，**不会静默回退 IPC**。
 - 两条路径的数据缓冲与信号缓冲都用同一套 `dist.all_gather_object` 交换句柄，kernel 侧的 system-scope 屏障不变。
 
 ### 4.3 EP 规模参数矩阵
@@ -381,7 +384,7 @@ ssh node1 'docker exec -d -e DG_MEGA_NODE_RANK=1 your_docker bash /root/yuwenjun
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `DG_MEGA_PEER_MEMORY=rpc` 抛 "no fabric buffer bindings" | 装了旧 whl，重新 `bdist_wheel` + `pip3 install --force-reinstall --no-deps`，在 `/tmp` 下验证 `fabric_peer_memory` |
+| `DG_MEGA_PEER_MEMORY=rpc` 抛 "no fabric buffer bindings" | whl 里的 `_C` 没有 fabric 绑定：旧 whl，或由旧 DTK（26.04 等，缺 `<hip/hip_hsa_ext.h>`）构建。`/tmp` 下看 `fabric_peer_memory`：`False` 时换 DTK 26.10+ 重编；旧 DTK 上只能走 IPC |
 | 16 / 32 卡 HT ref `Invalid address access: (nil)` VMFault | 缺 `DEEP_EP_NORMAL_MNVL=1` |
 | 32 卡 DeepEP NVL buffer 容量断言 | `DG_DEEPEP_BUFFER_BYTES=4e9` |
 | LL ref rocshmem 初始化失败 | `ROCSHMEM_IPC_MNVL=1` + `ROCSHMEM_HEAP_SIZE=7000000000` |
@@ -395,7 +398,7 @@ ssh node1 'docker exec -d -e DG_MEGA_NODE_RANK=1 your_docker bash /root/yuwenjun
 | 想查什么 | 位置 |
 |---|---|
 | 构建开关 / 架构解析 | `setup.py:771-835`、`setup.py:233-241` |
-| fabric build config / buffer API | `csrc/megamoe/mega_moe.cu:1415-1427`、`:209-302`、`:1474-1481` |
+| fabric build config / buffer API | `csrc/megamoe/mega_moe.cu:1635-1653`、`:229-309`、`:1700-1711` |
 | LL/HT 分档与运行时开关 | `csrc/megamoe/mega_moe.cu:577-631` |
 | peer memory 选择与校验 | `deepgemm/mega/mega_moe.py:79-140` |
 | 测试脚本默认值 / 环境变量 | `op_test/test_mega_moe_fp8.py:30-115` |

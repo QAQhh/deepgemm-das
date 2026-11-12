@@ -19,10 +19,16 @@
 #include <hip/hip_runtime.h>
 
 // Supernode (cross-node) peer memory: DTK HIP fabric shareable handles.
-// Always compiled; DG_MEGA_PEER_MEMORY selects the transport at runtime,
-// with HIP IPC as the default.
+// <hip/hip_hsa_ext.h> only ships with newer DTKs (26.10+). When it is missing
+// the fabric bindings are omitted, DG_MEGA_PEER_MEMORY=rpc fails loudly from
+// Python, and HIP IPC stays the only transport.
 #include <cstring>
-#include <hip/hip_hsa_ext.h>
+#if defined(__has_include)
+#  if __has_include(<hip/hip_hsa_ext.h>)
+#    include <hip/hip_hsa_ext.h>
+#    define DG_MEGA_HAS_HIP_FABRIC 1
+#  endif
+#endif
 
 #include "kernels/params.h"
 #include "kernels/workspace.cuh"
@@ -215,9 +221,12 @@ static void free_hip_ipc_signal_buffer(int64_t ptr) {
 // HSA headers or hsa-runtime64 linkage are needed. The result is plain device
 // pointers, so set_mega_moe_peer_ptrs() and comm.cuh are unchanged.
 //
-// Always compiled. HIP IPC is the default; DG_MEGA_PEER_MEMORY=rpc selects
-// this path at runtime. Both transports allocate uncached device memory.
+// Compiled only when the toolchain provides <hip/hip_hsa_ext.h> (DTK 26.10+).
+// HIP IPC is the default; DG_MEGA_PEER_MEMORY=rpc selects this path at run
+// time. Both transports allocate uncached device memory.
 // ============================================================================
+
+#if defined(DG_MEGA_HAS_HIP_FABRIC)
 
 // Fabric exports must be 2 MiB aligned; exporting the unaligned size makes
 // remote attaches fail (observed on the supernode branch).
@@ -296,6 +305,8 @@ static void close_hip_fabric_handles(const std::vector<int64_t>& ptrs) {
             DG_HIP_CHECK(hipHsaExtRpcMemoryDetach(reinterpret_cast<void*>(ptr)));
     }
 }
+
+#endif  // DG_MEGA_HAS_HIP_FABRIC
 
 // Write peer buffer + signal pointers to sym_buffer header
 static void set_mega_moe_peer_ptrs(
@@ -1630,7 +1641,13 @@ static pybind11::dict get_mega_moe_hip_build_config() {
     config["l2_act_scale_mode"] = "channelwise_fp32";
     config["has_fp8_api"] = true;
     config["has_fp4_api"] = false;
+#if defined(DG_MEGA_HAS_HIP_FABRIC)
     config["fabric_peer_memory"] = true;
+#else
+    // Toolchain lacks <hip/hip_hsa_ext.h> (DTK < 26.10): fabric bindings are
+    // not compiled in, so report the capability honestly.
+    config["fabric_peer_memory"] = false;
+#endif
     config["fusion_boundary"] = "dispatch_pool_l1_swiglu_quant_l2_combine";
     return config;
 }
@@ -1680,6 +1697,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("sym_buffer_ptrs"),
           pybind11::arg("signal_ptrs"));
 
+#if defined(DG_MEGA_HAS_HIP_FABRIC)
+    // Omitted on toolchains without <hip/hip_hsa_ext.h> (DTK < 26.10); the
+    // Python layer then rejects DG_MEGA_PEER_MEMORY=rpc with a clear message.
     m.def("allocate_hip_fabric_buffer", &allocate_hip_fabric_buffer,
           pybind11::arg("num_bytes"));
     m.def("allocate_hip_fabric_signal_buffer", &allocate_hip_fabric_signal_buffer,
@@ -1688,6 +1708,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("handles"), pybind11::arg("rank_idx"));
     m.def("close_hip_fabric_handles", &close_hip_fabric_handles,
           pybind11::arg("ptrs"));
+#endif  // DG_MEGA_HAS_HIP_FABRIC
 
 #if !defined(DG_MEGA_SKIP_LL) || !defined(DG_MEGA_SKIP_HT)
     // Single unified entry: auto-selects LL vs HT config by
