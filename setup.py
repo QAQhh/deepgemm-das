@@ -816,6 +816,7 @@ def _get_megamoe_extension():
       DG_MEGA_PROF=1 / DG_MEGA_PROF_BUILD=1          per-block phase profiling
       DG_MEGA_HANG_PRINT=1                           hang-site diagnostics
       DG_MEGA_GW_NORESCALE=1 / DG_MEGA_L1_NOQUANT=1  wrong-result experiments
+      DG_MEGA_W16_REGOPT=<mask>                      W16 register-pressure test
     """
     mega_cxx = ['-O3', '-w']
     mega_nvcc = ['-O3', '-w', '-ffast-math', '-mllvm', '-support-768-vgprs=true',
@@ -824,6 +825,15 @@ def _get_megamoe_extension():
         mega_nvcc.append('-DTORCH_VERSION_OVER_110')
     if os.environ.get('SAVE_TEMPS', '1') == '1':
         mega_nvcc.append('--save-temps')
+    # W16 register-pressure relief (gemm_device_ht.cuh).  Bit mask:
+    # 1 = 3 A-frag rotation slots, 2 = 4 fused-epilogue row rounds.
+    # The device header defaults to 3; setting the env (including 0)
+    # overrides it so the historical layout stays reachable for A/B.
+    if 'DG_MEGA_W16_REGOPT' in os.environ:
+        _regopt = '-DDG_MEGA_W16_REGOPT=' + os.environ['DG_MEGA_W16_REGOPT']
+        mega_cxx.append(_regopt)
+        mega_nvcc.append(_regopt)
+        print('[setup] DG_MEGA_W16_REGOPT=' + os.environ['DG_MEGA_W16_REGOPT'])
     if os.environ.get('DG_MEGAMOE_DBUG', '0') == '1':
         for flags in (mega_cxx, mega_nvcc):
             flags.append('-DDG_MEGAMOE_DBUG=1')

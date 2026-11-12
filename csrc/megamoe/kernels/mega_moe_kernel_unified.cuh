@@ -145,6 +145,10 @@ void mega_moe_fp8_kernel_unified(
     static_assert(kNumMathWarpsL2Arg == 0 || kNumMathWarpsL2Arg <= kNumTotalWarps,
                   "L2 math warps must not exceed the launched warp count");
     static_assert(kNumDispatchSMs < kNumSMs, "kNumDispatchSMs must be < kNumSMs");
+    // Only the 1024-thread launch (16 warps) is capped at 192 VGPRs; the
+    // 768-thread layouts (V4.1 W12-P / L2-W12X) have a 256-VGPR budget and
+    // must keep their historical register layout.  Passed to the HT GEMMs.
+    constexpr bool kRegOptTileKernel = (kNumTotalWarps >= 16);
     // The per-phase tile/math-warp divisibility checks live below, after
     // kL1BlockN / kNumMathWarpsL2 are derived (they may differ between L1
     // and L2 under W12-P).
@@ -1259,7 +1263,7 @@ void mega_moe_fp8_kernel_unified(
                                 // tile_n = n_blk gives columns n_blk*768.
                                 gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                          BLOCK_M, kL1BlockN, BLOCK_K,
-                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize>(
+                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize, false, kRegOptTileKernel>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
@@ -1278,7 +1282,7 @@ void mega_moe_fp8_kernel_unified(
                                 // trailing columns without an absolute offset.
                                 gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                          BLOCK_M, kNarrowL1BlockN, BLOCK_K,
-                                         8, kIsInt8, true, kAStagesHT, kHTGroupSize, true>(
+                                         8, kIsInt8, true, kAStagesHT, kHTGroupSize, true, kRegOptTileKernel>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
@@ -1304,7 +1308,7 @@ void mega_moe_fp8_kernel_unified(
                                          (kL1TailAllWarps
                                               ? static_cast<int>(kNumMathWarps)
                                               : 8),
-                                         kIsInt8, true, kAStagesHT, kHTGroupSize>(
+                                         kIsInt8, true, kAStagesHT, kHTGroupSize, false, kRegOptTileKernel>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, kL1TailTileN, valid_m,
@@ -1319,7 +1323,7 @@ void mega_moe_fp8_kernel_unified(
                             } else {
                                 gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                          BLOCK_M, kL1BlockN, BLOCK_K,
-                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize>(
+                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize, false, kRegOptTileKernel>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
@@ -1342,7 +1346,8 @@ void mega_moe_fp8_kernel_unified(
                             // back to BLOCK_N/2 == kHTGroupSize anyway).
                             gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                      BLOCK_M, kL1BlockN, BLOCK_K,
-                                     kNumMathWarps, kIsInt8, true, kAStagesHT>(
+                                     kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                         false, kRegOptTileKernel>(
                                 matrixA, l1_weights, expert_b_base_l1,
                                 matrixA_scale, matrixB_scale,
                                 0, n_blk, valid_m,
@@ -1775,7 +1780,7 @@ void mega_moe_fp8_kernel_unified(
                         if (l2_wide_tile || !kL2HasTail) {
                             gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                      kHTGroupSize, BLOCK_M, kL2WideN, BLOCK_K,
-                                     12, kIsInt8, true, kAStagesHT>(
+                                     12, kIsInt8, true, kAStagesHT, kRegOptTileKernel>(
                                 matrixA, l2_weights, expert_b_base_l2,
                                 matrixA_scale, matrixB_scale,
                                 0, n_blk, valid_m, l2_output,
@@ -1789,7 +1794,7 @@ void mega_moe_fp8_kernel_unified(
                         } else if constexpr (kL2HasTail) {
                             gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                      kHTGroupSize, BLOCK_M, kL2TailN, BLOCK_K,
-                                     8, kIsInt8, true, kAStagesHT>(
+                                     8, kIsInt8, true, kAStagesHT, kRegOptTileKernel>(
                                 matrixA, l2_weights, expert_b_base_l2,
                                 matrixA_scale, matrixB_scale,
                                 0, n_blk, valid_m, l2_output,
@@ -1805,7 +1810,7 @@ void mega_moe_fp8_kernel_unified(
                         // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
                         gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                  kHTGroupSize, BLOCK_M, BLOCK_N, BLOCK_K,
-                                 kNumMathWarpsL2, kIsInt8, true, kAStagesHT>(
+                                 kNumMathWarpsL2, kIsInt8, true, kAStagesHT, kRegOptTileKernel>(
                             matrixA, l2_weights, expert_b_base_l2,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m, l2_output,
