@@ -935,6 +935,15 @@ static void fp8_mega_moe_launch(
         (std::atoi(w16l2_env) != 0) && (block_m_ht == 128) && !is_int8 &&
         (2 * intermediate_hidden) % 1024 == 0 &&
         intermediate_hidden % 512 == 0 && hidden % 768 == 0;
+    // W16 + L2-W16: L1 1024/16w and L2 1024/16w (hidden 6144 = 6x1024, no
+    // tail).  All 16 warps now take part in L2 as well -- this needs the
+    // l2_math_warps fix in mega_moe_kernel_unified.cuh, otherwise only the
+    // first 8 warps compute and the remaining columns hold stale scratch.
+    // Shares the W16 shape/capacity gates; env-only and default off.
+    const char* w16l2w16_env = std::getenv("DG_MEGA_HT_W16_L2W16");
+    const bool use_w16_l2w16 = use_l1w16 &&
+        (w16l2w16_env != nullptr) && (std::atoi(w16l2w16_env) != 0) &&
+        (hidden % 1024 == 0);
 
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
     // only when the table outgrows it (BM256's dedicated 2048-entry scratch).
@@ -1028,7 +1037,8 @@ static void fp8_mega_moe_launch(
                 intermediate_hidden, static_cast<int>(is_int8),
                 activation_clamp, static_cast<int>(fast_math),
                 use_ht ? "HT" : "LL", cfg_bm,
-                (use_ht && use_w16_l2w12) ? "w16l2"
+                (use_ht && use_w16_l2w16) ? "w16l2w16"
+                : (use_ht && use_w16_l2w12) ? "w16l2"
                 : (use_ht && use_l1w16) ? "l1w16"
                 : (use_ht && use_l1w12_mix) ? "l1w12mix"
                 : (use_ht && use_l1w12_tail12) ? "l1w12t12"
@@ -1240,6 +1250,16 @@ static void fp8_mega_moe_launch(
             LAUNCH_W16_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
             LAUNCH_W16_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
+    // W16 + L2-W16: L1 1024/16w (4 tiles), L2 1024/16w (6 tiles for
+    // hidden 6144), group 512.  All 16 launched warps participate in both
+    // phases, so there are no mirror warps in L2 anymore.
+    #define LAUNCH_W16_L2W16_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 16, 16, 2, 2, 1024, IS_INT8, EPR, NR, DG_MEGA_KRING, 1024, 16><<<NUM_SMS, 1024, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+    #define LAUNCH_W16_L2W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_W16_L2W16_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_W16_L2W16_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+
 
 
     #define LAUNCH_BN768_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
@@ -1274,7 +1294,9 @@ static void fp8_mega_moe_launch(
                 if (use_w12p) { LAUNCH_W12P_SEL(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
                 else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
             else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
-                if (use_w16_l2w12) { \
+                if (use_w16_l2w16) { \
+                    LAUNCH_W16_L2W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if (use_w16_l2w12) { \
                     LAUNCH_W16_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
                 else if (use_l1w16) { \
                     LAUNCH_BN512_L1W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \

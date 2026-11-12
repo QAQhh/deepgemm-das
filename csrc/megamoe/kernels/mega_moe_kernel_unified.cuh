@@ -142,6 +142,8 @@ void mega_moe_fp8_kernel_unified(
     constexpr uint32_t kWarpSizeLocal    = kWarpSize;
 
     static_assert(kNumMathWarps <= kNumTotalWarps, "kNumMathWarps must be <= kNumTotalWarps");
+    static_assert(kNumMathWarpsL2Arg == 0 || kNumMathWarpsL2Arg <= kNumTotalWarps,
+                  "L2 math warps must not exceed the launched warp count");
     static_assert(kNumDispatchSMs < kNumSMs, "kNumDispatchSMs must be < kNumSMs");
     // The per-phase tile/math-warp divisibility checks live below, after
     // kL1BlockN / kNumMathWarpsL2 are derived (they may differ between L1
@@ -1729,9 +1731,15 @@ void mega_moe_fp8_kernel_unified(
                 }
 #endif
 
-                // L2-W12X: wide tiles use all 12 warps; the single narrow tail
-                // tile keeps 8 math + 4 mirror warps.
-                const int l2_math_warps = l2_wide_tile ? 12 : 8;
+                // L2-W12X keeps its historical split (wide tiles 12 math
+                // warps, the narrow tail 8 math + 4 mirror).  Every other
+                // layout must enter the L2 GEMM with exactly the warp count
+                // the GEMM is instantiated for: hardcoding 8 here left warps
+                // 8..15 out of a 16-warp L2 tile, so their output columns
+                // were never computed (silently wrong results).
+                const int l2_math_warps = kUseL2W12X
+                    ? (l2_wide_tile ? 12 : 8)
+                    : static_cast<int>(kNumMathWarpsL2);
                 if (epilogue_warp_idx < l2_math_warps) {
                     if constexpr (BLOCK_M == 256) {
                         // Dedicated BM256 path: compact [256x256] tile output,
