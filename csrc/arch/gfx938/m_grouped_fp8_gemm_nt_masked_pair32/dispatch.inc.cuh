@@ -3,6 +3,7 @@
 
 #include "bm64_bn256_bk128.inc.cuh"
 #include "bm128_bn256_bk128.inc.cuh"
+#include "bm128_bn256_bk128_stable.inc.cuh"
 #include "bm256_bn256_bk128.inc.cuh"
 
 
@@ -30,6 +31,9 @@ std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_pair32 (torch::Tensor 
     return std::tuple<int64_t, int64_t>(64, ceil_div(N, 256));  //block_m, ceil_div(N, block_n)
   }else if(mode == 1001) {
     m_grouped_fp8_gemm_nt_masked_bm128_bn256_bk128::launch(input, b_qweight, a_scale, b_scale, masked_m, enable_overlap, signal_tensor, output);
+    return std::tuple<int64_t, int64_t>(128, ceil_div(N, 256)); //block_m, ceil_div(N, block_n)
+  }else if(mode == 1003) {
+    m_grouped_fp8_gemm_nt_masked_bm128_bn256_bk128_stable::launch(input, b_qweight, a_scale, b_scale, masked_m, enable_overlap, signal_tensor, output);
     return std::tuple<int64_t, int64_t>(128, ceil_div(N, 256)); //block_m, ceil_div(N, block_n)
   }else if(mode == 1002) {
     m_grouped_fp8_gemm_nt_masked_bm256_bn256_bk128::launch(input, b_qweight, a_scale, b_scale, masked_m, enable_overlap, signal_tensor, output);
