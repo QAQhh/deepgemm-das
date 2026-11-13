@@ -132,27 +132,15 @@ __device__ __forceinline__ void load_a_stage(
     }
 }
 
-template <int StageOffset>
-__device__ __forceinline__ void read_a_half(
-    uint32_t base, Fp8Fragment (&fragments)[kMSubtiles]) {
-    asm volatile(
-        "ds_read_b128 %0, %8 offset:%c9\n\t"
-        "ds_read_b128 %1, %8 offset:%c10\n\t"
-        "ds_read_b128 %2, %8 offset:%c11\n\t"
-        "ds_read_b128 %3, %8 offset:%c12\n\t"
-        "ds_read_b128 %4, %8 offset:%c13\n\t"
-        "ds_read_b128 %5, %8 offset:%c14\n\t"
-        "ds_read_b128 %6, %8 offset:%c15\n\t"
-        "ds_read_b128 %7, %8 offset:%c16\n"
-        : "=&v"(fragments[0].words), "=&v"(fragments[1].words),
-          "=&v"(fragments[2].words), "=&v"(fragments[3].words),
-          "=&v"(fragments[4].words), "=&v"(fragments[5].words),
-          "=&v"(fragments[6].words), "=&v"(fragments[7].words)
-        : "v"(base), "n"(StageOffset), "n"(StageOffset + 2048),
-          "n"(StageOffset + 4096), "n"(StageOffset + 6144),
-          "n"(StageOffset + 8192), "n"(StageOffset + 10240),
-          "n"(StageOffset + 12288), "n"(StageOffset + 14336)
-        : "memory");
+template <int StageOffset, int kActiveM, int Index = 0>
+__device__ __forceinline__ void read_a_half(uint32_t base, Fp8Fragment (&fragments)[kMSubtiles]) {
+    if constexpr (Index < kActiveM) {
+        asm volatile("ds_read_b128 %0, %1 offset:%c2\n"
+                     : "=&v"(fragments[Index].words)
+                     : "v"(base), "n"(StageOffset + Index * 2048)
+                     : "memory");
+        read_a_half<StageOffset, kActiveM, Index + 1>(base, fragments);
+    }
 }
 
 __device__ __forceinline__ void load_b_packet(
@@ -184,9 +172,6 @@ __device__ __forceinline__ void accumulate_half(
     asm volatile("" : "+s"(valid_rows) : : "memory");
     #pragma unroll
     for (int subtile = Begin; subtile < End; ++subtile) {
-        if (subtile != 0 && subtile * 16 >= valid_rows) {
-            return;
-        }
         {
             #pragma unroll
             for (int pair = 0; pair < 2; ++pair) {
@@ -212,6 +197,7 @@ __device__ __forceinline__ uint16_t bf16_bits(float value) {
     return static_cast<uint16_t>(converted.bits >> 16);
 }
 
+template <int kActiveM>
 __device__ __forceinline__ void consumer_body(
     const Params& params, int8_t* shared, int expert, int row_base,
     int col_base, int valid_m, int consumer_id, int lane_id) {
@@ -251,20 +237,20 @@ __device__ __forceinline__ void consumer_body(
         if (stage_id + 1 < stage_count) {
             load_next_a(stage_id + 1);
         }
-        read_a_half<Current * kAStageBytes>(a_base_first, a_fragments);
-        wait_lds_pending<4>();
-        accumulate_half<0, 4>(accumulators, a_fragments, b_packets[Current], 0, valid_rows);
+        read_a_half<Current * kAStageBytes, kActiveM>(a_base_first, a_fragments);
+        wait_lds_pending<(kActiveM > 4 ? kActiveM - 4 : 0)>();
+        accumulate_half<0, (kActiveM < 4 ? kActiveM : 4)>(accumulators, a_fragments, b_packets[Current], 0, valid_rows);
         wait_lds();
-        accumulate_half<4, 8>(accumulators, a_fragments, b_packets[Current], 0, valid_rows);
-        read_a_half<Current * kAStageBytes>(a_base_second, a_fragments);
+        accumulate_half<4, kActiveM>(accumulators, a_fragments, b_packets[Current], 0, valid_rows);
+        read_a_half<Current * kAStageBytes, kActiveM>(a_base_second, a_fragments);
         if (stage_id + 1 < stage_count) {
             load_b_packet(b_packets[Next], weight_resource, stage_id + 1,
                           params.size_n, consumer_id, col_base, lane_id);
         }
-        wait_lds_pending<4>();
-        accumulate_half<0, 4>(accumulators, a_fragments, b_packets[Current], 1, valid_rows);
+        wait_lds_pending<(kActiveM > 4 ? kActiveM - 4 : 0)>();
+        accumulate_half<0, (kActiveM < 4 ? kActiveM : 4)>(accumulators, a_fragments, b_packets[Current], 1, valid_rows);
         wait_lds();
-        accumulate_half<4, 8>(accumulators, a_fragments, b_packets[Current], 1, valid_rows);
+        accumulate_half<4, kActiveM>(accumulators, a_fragments, b_packets[Current], 1, valid_rows);
         wait_global();
         block_barrier();
     };
@@ -349,8 +335,41 @@ void w8a8_fp8_masked_cooperative_bm128_persistent(Params params) {
                     params.output[offset] = 0;
                 }
             } else {
-                consumer_body(params, shared, expert, row_base, col_base,
-                              valid_m, wave_id, lane_id);
+                // Dispatch once per tile, keeping M16 bounds out of the K loop.
+                switch ((min(kBlockM, valid_m - row_base) + 15) / 16) {
+                case 1:
+                    consumer_body<1>(params, shared, expert, row_base, col_base, valid_m, wave_id,
+                                     lane_id);
+                    break;
+                case 2:
+                    consumer_body<2>(params, shared, expert, row_base, col_base, valid_m, wave_id,
+                                     lane_id);
+                    break;
+                case 3:
+                    consumer_body<3>(params, shared, expert, row_base, col_base, valid_m, wave_id,
+                                     lane_id);
+                    break;
+                case 4:
+                    consumer_body<4>(params, shared, expert, row_base, col_base, valid_m, wave_id,
+                                     lane_id);
+                    break;
+                case 5:
+                    consumer_body<5>(params, shared, expert, row_base, col_base, valid_m, wave_id,
+                                     lane_id);
+                    break;
+                case 6:
+                    consumer_body<6>(params, shared, expert, row_base, col_base, valid_m, wave_id,
+                                     lane_id);
+                    break;
+                case 7:
+                    consumer_body<7>(params, shared, expert, row_base, col_base, valid_m, wave_id,
+                                     lane_id);
+                    break;
+                case 8:
+                    consumer_body<8>(params, shared, expert, row_base, col_base, valid_m, wave_id,
+                                     lane_id);
+                    break;
+                }
             }
             if (params.enable_overlap) {
                 // 先以 vmcnt(0) 排空本线程全部 C 写回，再过 barrier,
