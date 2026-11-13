@@ -1,0 +1,14 @@
+DEVICE _CudaDeviceProperties(name='BW1100', major=9, minor=3, gcnArchName='gfx938:sramecc+:xnack-', total_memory=147440MB, multi_processor_count=64, uuid=30303034-3563-3735-3337-646533306137, pci_bus_id=5, pci_device_id=0, pci_domain_id=0, L2_cache_size=8MB) EXTENSION /tmp/tune93864_run/build/int8_tune_current.so
+ALL MASKS PASS K 1024 mode 1000
+ALL MASKS PASS K 1024 mode 1001
+ALL MASKS PASS K 1024 mode 1002
+ALL MASKS PASS K 2048 mode 1000
+ALL MASKS PASS K 2048 mode 1001
+ALL MASKS PASS K 2048 mode 1002
+ALL MASKS PASS K 4096 mode 1000
+ALL MASKS PASS K 4096 mode 1001
+ALL MASKS PASS K 4096 mode 1002
+ALL MASKS PASS K 6144 mode 1000
+ALL MASKS PASS K 6144 mode 1001
+ALL MASKS PASS K 6144 mode 1002
+ALL CORRECTNESS PASS

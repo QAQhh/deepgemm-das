@@ -1,0 +1,8 @@
+DEVICE _CudaDeviceProperties(name='BW200, UBB BW1000', major=9, minor=3, gcnArchName='gfx936:sramecc+:xnack-', total_memory=65520MB, multi_processor_count=80, uuid=30303135-3961-6466-6666-383234303831, pci_bus_id=232, pci_device_id=0, pci_domain_id=0, L2_cache_size=8MB) EXTENSION /home/fuzheng/workplace/benchmarks/tune_int8_20261113/gfx936/build/int8_tune_current.so
+BM256 mask 17 mismatches 0
+BM256 mask 64 mismatches 0
+BM256 mask 128 mismatches 0
+BM256 mask 129 mismatches 576
+BM256 mask 256 mismatches 2040
+BM256 mask 257 mismatches 4713
+BM256 mask 512 mismatches 6614

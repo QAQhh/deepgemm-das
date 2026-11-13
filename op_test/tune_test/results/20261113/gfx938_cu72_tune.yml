@@ -1,0 +1,24 @@
+{
+  "modes": [
+    1000,
+    1001,
+    1002
+  ],
+  "persistent_modes": [],
+  "mode_default_mult": {},
+  "cases": "/home/fuzheng/workplace/benchmarks/tune_int8_20261113/gfx938_cu72/masked_cases.yml",
+  "gpu": 2,
+  "m": 2048,
+  "warmup": 8,
+  "iters": 40,
+  "repeats": 3,
+  "shuffle_unique": 0,
+  "out": "/home/fuzheng/workplace/benchmarks/tune_int8_20261113/gfx938_cu72/sweep.csv",
+  "resume": false,
+  "emit_config": true,
+  "emit_only": false,
+  "aggregate_only": false,
+  "arch": "gfx938",
+  "layout": "hipc_pair32",
+  "config_root": "/home/fuzheng/workplace/benchmarks/tune_int8_20261113/gfx938_cu72/configs"
+}

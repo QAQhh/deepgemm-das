@@ -1,0 +1,96 @@
+{
+  "gfx936": {
+    "device": {
+      "arch": "gfx936:sramecc+:xnack-",
+      "cus": 80,
+      "torch": "2.9.0",
+      "extension": "/home/fuzheng/workplace/benchmarks/tune_int8_20261113/gfx936/build/int8_tune_current.so"
+    },
+    "validation": {
+      "arch": "gfx936",
+      "num_cus": 0,
+      "cases": 714,
+      "rows": 4284,
+      "modes": [
+        1000,
+        1001
+      ],
+      "repeats": 3,
+      "wins": {
+        "1001": 664,
+        "1000": 50
+      },
+      "json_files": 49
+    },
+    "source_hashes": {
+      "bm64_bn256_bk128.inc.cuh": "c3119d422e9f8d0132fe7befd2fbf5f8d5983d71f7607485b489a7f6d5ca9323",
+      "bm128_bn256_bk128.inc.cuh": "33ea30e8697cd1160ba839db6a20d2e85e10b924a8b6f0fc9c5141993bf27031",
+      "bm256_bn256_bk128.inc.cuh": "bfcedf35e0752ad63371a71f46243e1b10cc48d0eeef56c6fe77c9e56f67cb42"
+    }
+  },
+  "gfx938_cu64": {
+    "device": {
+      "arch": "gfx938:sramecc+:xnack-",
+      "cus": 64,
+      "torch": "2.11.0",
+      "extension": "/tmp/tune93864_run/build/int8_tune_current.so"
+    },
+    "validation": {
+      "arch": "gfx938",
+      "num_cus": 64,
+      "cases": 714,
+      "rows": 6426,
+      "modes": [
+        1000,
+        1001,
+        1002
+      ],
+      "repeats": 3,
+      "wins": {
+        "1001": 687,
+        "1000": 26,
+        "1002": 1
+      },
+      "json_files": 49
+    },
+    "source_hashes": {
+      "bm64_bn256_bk128.inc.cuh": "c3119d422e9f8d0132fe7befd2fbf5f8d5983d71f7607485b489a7f6d5ca9323",
+      "bm128_bn256_bk128.inc.cuh": "33ea30e8697cd1160ba839db6a20d2e85e10b924a8b6f0fc9c5141993bf27031",
+      "bm256_bn256_bk128.inc.cuh": "bfcedf35e0752ad63371a71f46243e1b10cc48d0eeef56c6fe77c9e56f67cb42"
+    }
+  },
+  "source_commit": "791bbe35757acebea1bb5bc6d6f1fb8875078550",
+  "tuner_sha256": "b06a56097ef1c8c4ea2c3a535af8b086e864087415dc15e0645ff7811e521fa6",
+  "cases_sha256": "b34e50f426ae468554913fe42270105fa46db8f708b46692daf8ade2e32c265b",
+  "gfx938_cu72": {
+    "device": {
+      "arch": "gfx938:sramecc+:xnack-",
+      "cus": 72,
+      "torch": "2.11.0",
+      "extension": "/home/fuzheng/workplace/benchmarks/tune_int8_20261113/gfx938_cu72/build/int8_tune_current.so"
+    },
+    "validation": {
+      "arch": "gfx938",
+      "num_cus": 72,
+      "cases": 714,
+      "rows": 6426,
+      "modes": [
+        1000,
+        1001,
+        1002
+      ],
+      "repeats": 3,
+      "wins": {
+        "1001": 660,
+        "1000": 50,
+        "1002": 4
+      },
+      "json_files": 49
+    },
+    "source_hashes": {
+      "bm64_bn256_bk128.inc.cuh": "c3119d422e9f8d0132fe7befd2fbf5f8d5983d71f7607485b489a7f6d5ca9323",
+      "bm128_bn256_bk128.inc.cuh": "33ea30e8697cd1160ba839db6a20d2e85e10b924a8b6f0fc9c5141993bf27031",
+      "bm256_bn256_bk128.inc.cuh": "bfcedf35e0752ad63371a71f46243e1b10cc48d0eeef56c6fe77c9e56f67cb42"
+    }
+  }
+}
