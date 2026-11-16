@@ -2,6 +2,7 @@
 
 #include "bm64_bn256_bk128.inc.cuh"
 #include "bm128_bn256_bk128.inc.cuh"
+#include "bm128_bn256_bk128_stable.inc.cuh"
 #include "bm256_bn256_bk128.inc.cuh"
 
 namespace gfx936_gfx938_shared::m_grouped_int8_gemm_nt_masked_pair32 {
@@ -22,6 +23,11 @@ torch::Tensor m_grouped_int8_gemm_nt_masked_pair32(torch::Tensor input,
         input, b_qweight, a_scale, b_scale, masked_m, output);
     return output;
   } 
+  else if (mode == 1003) {
+    m_grouped_int8_gemm_nt_masked_pair32_bm128_bn256_bk128_stable::launch(
+        input, b_qweight, a_scale, b_scale, masked_m, output);
+    return output;
+  }
   else if (mode == 1002) {
     m_grouped_int8_gemm_nt_masked_pair32_bm256_bn256_bk128::launch(
         input, b_qweight, a_scale, b_scale, masked_m, output);
