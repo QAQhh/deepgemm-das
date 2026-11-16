@@ -20,6 +20,22 @@
 
 namespace deep_gemm::mega::hcu {
 
+// W16 register-pressure relief for the HT tiles of the 1024-thread launch
+// (W16 L1 1024/16w and both W16 L2 layouts), whose k-loop live set otherwise
+// exactly exhausts the 192-VGPR budget.  Callers pass kRegOptArg only from
+// kernels with kNumTotalWarps >= 16, so 768-thread layouts (V4.1 W12-P /
+// L2-W12X, 256 VGPR) keep their historical register layout untouched.
+//   bit 0 = 3 A-frag rotation slots instead of 4 (saves 8 dword)
+//   bit 1 = 4 fused-epilogue row rounds instead of 2 (needs a kernel without
+//           mirror warps, i.e. the 16-warp W16 layout)
+// Both are on by default; set DG_MEGA_W16_REGOPT=0 (or another bit mask) at
+// build time to A/B against the historical layout.
+#if defined(DG_MEGA_W16_REGOPT)
+constexpr int kRegOptMask = DG_MEGA_W16_REGOPT;
+#else
+constexpr int kRegOptMask = 3;
+#endif
+
 // Vector types
 template <typename scalar_t, size_t len>
 using vec = __attribute__((__vector_size__(len * sizeof(scalar_t)))) scalar_t;
@@ -779,7 +795,8 @@ template <int32_t N, int K,
           int BLOCK_M = 128, int BLOCK_N = 256, int BLOCK_K = 64,
           int NUM_WARPS = 8, bool kIsInt8 = false,
           bool kAllWaveBarrier = false, int kAStagesArg = 3,
-          int kGroupSizeArg = 0, bool kAbsNColBaseArg = false>
+          int kGroupSizeArg = 0, bool kAbsNColBaseArg = false,
+          bool kRegOptArg = false>
 __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -831,6 +848,13 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     constexpr int kNFragMax = kNonUniformFrags ? (kBaseFrags + 1) : kNFragments;
     constexpr int kAStageBytes = BLOCK_M * BLOCK_K;
     constexpr int kAStages = kAStagesArg;
+    // A 4-N-fragment tile keeps acc[8][4] = 128 dword live; under the
+    // 1024-thread launch (192 VGPR cap) that exhausts the budget.  Three
+    // rotation slots still give one full iteration of prefetch margin
+    // ((m+2)%3 != m%3) and free 8 dword of live VGPR.
+    constexpr bool kRegOptTile = kRegOptArg && (kNFragMax >= 4);
+    constexpr int kASlots = (kRegOptTile && (kRegOptMask & 1)) ? 3 : 4;
+    static_assert(kASlots >= 3, "prefetch distance 2 needs >= 3 A-frag slots");
     constexpr int kALdsTotalBytes = kAStages * kAStageBytes;
     constexpr int kALdsTileBytes = kMmacRows * BLOCK_K;
     constexpr int kALdsRowPairStride = 128;
@@ -1075,17 +1099,17 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         do {                                                                   \
             const int a_stage_base_c =                                         \
                 a_lds_base_addr + (((KT) % kAStages) * kAStageBytes);          \
-            AOperandHT a_regs[4];                                              \
+            AOperandHT a_regs[kASlots];                                              \
             DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 0, a_regs[0]);           \
             DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 1, a_regs[1]);           \
             wait_lgkmcnt_one_ht();                                             \
             wait_vmcnt7_zero_ht();                                             \
             _Pragma("unroll")                                                  \
             for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {              \
-                const int compute_slot = m_loop & 3;                           \
+                const int compute_slot = m_loop % kASlots;                           \
                 if (m_loop + 2 < kMSubtiles) {                                 \
                     DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, m_loop + 2,      \
-                                              a_regs[(m_loop + 2) & 3]);       \
+                                              a_regs[(m_loop + 2) % kASlots]);       \
                 }                                                              \
                 _Pragma("unroll")                                              \
                 for (int n_frag = 0; n_frag < kNFragMax; ++n_frag) {           \
@@ -1224,7 +1248,12 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // cuts that to 16 VGPR -- the headroom that removes the last VGPR spills
     // of the 12-wave instantiation -- at the cost of 2 extra row-amax
     // barriers per tile.
-    constexpr int kEpilogueMRounds = (kMSubtiles > 4) ? 2 : 1;
+    // Four row rounds are only safe when the kernel has no mirror warps:
+    // mega_moe_kernel_unified.cuh counts exactly two row-amax barriers per
+    // L1 call in its mirror loop.  8-math-warp layouts (BN512 and the L1
+    // tail) keep two rounds even when bit 1 is set.
+    constexpr int kEpilogueMRounds = (kMSubtiles <= 4) ? 1
+        : ((kRegOptArg && (kRegOptMask & 2)) ? 4 : 2);
     // Process the epilogue in two row-half rounds when the tile
     // has many M-subtiles: each round keeps only
     // kMHalf*kNFragments packed BF16 silu values live
@@ -2263,7 +2292,8 @@ __device__ void gemm_ht_tile_bm64_bk128_silu_quant(
 template <int32_t N, int K, int32_t GROUP_SIZE,
           int BLOCK_M = 128, int BLOCK_N = 256, int BLOCK_K = 64,
           int NUM_WARPS = 8, bool kIsInt8 = false,
-          bool kAllWaveBarrier = false, int kAStagesArg = 3>
+          bool kAllWaveBarrier = false, int kAStagesArg = 3,
+          bool kRegOptArg = false>
 __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -2296,6 +2326,13 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     constexpr int kNFragments = BLOCK_N / (NUM_WARPS * kMmacCols);  // 2 or 4
     constexpr int kAStageBytes = BLOCK_M * BLOCK_K;
     constexpr int kAStages = kAStagesArg;
+    // A 4-N-fragment tile keeps acc[8][4] = 128 dword live; under the
+    // 1024-thread launch (192 VGPR cap) that exhausts the budget.  Three
+    // rotation slots still give one full iteration of prefetch margin
+    // ((m+2)%3 != m%3) and free 8 dword of live VGPR.
+    constexpr bool kRegOptTile = kRegOptArg && (kNFragments >= 4);
+    constexpr int kASlots = (kRegOptTile && (kRegOptMask & 1)) ? 3 : 4;
+    static_assert(kASlots >= 3, "prefetch distance 2 needs >= 3 A-frag slots");
     constexpr int kALdsTotalBytes = kAStages * kAStageBytes;
     constexpr int kALdsTileBytes = kMmacRows * BLOCK_K;
     constexpr int kALdsRowPairStride = 128;
@@ -2503,17 +2540,17 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         do {                                                                   \
             const int a_stage_base_c =                                         \
                 a_lds_base_addr + (((KT) % kAStages) * kAStageBytes);          \
-            AOperandHT a_regs[4];                                              \
+            AOperandHT a_regs[kASlots];                                              \
             DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 0, a_regs[0]);           \
             DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 1, a_regs[1]);           \
             wait_lgkmcnt_one_ht();                                             \
             wait_vmcnt7_zero_ht();                                             \
             _Pragma("unroll")                                                  \
             for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {              \
-                const int compute_slot = m_loop & 3;                           \
+                const int compute_slot = m_loop % kASlots;                           \
                 if (m_loop + 2 < kMSubtiles) {                                 \
                     DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, m_loop + 2,      \
-                                              a_regs[(m_loop + 2) & 3]);       \
+                                              a_regs[(m_loop + 2) % kASlots]);       \
                 }                                                              \
                 if (GW_BOUNDARY) {                                             \
                     RESCALE_GW_M(m_loop, gw_rg[m_loop]);                       \
