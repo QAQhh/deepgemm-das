@@ -431,12 +431,17 @@ void mega_moe_fp8_kernel_unified(
     }
     // Scatter address fast path: precompute per-rank peer_base deltas into LDS
     // so the per-16B-row scatter needs one ds_read instead of two uncached IPC
-    // dereferences.  Initialized BEFORE the existing barrier below, which then
-    // makes both the sym buffer and the deltas visible with ONE syncthreads.
-    // (Read peer pointers from the IPC header directly; sym.peer_buffer_ptrs
-    //  is a shared write by thread 0 not yet visible to other threads here.)
-    // dst_rank is per-lane => LDS gather, not the wave-uniform readlane trick.
-    __shared__ __align__(8) int64_t smem_peer_delta[kNumRanks > 0 ? kNumRanks : 1];
+    // dereferences.  The runtime-fallback <0,0> instantiation (used when e.g.
+    // EPLB-redundant num_experts/rank does not match any compiled e48/e16 row)
+    // has no compile-time kNumRanks, so size its table by the global
+    // MEGA_MAX_RANKS (covers every runtime nr <= kMaxRanks) instead
+    // of a 1-slot array -- otherwise a runtime dst_rank overflows LDS and reads
+    // a garbage delta, producing an invalid remote address / VMFault.
+    // Initialized BEFORE the barrier below so sym + deltas become visible with
+    // ONE syncthreads.  dst_rank is per-lane => LDS gather, not readlane.
+    constexpr uint32_t kPeerDeltaSlots =
+        kNumRanks > 0 ? kNumRanks : MEGA_MAX_RANKS;
+    __shared__ __align__(8) int64_t smem_peer_delta[kPeerDeltaSlots];
     if (thread_idx < static_cast<uint32_t>(nr)) {
         const auto* peer_ptrs = get_peer_buffer_ptrs(sym_buffer);
         smem_peer_delta[thread_idx] =
