@@ -1417,7 +1417,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             #pragma unroll
             for (int i = 0; i < kMmacVgprs; ++i) {
                 const float s = static_cast<float>(svb[i]);
-                q[i] = fminf(fmaxf(s * inv_scale, -qmax), qmax);
+                q[i] = quant_clamp<kIsInt8>(s * inv_scale, qmax);
             }
             uint32_t p = 0;
             if constexpr (kIsInt8) {
@@ -2253,7 +2253,7 @@ __device__ void gemm_ht_tile_bm64_bk128_silu_quant(
             #pragma unroll
             for (int i = 0; i < kMmacVgprs; ++i) {
                 const float s = static_cast<float>(svb[i]);
-                q[i] = fminf(fmaxf(s * inv_scale, -qmax), qmax);
+                q[i] = quant_clamp<kIsInt8>(s * inv_scale, qmax);
             }
             uint32_t p = 0;
             if constexpr (kIsInt8) {
@@ -3081,7 +3081,7 @@ __device__ void gemm_ht_tile_bm256_bk64_silu_quant(
             #pragma unroll
             for (int i = 0; i < kMmacVgprs; ++i) {
                 const float s = static_cast<float>(svb[i]);
-                q[i] = fminf(fmaxf(s * inv_scale, -qmax), qmax);
+                q[i] = quant_clamp<kIsInt8>(s * inv_scale, qmax);
             }
             uint32_t p = 0;
             if constexpr (kIsInt8) {

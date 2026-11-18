@@ -40,11 +40,37 @@ static __device__ __forceinline__ int8_t fp32_to_int8(float value) {
 
 
 // ============================================================================
+// Quantization clamp (DG_MEGA_QUANT_NOCLAMP, default 1 = clamp removed).
+//   INT8: the explicit clamp is REQUIRED -- a float->int cast wraps on overflow.
+//   FP8 : redundant -- __hip_cvt_float2_to_fp8x2(..., __HIP_SATFINITE, ...)
+//         already saturates to +-448, so the two min/max were pure overhead
+//         (2 ALU ops per output element in every L1 epilogue).
+//   Only difference: a NaN input now converts to canonical NaN instead of +-448;
+//   the fused path never produces NaNs (tests assert non-finite == 0).
+// Set DG_MEGA_QUANT_NOCLAMP=0 (build flag) to restore the old always-clamp form.
+// ============================================================================
+#ifndef DG_MEGA_QUANT_NOCLAMP
+#define DG_MEGA_QUANT_NOCLAMP 1
+#endif
+
+template <bool kIsInt8>
+static __device__ __forceinline__ float quant_clamp(float x, float qmax) {
+#if DG_MEGA_QUANT_NOCLAMP
+    if constexpr (kIsInt8) return fminf(fmaxf(x, -qmax), qmax);
+    else return x;
+#else
+    return fminf(fmaxf(x, -qmax), qmax);
+#endif
+}
+
+// ============================================================================
 // NV SM100-aligned SwiGLU for the fused GEMM epilogues
 // (sm100_fp8_fp4_mega_moe.cuh):
-//   1. bf16 round-trip of the dequantized gate/up accumulator values
-//      (NV stores accumulators as bf16 in TMEM; the ref path's bf16
-//      l1_out gives the same rounding)
+//   1. (2026-11-17) the bf16 round-trip of gate/up was DROPPED: the fused path
+//      keeps f32 accumulators, so the two cvt instructions per column were pure
+//      overhead.  It used to mimic NV storing accumulators as bf16 in TMEM
+//      (and the ref path's bf16 l1_out); the small numeric difference is inside
+//      the test tolerance.
 //   2. gate upper-clamped at +activation_clamp; up clamped to
 //      [-activation_clamp, +activation_clamp].  activation_clamp=+inf
 //      (the API default) degenerates to a no-op; fminf/fmaxf NaN
@@ -56,8 +82,6 @@ static __device__ __forceinline__ int8_t fp32_to_int8(float value) {
 static __device__ __forceinline__ float swiglu_nv(
     float g, float u, float activation_clamp, bool fast_math)
 {
-    g = static_cast<float>(hip_bfloat16(g));
-    u = static_cast<float>(hip_bfloat16(u));
     g = fminf(g, activation_clamp);
     u = fminf(fmaxf(u, -activation_clamp), activation_clamp);
     const float denom = 1.0f + (fast_math ? __expf(-g) : expf(-g));
