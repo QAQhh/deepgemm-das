@@ -665,3 +665,97 @@ def page_mqa_logits_sparse_mask_grouped_int8(
 此接口的 KV 容器 dtype 为 uint8，其中前 64×128 bytes 按有符号 INT8 解释；Q 不接受 INT8。
 
 单测：`python3 op_test/test_paged_mqa_logits.py`，直接输出正确性、Graph 和计时结果。
+
+### 非分页 Attention 接口（gfx936/gfx938）
+
+#### `mqa_logits`
+
+来源：`op_test/test_mqa_logits.py`
+
+实现迁自 LightOp 的非分页 `mqa_logits` beta 版本。Q/K 使用连续存储，支持完整输出和按窗口压缩输出。计算各 head 的 QK 点积，经 ReLU 后按 Weights 加权求和；不包含 softmax 或 value 聚合。
+
+```python
+def mqa_logits(
+    Q: torch.Tensor,                   # [M, H, 128]
+    K: torch.Tensor,                   # [N, 128]
+    Weights: torch.Tensor,             # [M, H] float32
+    ks: torch.Tensor,                  # [M] int32，每行窗口起点
+    ke: torch.Tensor,                  # [M] int32，每行窗口终点，不含该位置
+    kv_scale: Optional[torch.Tensor] = None,
+    clean_logit: bool = True,
+    D_out: Optional[torch.Tensor] = None,
+    *,
+    max_seqlen_k: Optional[int] = None,
+) -> torch.Tensor:
+```
+
+参数：
+
+- `M` 为 query 数，`N` 为 KV token 数，均可为零；`H` 为 head 数，支持 `1/2/4/8/16/32/64/128`，head 维度固定为 `128`。
+- `Q`、`K` 的 dtype 必须相同，且按上述形状连续存储。`Weights` 为 FP32 `[M, H]`，列连续，允许行间 padding。
+- `ks`、`ke` 为连续 INT32 向量，各至少包含 `M` 个元素，表示每行的半开窗口 `[ks[m], ke[m])`。
+  起点和终点分别在设备端裁剪到 `[0, N]`；裁剪后终点不大于起点时，该行窗口为空。
+- `kv_scale` 为按 KV token 排列的 FP32 scale，传入时须连续且至少包含 `N` 个元素。各 dtype 的要求见下表。
+  量化 Q 的 scale 须由调用方提前乘入 `Weights`，接口不单独接收 Q scale。
+- `clean_logit=True` 时，完整输出中窗口外的位置填为 `-inf`；`False` 时只保证窗口内结果有效，窗口外不保证初始化或保留原值。
+- `D_out` 为可选的 FP32 输出缓冲区，仅用于完整输出。须为二维，大小至少覆盖 `[M, N]`，列步长为 `1`、行步长不小于 `N`，输出使用的区域不能与任何输入重叠。
+  传入更大的缓冲区时返回其前 `[M, N]` 区域的视图；未传入时由算子分配输出。
+- `max_seqlen_k=None` 使用完整输出；传入正整数 `W` 时使用压缩输出，范围为 `[1, 2**31-1]`，不接受布尔值。压缩模式的约束见下文。
+
+支持组合：
+
+| Q / K dtype | GPU 架构 | kv_scale |
+| --- | --- | --- |
+| BF16 / BF16 | gfx936、gfx938 | 必须为 `None` |
+| INT8 / INT8 | gfx936、gfx938 | 必须传入每个 KV token 的 FP32 scale |
+| FP8 E4M3FN / FP8 E4M3FN | gfx938 | 可选；未传入时按 `1` 处理 |
+
+所有输入及 `D_out` 须位于同一 GPU。BF16 的 Q/K 地址须 16 字节对齐，INT8/FP8 的 Q/K 地址须 4 字节对齐；其余张量地址须 4 字节对齐。
+接口使用当前 PyTorch stream 异步执行，支持 Graph 捕获和回放；回放时读取设备上当前的 `ks`、`ke`。
+
+返回 FP32 `[M, N]`，每列对应原始 KV 序列中的同一位置。
+
+计算语义（Q/K 使用实际存储值；`scale[n]` 为 `kv_scale[n]`，未传入时为 `1`）：
+
+```text
+s[m] = min(max(ks[m], 0), N)
+e[m] = min(max(ke[m], 0), N)
+logits[m, n] = sum_h(Weights[m, h] * max(dot(Q[m, h, :], K[n, :]), 0)) * scale[n]
+有效位置：s[m] <= n < e[m]
+其余位置：-inf（clean_logit=True）
+```
+
+调用示例：
+
+```python
+# BF16 时 kv_scale=None；INT8/FP8 按上表传入 scale。
+logits = deepgemm.mqa_logits(
+    Q, K, Weights, ks, ke,
+    kv_scale=kv_scale, clean_logit=True,
+)
+
+# 复用调用方分配的完整输出缓冲区。
+logits = deepgemm.mqa_logits(
+    Q, K, Weights, ks, ke,
+    kv_scale=kv_scale, clean_logit=True, D_out=out,
+)
+```
+
+压缩输出（`max_seqlen_k=W`）：
+
+- 返回 FP32 `[M, W]`，行步长为 `ceil(W/256)*256` 个元素，因此返回值可能不连续。
+- 令 `L[m]=max(e[m]-s[m], 0)`，第 `m` 行的第 `j` 列对应原始 KV 位置 `s[m]+j`；仅 `0 <= j < L[m]` 的前缀有效。
+- 调用方必须保证 `W >= L[m]` 对所有行成立。接口不会在主机端读取窗口来检查容量，Graph 回放时也须满足该约束。
+- 输出由算子分配，不接受 `D_out`；`clean_logit` 在此模式下不起作用。有效前缀后的区域不保证初始化，不能作为有效 logits 使用。
+- 完整输出和压缩输出使用各自的内核选择器。FP8 的 grouped M16 仅用于完整输出，压缩输出使用普通 M16、M64 或 QH 内核。
+
+```python
+# W 由调用方提供，须覆盖所有行裁剪后的窗口长度。
+logits_compact = deepgemm.mqa_logits(
+    Q, K, Weights, ks, ke,
+    kv_scale=kv_scale, max_seqlen_k=W,
+)
+```
+
+单测：`python3 -m pytest -q op_test/test_mqa_logits.py`。
+正确性与测速：`python3 op_test/test_mqa_logits.py`，直接输出逐用例的正确性及计时结果；更多选项见 `--help`。

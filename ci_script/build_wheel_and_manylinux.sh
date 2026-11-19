@@ -40,6 +40,7 @@ echo "Dependency constraints: $(tr '\n' ' ' < "${PIP_CONSTRAINT}")"
 
 "${PYTHON}" -m pip install "numpy${NUMPY_VERSION:+==${NUMPY_VERSION}}" --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple/
 yum install -y epel-release || true
+yum --enablerepo=powertools install -y gflags-devel
 
 "${PYTHON}" -m pip install openpyxl -i https://pypi.tuna.tsinghua.edu.cn/simple
 "${PYTHON}" -m pip install pandas -i https://pypi.tuna.tsinghua.edu.cn/simple
@@ -48,7 +49,7 @@ yum install -y epel-release || true
 "${PYTHON}" -m pip install scipy -i  https://pypi.tuna.tsinghua.edu.cn/simple
 "${PYTHON}" -m pip install pytest -i  https://pypi.tuna.tsinghua.edu.cn/simple
 "${PYTHON}" -m pip install pybind11 -i  https://pypi.tuna.tsinghua.edu.cn/simple
-"${PYTHON}" -m pip install cmake==3.29.0 -i https://pypi.tuna.tsinghua.edu.cn/simple
+"${PYTHON}" -m pip install cmake -i https://pypi.tuna.tsinghua.edu.cn/simple
 "${PYTHON}" -m pip install ninja==1.11.1 -i https://pypi.tuna.tsinghua.edu.cn/simple
 "${PYTHON}" -m pip install auditwheel patchelf -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
 "${PYTHON}" -m pip install setuptools==79.0.1 -i https://pypi.tuna.tsinghua.edu.cn/simple --force-reinstall
