@@ -179,6 +179,28 @@ def pack_fp8_weight_pair32(weight_enk: torch.Tensor) -> torch.Tensor:
     return packed
 
 
+
+def pack_fp8_weight_pair32_v2(weight_enk: torch.Tensor) -> torch.Tensor:
+    """Pack [E, N, K] weights for the gfx938 FP8 pair32 v2 kernels."""
+    weight = _check_pair32_weight(weight_enk)
+    experts, n, k = weight.shape
+    stride_n, stride_k = weight.stride()[1:]
+    packed = torch.empty(
+        (experts, k // 64, n // 32, 2, 4, 16, 16),
+        device=weight.device,
+        dtype=weight.dtype,
+    )
+    for expert in range(experts):
+        source_view = torch.as_strided(
+            weight[expert],
+            size=(n // 32, 2, 4, 4, k // 64, 2, 4, 8),
+            stride=(32 * stride_n, stride_n, 8 * stride_n, 2 * stride_n,
+                    64 * stride_k, 32 * stride_k, 8 * stride_k, stride_k),
+        )
+        packed_view = source_view.permute(4, 0, 1, 6, 3, 2, 5, 7)
+        packed[expert].copy_(packed_view.contiguous().view_as(packed[expert]))
+    return packed
+
 def _is_fp8_low_latency_arch(arch: str) -> bool:
     return arch == "gfx938" or arch == "gfx92a"
 
@@ -536,8 +558,9 @@ def marlin_fp8_masked_weight(
     *,
     arch: Optional[str] = None,
 ) -> torch.Tensor:
+    if _resolve_arch(arch) == "gfx938":
+        return pack_fp8_weight_pair32_v2(weight)
     return pack_fp8_weight_pair32(weight)
-    raise RuntimeError(f"marlin_fp8_masked_weight does not support GPU arch {arch}; expected gfx92a/gfx938")
 
 
 def marlin_fp8_contiguous_weight(
@@ -545,14 +568,10 @@ def marlin_fp8_contiguous_weight(
     *,
     arch: Optional[str] = None,
 ) -> torch.Tensor:
-    arch = _resolve_arch(arch)
+    if _resolve_arch(arch) == "gfx938":
+        return pack_fp8_weight_pair32_v2(weight)
     return pack_fp8_weight_pair32(weight)
-    # if _is_fp8_low_latency_arch(arch):
-    if arch == "gfx938":
-        return pack_fp8_weight_pair32(weight)
-    if arch == "gfx92a":
-       return pack_int8_weight_enk_to_w6_low_latency_gfx92a(weight)
-    raise RuntimeError(f"marlin_fp8_contiguous_weight does not support GPU arch {arch}; expected gfx92a/gfx938/gfx946")
+
 
 pack_w8a8_gfx936_weight_to_w6 = pack_i8_weight_gfx936_w6
 pack_int8_weight_enk_to_w6_gfx936_pack_permute = pack_i8_weight_gfx936_w6
