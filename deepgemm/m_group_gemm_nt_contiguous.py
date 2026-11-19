@@ -8,14 +8,10 @@ from .group_gemm_weight_pack import (
     _get_current_gfx_arch,
     _resolve_shuffle_unique,
 )
+from .configs.w8a8_contiguous import select_w8a8_contiguous_mode
 from .configs.contiguous import (
-    DEFAULT_FP8_CONTIG_CONFIG,
     DEFAULT_W4A8_CONTIG_CONFIG,
-    get_m_grouped_fp8_contiguous_config,
     resolve_contiguous_hipc_config,
-    resolve_fp8_contiguous_block_m,
-    resolve_fp8_contiguous_n_loop_num,
-    select_fp8_contig_hipc_config,
 )
 
 
@@ -228,7 +224,8 @@ def m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2(
 ) -> torch.Tensor:
     """Run a persistent gfx938 pair32_v2 FP8 kernel.
 
-    MODE 1000: BM256/BN256 (default); 1001: BM128/BN256;
+    With no explicit MODE, select from JSON tables using total M.
+    MODE 1000: BM256/BN256; 1001: BM128/BN256;
     1002: BM128/BN384. Expert segments must align to the selected BM.
     """
     input, a_scale = a
@@ -237,7 +234,10 @@ def m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2(
     if config is not None and 'MODE' in config:
         mode = config['MODE']
     else:
-        mode = 1000
+        mode = select_w8a8_contiguous_mode(
+            input.size(0), output.size(1), input.size(1),
+            experts=b_qweight.size(0), device=input.device,
+        )
 
     op.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2(
         input,

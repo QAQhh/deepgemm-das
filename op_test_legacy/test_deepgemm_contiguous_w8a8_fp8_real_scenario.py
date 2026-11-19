@@ -4,7 +4,6 @@ import torch
 import triton
 
 from deepgemm import m_grouped_fp8_gemm_nt_contiguous, op
-from deepgemm.configs.w8a8_fp8_contiguous import select_fp8_contig_hipc_config
 from deepgemm.m_group_gemm import pack_int8_weight_enk_to_w6_low_latency
 from deepgemm_marlin_quant import weight8bit_nt_kpack2_marlin
 
@@ -112,11 +111,6 @@ def test_m_grouped_gemm_contiguous(warmup_iters=10, acc_check=True) -> None:
                 print("m:{} n:{} k:{} (fp8)".format(m, n, k))
                 b_f8, b_scale = b
                 b_packed = [pack_int8_weight_enk_to_w6_low_latency(b_f8), b_scale]
-                block_m, block_n, n_loop_num = select_fp8_contig_hipc_config(m)
-                print(
-                    f"selected HIP config: BLOCK_M={block_m} BLOCK_N={block_n} "
-                    f"N_LOOP_NUM={n_loop_num}"
-                )
 
                 m_grouped_fp8_gemm_nt_contiguous(a, b_packed, d, m_indices)
                 torch.cuda.synchronize()

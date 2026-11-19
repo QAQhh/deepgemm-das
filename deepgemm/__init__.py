@@ -38,7 +38,6 @@ from .m_group_gemm_nt_contiguous import (
     m_grouped_fp8_gemm_nt_contiguous,
     m_grouped_wfp4a16_gemm_nt_contiguous,
     m_grouped_w4a8_gemm_nt_contiguous_hipc, 
-    get_m_grouped_fp8_contiguous_config
 ) 
       
 from .group_gemm_weight_pack import (
@@ -100,7 +99,6 @@ if os.environ.get("DEEPGEMM_BUILD_ONLY_W8A16") == "1" or not hasattr(op, "fp8_ei
         m_grouped_w8a8_gemm_nt_masked_gfx936,
     )
     from .m_group_gemm_nt_contiguous import (
-        get_m_grouped_fp8_contiguous_config,
         m_grouped_bf16_gemm_nt_contiguous,
         m_grouped_fp8_gemm_nt_contiguous,
         m_grouped_wfp4a16_gemm_nt_contiguous,
@@ -118,7 +116,6 @@ else:
         m_grouped_fp8_gemm_nt_contiguous,
         m_grouped_wfp4a16_gemm_nt_contiguous,
         m_grouped_w4a8_gemm_nt_contiguous_hipc,
-        get_m_grouped_fp8_contiguous_config,
     )
     from .moe_marlin_prefill import (
         assert_moe_prefill_down_fp8_shapes,
