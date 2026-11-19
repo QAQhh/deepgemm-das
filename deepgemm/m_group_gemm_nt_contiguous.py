@@ -203,6 +203,52 @@ def m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
     return output
 
 
+def m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
+    config: Optional[Dict[str, Any]] = None,
+) -> torch.Tensor:
+    input, a_scale = a
+    b_qweight, b_scale = b
+    op.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
+        input, b_qweight, output, a_scale.contiguous(), b_scale.contiguous(),
+        m_indices.contiguous(), 1000,
+    )
+    return output
+
+
+def m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    output: torch.Tensor,
+    m_indices: torch.Tensor,
+    config: Optional[Dict[str, Any]] = None,
+) -> torch.Tensor:
+    input, a_scale = a
+    b_qweight, b_scale = b
+
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
+    else:
+        mode = 1000
+
+    op.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2(
+        input,
+        b_qweight,
+        output,
+        a_scale.contiguous(),
+        b_scale.contiguous(),
+        m_indices.contiguous(),
+        mode
+    )
+    return output
+
+
+# Preserve the requested abbreviated spelling as an alias.
+m_grouped_fp8_gemm_nt_contigous_pair32_v2 = m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2
+
 def m_grouped_i8_gemm_nt_contiguous(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
@@ -333,58 +379,14 @@ def m_grouped_fp8_gemm_nt_contiguous(
     m_indices: torch.Tensor,
     config: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
-    input, a_scale = a
-    b_qweight, b_scale = b
+    if _get_current_gfx_arch() == "gfx938":
+        return m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2(
+            a, b, output, m_indices, config
+        )
 
-    op.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
-        input,
-        b_qweight,
-        output,
-        a_scale.contiguous(),
-        b_scale.contiguous(),
-        m_indices.contiguous(),
-        1000
+    return m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
+        a, b, output, m_indices, config
     )
-    return output
-
-    arch = _get_current_gfx_arch()
-    if arch == "gfx938":
-        op.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
-            input,
-            b_qweight,
-            output,
-            a_scale.contiguous(),
-            b_scale.contiguous(),
-            m_indices.contiguous(),
-            1000
-        )
-        return output
-
-    if arch == "gfx92a":
-        if config is None:
-            block_m, block_n, n_loop_num = select_fp8_contig_hipc_config(
-                int(input.size(0)),
-                size_n=int(output.size(-1)),
-                size_k=int(input.size(-1)),
-                num_groups=int(b_qweight.size(0)),
-            )
-        else:
-            block_m = int(config.get("BLOCK_M", config.get("MODE", 128)))
-            block_n = int(config.get("BLOCK_N", 256))
-            n_loop_num = int(config.get("N_LOOP_NUM", 4))
-        op.m_grouped_fp8_gemm_nt_contiguous(
-            input,
-            b_qweight,
-            output,
-            a_scale.contiguous(),
-            b_scale.contiguous(),
-            m_indices.contiguous(),
-            block_m,
-            block_n,
-            n_loop_num,
-        )
-        return output
-
 
 
 

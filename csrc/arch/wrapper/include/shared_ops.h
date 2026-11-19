@@ -191,6 +191,26 @@ torch::Tensor m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
     torch::Tensor m_indices,
     int64_t mode);
 
+std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_pair32_v2(
+    torch::Tensor input,
+    torch::Tensor b_qweight,
+    torch::Tensor a_scale,
+    torch::Tensor b_scale,
+    torch::Tensor masked_m,
+    torch::Tensor output,
+    bool enable_overlap,
+    const c10::optional<torch::Tensor>& signal,
+    int64_t mode);
+
+torch::Tensor m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2(
+    torch::Tensor input,
+    torch::Tensor b_qweight,
+    torch::Tensor output,
+    torch::Tensor a_scale,
+    torch::Tensor b_scale,
+    torch::Tensor m_indices,
+    int64_t mode);
+
 torch::Tensor m_grouped_int8_gemm_nt_masked_pair32(
     torch::Tensor input,
     torch::Tensor b_qweight,

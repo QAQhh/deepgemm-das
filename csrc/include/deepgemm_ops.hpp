@@ -295,6 +295,28 @@
         py::arg("b_scale"), \
         py::arg("m_indices"), \
         py::arg("mode")); \
+    m.def("m_grouped_fp8_gemm_nt_masked_pair32_v2", \
+        &deepgemm::dispatch::m_grouped_fp8_gemm_nt_masked_pair32_v2, \
+        "m_grouped_fp8_gemm_nt_masked_pair32_v2", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("masked_m"), \
+        py::arg("output"), \
+        py::arg("enable_overlap"), \
+        py::arg("signal"), \
+        py::arg("mode")); \
+    m.def("m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2", \
+        &deepgemm::dispatch::m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2, \
+        "m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("output"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("m_indices"), \
+        py::arg("mode")); \
     m.def("m_grouped_int8_gemm_nt_masked_pair32", \
         &deepgemm::dispatch::m_grouped_int8_gemm_nt_masked_pair32, \
         "m_grouped_int8_gemm_nt_masked_pair32", \

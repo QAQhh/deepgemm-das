@@ -261,6 +261,42 @@ def m_grouped_int8_gemm_nt_masked_pair32(
     
 
 
+def m_grouped_fp8_gemm_nt_masked_pair32_v2(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> torch.Tensor:
+
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+
+    expected_m_per_group = int(expected_m_per_group)
+    if config is not None and 'MODE' in config:
+        mode = config['MODE']
+    else:
+        mode = select_w8a8_masked_mode(
+            expected_m_per_group, d.shape[2], matrix_a.shape[2], matrix_a.shape[0], "hipc_pair32_v2"
+        )
+
+    return op.m_grouped_fp8_gemm_nt_masked_pair32_v2(
+        matrix_a,
+        matrix_b,
+        a_scale,
+        b_scale,
+        masked_m,
+        d,
+        enable_overlap,
+        signal,
+        mode
+    )
+
+
+
 def m_grouped_i8_gemm_nt_masked(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
@@ -335,13 +371,16 @@ def m_grouped_fp8_gemm_nt_masked(
     block_wise: bool = False,
     cu: Optional[int] = None,
 ) -> torch.Tensor:
-    from .m_group_gemm import m_grouped_w8a8_gemm_nt_masked_ll
-
-    return m_grouped_fp8_gemm_nt_masked_pair32(
-            a,b,d,masked_m,expected_m_per_group,
-            enable_overlap,signal,
-            config=config
+    if _get_current_gfx_arch() == "gfx938":
+        return m_grouped_fp8_gemm_nt_masked_pair32_v2(
+            a, b, d, masked_m, expected_m_per_group,
+            enable_overlap, signal, config=config,
         )
+    return m_grouped_fp8_gemm_nt_masked_pair32(
+        a, b, d, masked_m, expected_m_per_group,
+        enable_overlap, signal, config=config,
+    )
+
 
 
 def _i8_masked_layout_asm_impl(
