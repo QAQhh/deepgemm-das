@@ -562,6 +562,9 @@ static void fp8_mega_moe_launch(
     const size_t expert_count_bytes = static_cast<size_t>(num_experts) * sizeof(uint32_t);
     const size_t expert_count_aligned = ((expert_count_bytes + 255) / 256) * 256;
 
+    // Scatter address fast path is permanently enabled (LDS peer_delta[]):
+    // verified no regression and 2~3% win across 1~4096 tokens.
+
     // Shared kernel argument list for all launches below.
     #define DG_MEGA_LAUNCH_ARGS \
         reinterpret_cast<hip_bfloat16*>(y.data_ptr()), \
@@ -1482,6 +1485,21 @@ static void fp8_mega_moe_launch(
                 DG_MEGA_LAUNCH_KERNELS(TOPK_, H_, IH_, 0, 0); \
             } \
         } while (0)
+    // DG_MEGA_DISPATCH_SHAPE plus one extra EPLB-redundant 8-rank expert count
+    // for the SAME (topk, h, ih).  Plain <EPR_,8> stays the default; EPLB
+    // deployments get their own <EPR_EPLB_,8>; every other topology (including
+    // any num_ranks != 8) keeps the original generic <0,0> fallback, so the
+    // non-8-rank behaviour is unchanged.
+    #define DG_MEGA_DISPATCH_SHAPE_EPLB(TOPK_, H_, IH_, EPR_, EPR_EPLB_) \
+        do { \
+            if (num_experts_per_rank == (EPR_) && num_ranks == 8) { \
+                DG_MEGA_LAUNCH_KERNELS(TOPK_, H_, IH_, EPR_, 8); \
+            } else if (num_experts_per_rank == (EPR_EPLB_) && num_ranks == 8) { \
+                DG_MEGA_LAUNCH_KERNELS(TOPK_, H_, IH_, EPR_EPLB_, 8); \
+            } else { \
+                DG_MEGA_LAUNCH_KERNELS(TOPK_, H_, IH_, 0, 0); \
+            } \
+        } while (0)
     // Same as DG_MEGA_DISPATCH_SHAPE, but additionally specializes the
     // two-node <EPR16_,16> topology. The 8-rank and 16-rank deployments of a
     // model can carry different experts-per-rank, so they take separate EPRs
@@ -1525,9 +1543,11 @@ static void fp8_mega_moe_launch(
     #define DG_MEGA_DISPATCH_TABLE() \
         do { \
             if (num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304) { \
-                DG_MEGA_DISPATCH_SHAPE(6, 5120, 2304, 48);   /* deepseek-v4.1 */ \
+                /* v4.1: plain 384 (48/rank) + EPLB-r32 416 (52/rank) */ \
+                DG_MEGA_DISPATCH_SHAPE_EPLB(6, 5120, 2304, 48, 52); \
             } else if (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304) { \
-                DG_MEGA_DISPATCH_SHAPE(3, 5120, 2304, 16);   /* 128 experts / 8 ranks */ \
+                /* dspark-mark: plain 128 (16/rank) + EPLB-r32 160 (20/rank) */ \
+                DG_MEGA_DISPATCH_SHAPE_EPLB(3, 5120, 2304, 16, 20); \
             } else if (num_topk == 6 && hidden == 7168 && intermediate_hidden == 3072) { \
                 DG_MEGA_DISPATCH_SHAPE(6, 7168, 3072, 48);   /* 384 experts / 8 ranks */ \
             } else if (num_topk == 6 && hidden == 4096 && intermediate_hidden == 2048) { \
@@ -1555,6 +1575,8 @@ static void fp8_mega_moe_launch(
 
     #undef DG_MEGA_LAUNCH_KERNELS
     #undef DG_MEGA_DISPATCH_SHAPE
+    #undef DG_MEGA_DISPATCH_SHAPE_EPLB
+    #undef DG_MEGA_DISPATCH_SHAPE_NR16
 
     // No post-launch host sync by default (matches the NV entry point).
     // DG_MEGA_HOST_SYNC=1 restores the legacy hipStreamSynchronize for

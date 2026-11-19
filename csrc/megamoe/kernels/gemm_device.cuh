@@ -569,7 +569,7 @@ __device__ void gemm_channelwise_tile_silu_quant(
                 float q[MMA_C_REGS];
                 #pragma unroll
                 for (int i = 0; i < MMA_C_REGS; ++i) {
-                    q[i] = fminf(fmaxf(silu_v[m][n][i] * inv_scale, -qmax), qmax);
+                    q[i] = quant_clamp<kIsInt8>(silu_v[m][n][i] * inv_scale, qmax);
                 }
                 uint32_t packed = 0;
                 if constexpr (kIsInt8) {
@@ -910,7 +910,7 @@ __device__ void gemm_channelwise_tile_silu_quant_wk(
                 float q[MMA_C_REGS];
                 #pragma unroll
                 for (int i = 0; i < MMA_C_REGS; ++i) {
-                    q[i] = fminf(fmaxf(silu_v[m][n][i] * inv_scale, -qmax), qmax);
+                    q[i] = quant_clamp<kIsInt8>(silu_v[m][n][i] * inv_scale, qmax);
                 }
                 uint32_t packed = 0;
                 if constexpr (kIsInt8) {

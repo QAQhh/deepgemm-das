@@ -429,8 +429,31 @@ void mega_moe_fp8_kernel_unified(
         sym.rank_idx = rank_idx;
         sym.num_ranks = nr;
     }
-    __syncthreads();  // ensure workspace/slices/sym init visible
+    // Scatter address fast path: precompute per-rank peer_base deltas into LDS
+    // so the per-16B-row scatter needs one ds_read instead of two uncached IPC
+    // dereferences.  The runtime-fallback <0,0> instantiation (used when e.g.
+    // EPLB-redundant num_experts/rank does not match any compiled e48/e16 row)
+    // has no compile-time kNumRanks, so size its table by the global
+    // MEGA_MAX_RANKS (covers every runtime nr <= kMaxRanks) instead
+    // of a 1-slot array -- otherwise a runtime dst_rank overflows LDS and reads
+    // a garbage delta, producing an invalid remote address / VMFault.
+    // Initialized BEFORE the barrier below so sym + deltas become visible with
+    // ONE syncthreads.  dst_rank is per-lane => LDS gather, not readlane.
+    constexpr uint32_t kPeerDeltaSlots =
+        kNumRanks > 0 ? kNumRanks : MEGA_MAX_RANKS;
+    __shared__ __align__(8) int64_t smem_peer_delta[kPeerDeltaSlots];
+    if (thread_idx < static_cast<uint32_t>(nr)) {
+        const auto* peer_ptrs = get_peer_buffer_ptrs(sym_buffer);
+        smem_peer_delta[thread_idx] =
+            static_cast<int64_t>(reinterpret_cast<uintptr_t>(peer_ptrs[thread_idx])) -
+            static_cast<int64_t>(reinterpret_cast<uintptr_t>(peer_ptrs[rank_idx]));
+    }
+    __syncthreads();  // workspace/slices/sym init AND smem_peer_delta visible
     DG_PHASE(1, rank_idx);
+    auto sym_map_dst = [&](void* local_ptr, uint32_t dst_rank) -> void* {
+        return static_cast<uint8_t*>(local_ptr) + smem_peer_delta[dst_rank];
+    };
+
 
 #if DG_HANG_DIAG
     // P1 probe: snapshot the peer pointer tables exactly as this kernel sees
@@ -665,8 +688,16 @@ void mega_moe_fp8_kernel_unified(
             *static_cast<uint32_t*>(sym.map(const_cast<uint32_t*>(dst_ptr), dst_rank_idx)) = token_topk_idx;
         });
 
-        // #grid_sync (dispatch blocks only)
+        // #grid_sync (dispatch blocks only).
+        // Every block drains its OWN remote writes BEFORE the arrival.  The
+        // grid_sync below is agent-scope, so it does not order block 1..N-1's
+        // system-scope stores; without the pre-arrival fence block 0 could
+        // signal rank_barrier while a sibling's src_token_topk_idx pushes are
+        // still in flight and a peer would read stale slots.  Cost is zero:
+        // the fences were already concurrent, and now they overlap the
+        // grid_sync wait instead of running after it.
         __syncthreads();
+        __threadfence_system();
         grid_sync(workspace.template get_grid_sync_count_ptr<kSplitDispatchGridSyncIndex>(),
                   kNumDispatchSMs);
         // grid_sync only blocks thread0; barrier the whole block so non-zero
@@ -756,10 +787,14 @@ void mega_moe_fp8_kernel_unified(
                 // own hi32 contribution count) so fetch_expert_recv_count
                 // can expect exactly num_ranks markers regardless of how
                 // many dispatch SMs each peer launched with.
-                atomicAdd_system(
+                // Rank-local now (L2-cached local region) -> agent scope, with
+                // RELEASE so the recv_count store above is visible to the
+                // ACQUIRE spin in fetch_expert_recv_count.
+                __hip_atomic_fetch_add(
                     reinterpret_cast<unsigned long long*>(
                         workspace.get_expert_recv_count_sum_ptr(e)),
-                    (1ull << 32) | (ent & 0xffffffffull));
+                    (1ull << 32) | (ent & 0xffffffffull),
+                    __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
         }
         __syncthreads();
@@ -1531,7 +1566,7 @@ void mega_moe_fp8_kernel_unified(
                     const uint32_t dst_topk_idx = meta.topk_idx;
 
                     void* dst_ptr = slices.combine_token_buffer.get_data_buffer(dst_token_idx, dst_topk_idx);
-                    auto* dst = reinterpret_cast<vec4i*>(sym.map(dst_ptr, dst_rank_idx));
+                    auto* dst = reinterpret_cast<vec4i*>(sym_map_dst(dst_ptr, dst_rank_idx));
                     dst[dst_col_base / kColsPerLaneI4 + my_col_lane] = packed;
 
 #if DG_MEGAMOE_DBUG
@@ -1857,7 +1892,7 @@ void mega_moe_fp8_kernel_unified(
                     const uint32_t dst_topk_idx = meta.topk_idx;
 
                     void* dst_ptr = slices.combine_token_buffer.get_data_buffer(dst_token_idx, dst_topk_idx);
-                    auto* dst = reinterpret_cast<int2*>(sym.map(dst_ptr, dst_rank_idx));
+                    auto* dst = reinterpret_cast<int2*>(sym_map_dst(dst_ptr, dst_rank_idx));
                     dst[n_blk * kWarpSizeLocal + lane] = packed;
                 }
             } else {

@@ -104,6 +104,33 @@ __forceinline__ __device__ void buffer_load_i32x4_ht(const char* base,
         : "=v"(value), "+v"(byte_offset), "+s"(resource));
 }
 
+// B buffer descriptor hoisted out of the K loop (A1): buffer_load_i32x4_ht
+// rebuilds all four SGPRs on every call because its descriptor operand is "+s"
+// (inout), costing ~5 SALU plus an s_nop 2 and two sched_barriers per load.
+// The base never changes inside the K loop, so build it once in the prologue.
+using ht_rsrc_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+
+__device__ __forceinline__ ht_rsrc_t make_buffer_resource_ht(const void* base) {
+    ht_rsrc_t rsrc;
+    *reinterpret_cast<uint64_t*>(&rsrc) = reinterpret_cast<uint64_t>(base);
+    rsrc[1] += 0x40400000;
+    rsrc[2] = 0x80000000;
+    rsrc[3] = 0x00020000;
+    return rsrc;
+}
+
+__forceinline__ __device__ void buffer_load_i32x4_rsrc_ht(
+    ht_rsrc_t& rsrc, vec4_i32& value, int byte_offset) {
+    // The original buffer_load_i32x4_ht needed `sched_barrier`
+    // + `s_nop 2` to cover the SALU->VMEM hazard of rebuilding the descriptor
+    // inside the call, and a plain `asm volatile` carries every dependency
+    // without a "memory" clobber.  With the descriptor built once in the
+    // prologue neither the barrier nor the nop is needed; dropping both
+    // measured neutral-to-faster than keeping them (7.487 vs 7.529 fused_min).
+    asm volatile("buffer_load_dwordx4 %0,%1,%2,0, offen offset:0\n"
+                 : "=v"(value), "+v"(byte_offset), "+s"(rsrc));
+}
+
 __device__ __forceinline__ void wait_vmcnt_zero_ht() {
     __builtin_amdgcn_sched_barrier(0);
     asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
@@ -1020,6 +1047,10 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         (logical_n_base & (kMmacCols - 1)) * 16;
     constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
+    // A1: descriptor is invariant over the K loop.  expert_b_base stays
+    // inside b_off_base0 -- adding it here too would double-count it.
+    ht_rsrc_t b_rsrc = make_buffer_resource_ht(matrixB_w6);
+
     // Accumulators.  The non-uniform split sizes this by the per-warp maximum,
     // so the light warps carry one idle fragment's worth of VGPRs (8 for BM128).
     using MmaT = GemmMmaTraits<kIsInt8>;
@@ -1079,7 +1110,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             _Pragma("unroll")                                                  \
             for (int n_frag = 0; n_frag < kNFragMax; ++n_frag) {               \
                 if (!kNonUniformFrags || n_frag < my_frags) {                  \
-                    buffer_load_i32x4_ht(matrixB_w6, B_SEL(n_frag).i32x4,      \
+                    buffer_load_i32x4_rsrc_ht(b_rsrc, B_SEL(n_frag).i32x4,      \
                                          b_off_base0 +                         \
                                          (n_frag) * kBOffFragStep +           \
                                          (KT) * b_stride_bytes);               \
@@ -1386,7 +1417,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             #pragma unroll
             for (int i = 0; i < kMmacVgprs; ++i) {
                 const float s = static_cast<float>(svb[i]);
-                q[i] = fminf(fmaxf(s * inv_scale, -qmax), qmax);
+                q[i] = quant_clamp<kIsInt8>(s * inv_scale, qmax);
             }
             uint32_t p = 0;
             if constexpr (kIsInt8) {
@@ -2222,7 +2253,7 @@ __device__ void gemm_ht_tile_bm64_bk128_silu_quant(
             #pragma unroll
             for (int i = 0; i < kMmacVgprs; ++i) {
                 const float s = static_cast<float>(svb[i]);
-                q[i] = fminf(fmaxf(s * inv_scale, -qmax), qmax);
+                q[i] = quant_clamp<kIsInt8>(s * inv_scale, qmax);
             }
             uint32_t p = 0;
             if constexpr (kIsInt8) {
@@ -2432,6 +2463,10 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         (logical_n_base & (kMmacCols - 1)) * 16;
     constexpr int kBOffFragStep = 4 * kMmacCols * 16;
 
+    // A1: descriptor is invariant over the K loop.  expert_b_base stays
+    // inside b_off_base0 -- adding it here too would double-count it.
+    ht_rsrc_t b_rsrc = make_buffer_resource_ht(matrixB_w6);
+
     using MmaT = GemmMmaTraits<kIsInt8>;
     typename MmaT::acc_t acc[kMSubtiles][kNFragments];
     #pragma unroll
@@ -2521,7 +2556,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         do {                                                                   \
             _Pragma("unroll")                                                  \
             for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {             \
-                buffer_load_i32x4_ht(matrixB_w6, B_SEL(n_frag).i32x4,          \
+                buffer_load_i32x4_rsrc_ht(b_rsrc, B_SEL(n_frag).i32x4,          \
                                      b_off_base0 +                           \
                                      (n_frag) * kBOffFragStep +             \
                                      (KT) * b_stride_bytes);                 \
@@ -3046,7 +3081,7 @@ __device__ void gemm_ht_tile_bm256_bk64_silu_quant(
             #pragma unroll
             for (int i = 0; i < kMmacVgprs; ++i) {
                 const float s = static_cast<float>(svb[i]);
-                q[i] = fminf(fmaxf(s * inv_scale, -qmax), qmax);
+                q[i] = quant_clamp<kIsInt8>(s * inv_scale, qmax);
             }
             uint32_t p = 0;
             if constexpr (kIsInt8) {

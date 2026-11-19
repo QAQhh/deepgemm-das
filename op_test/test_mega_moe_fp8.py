@@ -332,6 +332,26 @@ def _start_hang_watchdog(sym_buffer, rank_idx, num_ranks, num_experts, max_token
 _BENCH_GRAPHS = []
 
 
+def _uneven_all_gather(tensor, group=None):
+    world_size = dist.get_world_size(group)
+    local_size = torch.tensor([tensor.shape[0]], device=tensor.device, dtype=torch.long)
+    all_sizes = [torch.zeros_like(local_size) for _ in range(world_size)]
+    dist.all_gather(all_sizes, local_size, group=group)
+    all_sizes = [int(s.item()) for s in all_sizes]
+    max_size = max(all_sizes)
+    if tensor.shape[0] < max_size:
+        padding = torch.zeros(
+            (max_size - tensor.shape[0],) + tuple(tensor.shape[1:]),
+            dtype=tensor.dtype, device=tensor.device)
+        padded = torch.cat([tensor, padding], dim=0)
+    else:
+        padded = tensor.contiguous()
+    gathered = [torch.zeros_like(padded) for _ in range(world_size)]
+    dist.all_gather(gathered, padded, group=group)
+    return torch.cat(
+        [gathered[i].narrow(0, 0, all_sizes[i]) for i in range(world_size)], dim=0)
+
+
 def bench_gpu(fn, *args, warmup=BENCH_WARMUP, iters=BENCH_ITERS,
               barrier_fn=None, use_graph=False, **kwargs):
     for _ in range(warmup):
@@ -1280,6 +1300,21 @@ def test(
               f"(expert={topk_idx[:,0].tolist()})", flush=True)
     print(f"[rank {rank_idx}] <<< topk ready, ids={topk_idx.shape} weights={topk_weights.shape}", flush=True)
 
+    # NV-style routed row count: all-gather every rank's topk_idx, keep only
+    # entries owned by this rank's local experts, then count them. This counts
+    # duplicate (token, topk) rows but excludes DeepEP alignment padding.
+    num_experts_per_rank = num_experts // num_ranks
+    gathered_topk_idx = _uneven_all_gather(topk_idx, group=group)
+    gathered_topk_idx[
+        (gathered_topk_idx < rank_idx * num_experts_per_rank)
+        | (gathered_topk_idx >= (rank_idx + 1) * num_experts_per_rank)
+    ] = -1
+    num_recv_tokens = int((gathered_topk_idx != -1).sum().item())
+    del gathered_topk_idx
+    print(f"[rank {rank_idx}] NV-style num_recv_tokens={num_recv_tokens} "
+          f"(local expert range [{rank_idx * num_experts_per_rank}, "
+          f"{(rank_idx + 1) * num_experts_per_rank}))", flush=True)
+
     element_size = topk_idx.element_size()
     num_elements = topk_idx.numel()
     alloc_memory_size = element_size * num_elements + alloc_memory_size
@@ -1493,6 +1528,7 @@ def test(
     y = out
 
     # NV-style kineto kernel-only timing (mega kernel + preprocess separately)
+    t_kernel = None
     if BENCH_KINETO:
         try:
             t_kernel, t_pre = bench_kineto(
@@ -1557,6 +1593,26 @@ def test(
     speedup_min = t_ref_min / t_mega_min if t_mega_min > 0 else 0.0
     print(f"---------------- speedup (ref_median={ref_source} / fused_median): {t_ref_median:.3f} / {t_mega_median:.3f} = {speedup:.2f}x, rank_idx:{rank_idx}")
     print(f"---------------- speedup (ref_min={ref_source} / fused_min): {t_ref_min:.3f} / {t_mega_min:.3f} = {speedup_min:.2f}x, rank_idx:{rank_idx}")
+
+    # NV-style effective FP8 GEMM throughput:
+    #   num_recv_tokens = gathered topk entries owned by this rank's experts
+    #   FLOPs           = 2 * num_recv_tokens * H * I * 3   (gate + up + down)
+    #   TFLOPS          = FLOPs / fused wall median (default)
+    gemm_flops = 2.0 * num_recv_tokens * hidden * intermediate_hidden * 3.0
+
+    def _nv_tflops(ms):
+        return gemm_flops / (ms * 1e-3) / 1e12 if ms > 0 else 0.0
+
+    print(f"---------------- NV-style GEMM flops: {gemm_flops / 1e12:.4f} TFLOP/rank "
+          f"(num_recv_tokens={num_recv_tokens}, H={hidden}, I={intermediate_hidden})")
+    print(f"---------------- NV-style fused TFLOPS (wall_median={t_mega_median:.3f} ms): "
+          f"{_nv_tflops(t_mega_median):.2f}, rank_idx:{rank_idx}")
+    if t_kernel is not None and t_kernel > 0:
+        print(f"---------------- NV-style fused TFLOPS (kineto_mega_kernel={t_kernel * 1e3:.3f} ms): "
+              f"{_nv_tflops(t_kernel * 1e3):.2f}, rank_idx:{rank_idx}")
+    if not SKIP_REF:
+        print(f"---------------- same-FLOPs ref TFLOPS (wall_median={t_ref_median:.3f} ms): "
+              f"{_nv_tflops(t_ref_median):.2f}, rank_idx:{rank_idx}")
 
     # --- Extra correctness iterations with the same inputs ---
     # Catches intermittent/nondeterministic failures that a single check misses.

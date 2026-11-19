@@ -5,15 +5,17 @@
 //
 // The workspace is split into two regions:
 //   - IPC region (fine-grained sym_buffer, no L2 cache): fields accessed by
-//     remote ranks via sym.map — expert_recv_count, expert_recv_count_sum,
-//     expert_send_count, src_token_topk_idx. expert_send_count is written
-//     only by the local rank but remote-READ by peer dispatch blocks after
-//     the before-pull rank barrier (pull protocol — no remote writes on the
-//     count path).
+//     remote ranks via sym.map — expert_send_count and src_token_topk_idx.
+//     expert_send_count is written only by the local rank but remote-READ by
+//     peer dispatch blocks after the before-pull rank barrier (pull protocol —
+//     no remote writes on the count path).
 //   - Local region (regular hipMalloc, L2-cached): fields only touched by the
-//     local GPU — grid sync counters, l1_arrival_count, l2_arrival_mask,
-//     l2_quant_done, token_src_metadata. Local fields may use agent-scope
-//     atomics and benefit from L2 caching.
+//     local GPU — grid sync counters, expert_recv_count, expert_recv_count_sum,
+//     l1_arrival_count, l2_arrival_mask, l2_quant_done, token_src_metadata.
+//     Local fields use agent-scope atomics and benefit from L2 caching.
+//     NOTE: expert_recv_count/_sum moved here because the pull protocol left
+//     them with no remote access at all (no sym.map in the repo); keeping them
+//     in the uncached IPC region only cost 64 blocks a system-scope spin.
 
 #include <cstdint>
 #include <hip/hip_runtime.h>
@@ -99,23 +101,28 @@ struct HCUMegaMoeWorkspace {
     }
 
     // IPC region layout (cross-rank; accessed via sym.map by remote ranks):
-    //   [expert_recv_count:      num_ranks * num_experts_per_rank x u64]
-    //   [expert_recv_count_sum:  num_experts_per_rank x u64]
     //   [expert_send_count:      num_experts x u64]
     //   [src_token_topk_idx:     nepr * nr * num_max_recv_tokens_per_expert x int]
     __host__ __device__
     uint64_t get_num_bytes() const {
         uint64_t n = 0;
-        n += static_cast<uint64_t>(ne_v()) * sizeof(uint64_t);                 // expert recv count
-        n += static_cast<uint64_t>(epr_v()) * sizeof(uint64_t);                // expert recv count sum
         n += static_cast<uint64_t>(ne_v()) * sizeof(uint64_t);                 // expert send count
         n += static_cast<uint64_t>(epr_v()) * nr_v() *
              num_max_recv_tokens_per_expert * sizeof(int);                      // src_token_topk_idx
         return align_u64(n, 16);
     }
 
+    // Bytes of the rank-local recv-count tables (recv_count + recv_count_sum),
+    // laid out right after the grid-sync counters in the local region.
+    __host__ __device__
+    uint64_t get_recv_count_bytes() const {
+        return align_u64((static_cast<uint64_t>(ne_v()) + epr_v()) * sizeof(uint64_t), 16);
+    }
+
     // Local region layout (single-rank only; regular L2-cached memory):
     //   [grid sync counters: 16B]
+    //   [expert_recv_count:      num_ranks * num_experts_per_rank x u64]
+    //   [expert_recv_count_sum:  num_experts_per_rank x u64]
     //   [l1_arrival_count:   align(align32(l1pb,2),4) x u32]  — ring-sized
     //   [l1_ready_gen:       same x u32]  — ring only
     //   [l1_cons_units:      same x u32]  — ring only
@@ -138,6 +145,7 @@ struct HCUMegaMoeWorkspace {
             align_u64(align_u32(num_l1_pool_blocks, 2u), 4);
         uint64_t n = 0;
         n += kNumGridSyncBytes;                                                // grid sync counters
+        n += get_recv_count_bytes();                                            // recv count + sum
         n += l1_sync_words * sizeof(uint32_t);                                 // l1_arrival_count
         n += l1_sync_words * (has_l1_ring ? 3 : 0) * sizeof(uint32_t);         // ready/cons/gate
         n += static_cast<uint64_t>(num_max_pool_blocks) * sizeof(uint64_t);    // l2_arrival_mask
@@ -170,7 +178,8 @@ struct HCUMegaMoeWorkspace {
     // consumer of a generation resets it before publishing the gate.
     __device__ uint32_t* get_l1_arrival_count_ptr(const uint32_t pool_block_idx = 0) const {
         return reinterpret_cast<uint32_t*>(
-            static_cast<uint8_t*>(local_base) + kNumGridSyncBytes) + pool_block_idx;
+            static_cast<uint8_t*>(local_base) + kNumGridSyncBytes +
+            get_recv_count_bytes()) + pool_block_idx;
     }
 
     // Ring sync arrays (allocated only when has_l1_ring):
@@ -230,23 +239,29 @@ struct HCUMegaMoeWorkspace {
     }
 #endif
 
-    // Expert recv count: [num_ranks, num_experts_per_rank] uint64_t — IPC offset 0.
+    // Expert recv count: [num_ranks, num_experts_per_rank] uint64_t — local
+    // region right after the grid-sync counters.  Rank-local only (the pull
+    // protocol removed the remote count push), so it is L2-cached and all its
+    // atomics use agent scope.
     __device__ uint64_t* get_expert_recv_count_ptr(
         const uint32_t rank_idx = 0, const uint32_t expert_idx = 0) const {
-        return static_cast<uint64_t*>(base) + rank_idx * epr_v() + expert_idx;
+        return reinterpret_cast<uint64_t*>(
+            static_cast<uint8_t*>(local_base) + kNumGridSyncBytes) +
+            rank_idx * epr_v() + expert_idx;
     }
 
-    // Expert recv count sum: [num_experts_per_rank] uint64_t — IPC region.
+    // Expert recv count sum: [num_experts_per_rank] uint64_t — local region.
     __device__ uint64_t* get_expert_recv_count_sum_ptr(const uint32_t expert_idx = 0) const {
         return get_expert_recv_count_ptr(nr_v(), expert_idx);
     }
 
-    // Expert send count: [num_experts] uint64_t — IPC region, written only by
-    // the local rank during dispatch (per-SM atomicAdd of (1<<32)|count) and
-    // remote-READ by peers after the before-pull barrier. Cleared by the owner
-    // after the post-cleanup barrier, once every peer's pull has completed.
+    // Expert send count: [num_experts] uint64_t — IPC region offset 0, written
+    // only by the local rank during dispatch (per-SM atomicAdd of
+    // (1<<32)|count) and remote-READ by peers after the before-pull barrier.
+    // Cleared by the owner after the post-cleanup barrier, once every peer's
+    // pull has completed.
     __device__ uint64_t* get_expert_send_count_ptr(const uint32_t expert_idx = 0) const {
-        return get_expert_recv_count_sum_ptr(epr_v()) + expert_idx;
+        return static_cast<uint64_t*>(base) + expert_idx;
     }
 
     // Source token topk idx: [num_experts_per_rank, num_ranks, num_max_recv_tokens_per_expert] int — IPC.

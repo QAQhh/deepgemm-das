@@ -206,6 +206,15 @@ static constexpr int kMaxExpertsPerLane  = (kMaxExpertsPerRank + kWarpSize - 1) 
 static constexpr int kMaxRanks           = 128;
 static constexpr int kMaxRanksPerLane    = (kMaxRanks + kWarpSize - 1) / kWarpSize;            // 2
 
+// Scatter-address fast path: LDS peer-delta table size for the runtime-fallback
+// (<0,0>) kernel instantiation, which has no compile-time kNumRanks.  It must
+// cover every runtime rank count (nr <= kMaxRanks); otherwise indexing with a
+// runtime dst_rank overflows LDS and faults with an invalid remote address.
+// Override at build time only if a deployment ever exceeds this rank count.
+#ifndef MEGA_MAX_RANKS
+#define MEGA_MAX_RANKS 128
+#endif
+
 // Helper math functions
 __host__ __device__ static inline uint32_t ceil_div_u32(uint32_t a, uint32_t b) {
     return (a + b - 1) / b;

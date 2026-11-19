@@ -278,10 +278,13 @@ struct MegaMoEScheduler {
                 bool printed = false;
 #endif
                 do {
+                    // recv_count_sum lives in the L2-cached local region now
+                    // (rank-local only), so agent scope is sufficient -- the
+                    // system-scope spin was paying IPC latency per probe.
                     value = __hip_atomic_load(
                         reinterpret_cast<volatile const uint64_t*>(
                             workspace.get_expert_recv_count_sum_ptr(expert_idx)),
-                        __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                        __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
 #if DG_HANG_DIAG
                     if (!printed && clock64() - t0 > DG_HANG_TIMEOUT_CYCLES) {
                         DG_HANG_PRINTF_IF(lane_id() == 0, "MegaMoE spin timeout [fetch_recv]: expert=%u exp=%u got=%llu blk=%d\n",
