@@ -802,19 +802,6 @@ __device__ __forceinline__ void compute_fp8_pair32_wasp(
 
 template<typename Element_O>
 __global__ __launch_bounds__(GemmTraitsPC::kNThreads, 1)
-void fp8_pair32_wasp_kernel(DeepGemm_params params) {
-    if (blockIdx.x * GemmTraitsPC::kBlockN >= params.n ||
-        blockIdx.y * GemmTraitsPC::kBlockM >= params.m) {
-        return;
-    }
-    if (params.m_indices[blockIdx.y * GemmTraitsPC::kBlockM] < 0) {
-        return;
-    }
-    compute_fp8_pair32_wasp<Element_O>(params, blockIdx.y, blockIdx.x);
-}
-
-template<typename Element_O>
-__global__ __launch_bounds__(GemmTraitsPC::kNThreads, 1)
 void fp8_pair32_wasp_persistent_kernel(DeepGemm_params params, int64_t num_tasks) {
     const int n_tiles = params.n / GemmTraitsPC::kBlockN;
     for (int64_t task = blockIdx.x; task < num_tasks; task += gridDim.x) {
@@ -847,8 +834,7 @@ torch::Tensor run(
     torch::Tensor m_indices,
     int64_t block_m,
     int64_t block_n,
-    int64_t n_loop_num,
-    bool persistent = false) {
+    int64_t n_loop_num) {
     const c10::OptionalDeviceGuard device_guard(device_of(input));
     TORCH_CHECK(pair32_wasp_is_gfx938(),
                 "unsupported GPU architecture");
@@ -932,22 +918,17 @@ torch::Tensor run(
                     M / GemmTraitsPC::kBlockM, 1);
     const dim3 block(GemmTraitsPC::kNThreads, 1, 1);
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
-    if (persistent) {
-        int device_id = 0;
-        hipDeviceProp_t properties{};
-        TORCH_CHECK(hipGetDevice(&device_id) == hipSuccess &&
-                        hipGetDeviceProperties(&properties, device_id) == hipSuccess,
-                    "failed to query HIP device properties");
-        const int64_t tasks = static_cast<int64_t>(grid.x) * grid.y;
-        const unsigned int blocks = static_cast<unsigned int>(
-            std::min<int64_t>(tasks, properties.multiProcessorCount));
-        hipLaunchKernelGGL((fp8_pair32_wasp_persistent_kernel<bhalf_t>),
-                           dim3(blocks), block, GemmTraitsPC::kSmemSize, stream,
-                           params, tasks);
-    } else {
-        hipLaunchKernelGGL((fp8_pair32_wasp_kernel<bhalf_t>),
-                           grid, block, GemmTraitsPC::kSmemSize, stream, params);
-    }
+    int device_id = 0;
+    hipDeviceProp_t properties{};
+    TORCH_CHECK(hipGetDevice(&device_id) == hipSuccess &&
+                    hipGetDeviceProperties(&properties, device_id) == hipSuccess,
+                "failed to query HIP device properties");
+    const int64_t tasks = static_cast<int64_t>(grid.x) * grid.y;
+    const unsigned int blocks = static_cast<unsigned int>(
+        std::min<int64_t>(tasks, properties.multiProcessorCount));
+    hipLaunchKernelGGL((fp8_pair32_wasp_persistent_kernel<bhalf_t>),
+                       dim3(blocks), block, GemmTraitsPC::kSmemSize, stream,
+                       params, tasks);
     return output;
 }
 
