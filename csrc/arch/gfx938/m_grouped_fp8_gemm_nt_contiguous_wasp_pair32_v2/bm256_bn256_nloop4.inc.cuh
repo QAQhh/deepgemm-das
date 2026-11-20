@@ -5,6 +5,7 @@
 #include <hip/hip_fp8.h>
 #include <ATen/hip/HIPContext.h>
 #include <torch/extension.h>
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -784,10 +785,8 @@ __device__ __forceinline__ void consumer_body(
 
 template<typename Element_O>
 __device__ __forceinline__ void compute_fp8_pair32_wasp(
-    const DeepGemm_params& params) {
+    const DeepGemm_params& params, int by, int bx) {
     using Element = GemmTraitsPC::Element;
-    const int bx = blockIdx.x;
-    const int by = blockIdx.y;
     const int warp_id = __builtin_hcu_readfirstlane(threadIdx.x / 64);
     const int lane_id = threadIdx.x & 63;
 
@@ -803,15 +802,17 @@ __device__ __forceinline__ void compute_fp8_pair32_wasp(
 
 template<typename Element_O>
 __global__ __launch_bounds__(GemmTraitsPC::kNThreads, 1)
-void fp8_pair32_wasp_kernel(DeepGemm_params params) {
-    if (blockIdx.x * GemmTraitsPC::kBlockN >= params.n ||
-        blockIdx.y * GemmTraitsPC::kBlockM >= params.m) {
-        return;
+void fp8_pair32_wasp_persistent_kernel(DeepGemm_params params, int64_t num_tasks) {
+    const int n_tiles = params.n / GemmTraitsPC::kBlockN;
+    for (int64_t task = blockIdx.x; task < num_tasks; task += gridDim.x) {
+        const int by = static_cast<int>(task / n_tiles);
+        const int bx = static_cast<int>(task % n_tiles);
+        if (params.m_indices[by * GemmTraitsPC::kBlockM] >= 0) {
+            compute_fp8_pair32_wasp<Element_O>(params, by, bx);
+        }
+        // All producer and consumer waves must finish before LDS is reused.
+        flash::wait_all_warp_arrived();
     }
-    if (params.m_indices[blockIdx.y * GemmTraitsPC::kBlockM] < 0) {
-        return;
-    }
-    compute_fp8_pair32_wasp<Element_O>(params);
 }
 
 bool pair32_wasp_is_gfx938() {
@@ -911,13 +912,23 @@ torch::Tensor run(
     params.alpha = 1.0f;
     params.beta = 0.0f;
 
+    if (M == 0 || N == 0) return output;
+    TORCH_CHECK(K > 0, "WASP pair32 requires K > 0");
     const dim3 grid(N / GemmTraitsPC::kBlockN,
                     M / GemmTraitsPC::kBlockM, 1);
     const dim3 block(GemmTraitsPC::kNThreads, 1, 1);
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
-    hipLaunchKernelGGL(
-        (fp8_pair32_wasp_kernel<bhalf_t>),
-        grid, block, GemmTraitsPC::kSmemSize, stream, params);
+    int device_id = 0;
+    hipDeviceProp_t properties{};
+    TORCH_CHECK(hipGetDevice(&device_id) == hipSuccess &&
+                    hipGetDeviceProperties(&properties, device_id) == hipSuccess,
+                "failed to query HIP device properties");
+    const int64_t tasks = static_cast<int64_t>(grid.x) * grid.y;
+    const unsigned int blocks = static_cast<unsigned int>(
+        std::min<int64_t>(tasks, properties.multiProcessorCount));
+    hipLaunchKernelGGL((fp8_pair32_wasp_persistent_kernel<bhalf_t>),
+                       dim3(blocks), block, GemmTraitsPC::kSmemSize, stream,
+                       params, tasks);
     return output;
 }
 
