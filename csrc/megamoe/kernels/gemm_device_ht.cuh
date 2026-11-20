@@ -1393,16 +1393,33 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     uint64_t silu_pk[kMHalf][kNFragMax];
     #pragma unroll
     for (int m_loc = 0; m_loc < kMHalf; ++m_loc) part[m_loc] = 0.0f;
+    // R-A: row_scale / row_ok only depend on the row, not on `half` (that loop
+    // always runs twice when kNFragMax == 4), so evaluate them once per mh round
+    // instead of re-reading matrixA_scale[] once per half.  The predicates are
+    // also reused by the amax and quantize loops below (phase-2 rider).
+    float row_scale_cache[kMHalf];
+    bool row_ok_cache[kMHalf];
+    #pragma unroll
+    for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
+        const int m_loop = mh * kMHalf + m_loc;
+        if (m_loop >= kMSubtiles) {
+            row_scale_cache[m_loc] = 0.0f;
+            row_ok_cache[m_loc] = false;
+            continue;
+        }
+        const int row_local = m_loop * kMmacRows + lane_row;
+        const int row = m_block_start + row_local;
+        const bool row_ok = (row_local < valid_m) && (row < M);
+        row_ok_cache[m_loc] = row_ok;
+        row_scale_cache[m_loc] = row_ok ? matrixA_scale[row] : 0.0f;
+    }
     #pragma unroll
     for (int half = 0; half * kFragHalf < kNFragMax; ++half) {
         #pragma unroll
         for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
             const int m_loop = mh * kMHalf + m_loc;
             if (m_loop >= kMSubtiles) break;
-            const int row_local = m_loop * kMmacRows + lane_row;
-            const int row = m_block_start + row_local;
-            const bool row_ok = (row_local < valid_m) && (row < M);
-            const float row_scale = row_ok ? matrixA_scale[row] : 0.0f;
+            const float row_scale = row_scale_cache[m_loc];
             #pragma unroll
             for (int n_frag = half * kFragHalf;
                  n_frag < min((half + 1) * kFragHalf, kNFragMax); ++n_frag) {
@@ -1432,8 +1449,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         const int m_loop = mh * kMHalf + m_loc;
         if (m_loop >= kMSubtiles) break;
         const int row_local = m_loop * kMmacRows + lane_row;
-        const int row = m_block_start + row_local;
-        const bool row_ok = (row_local < valid_m) && (row < M);
+        const bool row_ok = row_ok_cache[m_loc];
         float p = row_ok ? part[m_loc] : 0.0f;
         // Both partner lanes produce identical silu values; row amax over the
         // warp's fragment cols needs only the {r, r+16, r+32, r+48} quad.
@@ -1466,8 +1482,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         const int m_loop = mh * kMHalf + m_loc;
         if (m_loop >= kMSubtiles) break;
         const int row_local = m_loop * kMmacRows + lane_row;
-        const int row = m_block_start + row_local;
-        const bool row_ok = (row_local < valid_m) && (row < M);
+        const bool row_ok = row_ok_cache[m_loc];
         float row_amax = 0.0f;
         static_assert(kWarpsPerGroup % 4 == 0,
                       "row-amax vectorized read needs groups of 4 warps");
