@@ -202,6 +202,18 @@ std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_pair32_v2(
     const c10::optional<torch::Tensor>& signal,
     int64_t mode);
 
+std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_actop_fused(
+    torch::Tensor input,
+    torch::Tensor b_qweight,
+    torch::Tensor a_scale,
+    torch::Tensor b_scale,
+    torch::Tensor masked_m,
+    torch::Tensor output,
+    bool enable_overlap,
+    const c10::optional<torch::Tensor>& signal,
+    int64_t mode,
+    int64_t activation_type, double alpha, double limit);
+
 torch::Tensor m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2(
     torch::Tensor input,
     torch::Tensor b_qweight,
