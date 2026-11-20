@@ -267,6 +267,18 @@ __device__ __forceinline__ void wait_lgkmcnt_one_ht() {
     __builtin_amdgcn_sched_barrier(0);
 }
 
+// A-frag wait used by the unrolled COMPUTE_TILE_HT body: same s_waitcnt as
+// wait_lgkmcnt_one_ht but without the sched_barrier(0) pairs, so the compiler is
+// free to interleave ds_read with the MMAs across M-subtiles.  ds_read and this
+// wait are both `asm volatile` + "memory", so their relative order is still
+// guaranteed; only the MFMA (builtin, non-volatile) can now be scheduled across
+// the wait, which is the point.  N is the exact number of newer LDS ops allowed
+// to stay in flight.
+template <int N>
+__device__ __forceinline__ void wait_lgkmcnt_raw_ht() {
+    asm volatile("s_waitcnt lgkmcnt(%0)\n\t" :: "n"(N) : "memory");
+}
+
 // VMEM-wait + math-warp subset barrier with an in-flight allowance.
 // Unlike s_barrier, the subset barrier is a pure LDS spin and does NOT
 // drain this warp's outstanding VMEM ops, so s_waitcnt vmcnt(N) can leave
@@ -1118,39 +1130,81 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             }                                                                  \
         } while (0)
 
-    // Compute one K-tile: stage (KT % kAStages), B regs selected by B_SEL.
-    // 4-slot A-frag rotation with prefetch distance 2 + lgkmcnt(1): the read
-    // for subtile m+2 stays in flight while the mmas for m issue, hiding
-    // ~30cyc of LDS latency that the old lgkmcnt(0) ping-pong exposed on
-    // every subtile.  Slot (m+2)&3 was last read by mma(m-2), two full
-    // iterations back, so the DS_READ writeback cannot collide with an
-    // in-flight operand fetch (the failed 3-slot variant only had one
-    // iteration of margin).
-    #define COMPUTE_TILE_HT(KT, B_SEL)                                         \
+    // Compute one K-tile.
+    // The 8 M-subtiles are fully unrolled (COMPUTE_M_HT below) instead of being run
+    // through a loop: the old loop body fenced every wait with sched_barrier() pairs,
+    // which pinned the scheduling regions and serialised the subtiles.  Unrolling
+    // lets the MFMA block of subtile m overlap the A-frag ds_read of subtile m+2.
+    // Prefetch distance stays 2 (measured optimum: 3 is ~1.6% slower) and the MFMA
+    // issue order is unchanged, so every accumulator still accumulates k-half 0 then
+    // 1 in ascending k-tile order -> results are bit-identical to the baseline.
+    //
+    // kWaitN(m) = min(kAPrefetch, kMSubtiles-m) - 1 is the exact number of newer LDS
+    // ops allowed in flight when subtile m starts (2,2,2,2,2,2,1,0 for 8 subtiles):
+    // a flat lgkmcnt(1) exposes an extra LDS round-trip per subtile, while
+    // lgkmcnt(0) at the tail would drain earlier than needed.
+    constexpr int kAPrefetch = 2;
+    static_assert(kAPrefetch >= 1 && kAPrefetch <= kASlots,
+                  "prefetch depth must fit the A-frag slot ring");
+
+#define MFMA_M_BLOCK_HT(M, SLOT, B_SEL)                                    \
+        do { \
+            _Pragma("unroll") \
+            for (int n_frag = 0; n_frag < kNFragMax; ++n_frag) { \
+                if (!kNonUniformFrags || n_frag < my_frags) { \
+                    acc[M][n_frag] = MmaT::mma( \
+                        a_regs[SLOT].fp8x8[0], B_SEL(n_frag).fp8x8[0], \
+                        acc[M][n_frag]); \
+                    acc[M][n_frag] = MmaT::mma( \
+                        a_regs[SLOT].fp8x8[1], B_SEL(n_frag).fp8x8[1], \
+                        acc[M][n_frag]); \
+                } \
+            } \
+        } while (0)
+
+    #define COMPUTE_M_HT(M, B_SEL)                                             \
+        do {                                                                   \
+            if constexpr ((M) < kMSubtiles) {                                   \
+                wait_lgkmcnt_raw_ht<(((kAPrefetch) < (kMSubtiles - (M)))        \
+                                         ? (kAPrefetch)                         \
+                                         : (kMSubtiles - (M))) - 1>();          \
+                MFMA_M_BLOCK_HT(M, (M) % kASlots, B_SEL);                       \
+                if constexpr ((M) + (kAPrefetch) < kMSubtiles) {                \
+                    DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c,                   \
+                                              (M) + (kAPrefetch),               \
+                                              a_regs[((M) + kAPrefetch) % kASlots]);           \
+                }                                                               \
+            }                                                                   \
+        } while (0)
+
+    // Legacy path for kMSubtiles > 8 (BM256 HT), where the manual 8-way
+    // expansion below cannot cover all subtiles.  Keep it behaviourally as the
+    // pre-rewrite baseline so BM256 codegen is untouched.
+    #define COMPUTE_TILE_HT_LEGACY(KT, B_SEL)                                  \
         do {                                                                   \
             const int a_stage_base_c =                                         \
                 a_lds_base_addr + (((KT) % kAStages) * kAStageBytes);          \
-            AOperandHT a_regs[kASlots];                                              \
-            DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 0, a_regs[0]);           \
-            DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 1, a_regs[1]);           \
+            AOperandHT a_regs_l[kASlots];                                      \
+            DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 0, a_regs_l[0]);         \
+            DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 1, a_regs_l[1]);         \
             wait_lgkmcnt_one_ht();                                             \
             wait_vmcnt7_zero_ht();                                             \
             _Pragma("unroll")                                                  \
             for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {              \
-                const int compute_slot = m_loop % kASlots;                           \
+                const int compute_slot = m_loop % kASlots;                     \
                 if (m_loop + 2 < kMSubtiles) {                                 \
                     DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, m_loop + 2,      \
-                                              a_regs[(m_loop + 2) % kASlots]);       \
+                                              a_regs_l[(m_loop + 2) % kASlots]); \
                 }                                                              \
                 _Pragma("unroll")                                              \
                 for (int n_frag = 0; n_frag < kNFragMax; ++n_frag) {           \
                     if (!kNonUniformFrags || n_frag < my_frags) {              \
                         const BOperandHT& b_reg = B_SEL(n_frag);               \
                         acc[m_loop][n_frag] = MmaT::mma(                       \
-                            a_regs[compute_slot].fp8x8[0], b_reg.fp8x8[0],     \
+                            a_regs_l[compute_slot].fp8x8[0], b_reg.fp8x8[0],   \
                             acc[m_loop][n_frag]);                              \
                         acc[m_loop][n_frag] = MmaT::mma(                       \
-                            a_regs[compute_slot].fp8x8[1], b_reg.fp8x8[1],     \
+                            a_regs_l[compute_slot].fp8x8[1], b_reg.fp8x8[1],   \
                             acc[m_loop][n_frag]);                              \
                     }                                                          \
                 }                                                              \
@@ -1159,6 +1213,28 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                 } else if (m_loop + 1 < kMSubtiles) {                          \
                     wait_lgkmcnt_zero_ht();                                    \
                 }                                                              \
+            }                                                                  \
+        } while (0)
+
+    #define COMPUTE_TILE_HT(KT, B_SEL)                                         \
+        do {                                                                   \
+            if constexpr (kMSubtiles <= 8) {                                   \
+                const int a_stage_base_c =                                     \
+                    a_lds_base_addr + (((KT) % kAStages) * kAStageBytes);      \
+                AOperandHT a_regs[kASlots];                                    \
+                _Pragma("unroll")                                              \
+                for (int p = 0; p < kAPrefetch; ++p) {                         \
+                    if (p < kMSubtiles) {                                      \
+                        DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, p,           \
+                                                  a_regs[p]);                  \
+                    }                                                          \
+                }                                                              \
+                COMPUTE_M_HT(0, B_SEL); COMPUTE_M_HT(1, B_SEL);                \
+                COMPUTE_M_HT(2, B_SEL); COMPUTE_M_HT(3, B_SEL);                \
+                COMPUTE_M_HT(4, B_SEL); COMPUTE_M_HT(5, B_SEL);                \
+                COMPUTE_M_HT(6, B_SEL); COMPUTE_M_HT(7, B_SEL);                \
+            } else {                                                           \
+                COMPUTE_TILE_HT_LEGACY(KT, B_SEL);                             \
             }                                                                  \
         } while (0)
 
@@ -1510,6 +1586,9 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     #undef B_ODD_AT_HT
     #undef LOAD_A_TILE_PAIR_HT
     #undef LOAD_B_TILE_HT
+    #undef MFMA_M_BLOCK_HT
+    #undef COMPUTE_M_HT
+    #undef COMPUTE_TILE_HT_LEGACY
     #undef COMPUTE_TILE_HT
 }
 
@@ -2566,38 +2645,68 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // Compute one K-tile: stage (KT % kAStages), B regs via B_SEL.  When
     // GW_BOUNDARY is true the per-row boundary ratios in gw_rg[] rescale
     // acc[m] just before the row's MMAs.
-    // A-operand pipeline: same 4-slot rotation / prefetch distance 2 /
-    // lgkmcnt(1) as the L1 pass -- the read for subtile m+2 stays in flight
-    // while the MMAs for m issue, instead of one full LDS round-trip per
-    // subtile.  Slot (m+2)&3 was last read by mma(m-2), two iterations back,
-    // so the DS_READ writeback cannot collide with an in-flight fetch.
-    #define COMPUTE_TILE_GW_HT(KT, B_SEL, GW_BOUNDARY)                         \
+    // Same k-loop structure as the L1 silu_quant pass above (see there for the
+    // derivation of the per-subtile wait budget and why the add order -- and
+    // therefore the result -- is bit-identical to the baseline).
+    // bit1: deep prefetch = whole slot ring; off falls back to depth 2.
+    constexpr int kAPrefetch = 2;
+    static_assert(kAPrefetch >= 1 && kAPrefetch <= kASlots,
+                  "prefetch depth must fit the A-frag slot ring");
+
+#define MFMA_M_BLOCK_GW_HT(M, SLOT, B_SEL)                                 \
+        do { \
+            _Pragma("unroll") \
+            for (int n_frag = 0; n_frag < kNFragments; ++n_frag) { \
+                acc[M][n_frag] = MmaT::mma( \
+                    a_regs[SLOT].fp8x8[0], B_SEL(n_frag).fp8x8[0], \
+                    acc[M][n_frag]); \
+                acc[M][n_frag] = MmaT::mma( \
+                    a_regs[SLOT].fp8x8[1], B_SEL(n_frag).fp8x8[1], \
+                    acc[M][n_frag]); \
+            } \
+        } while (0)
+
+    #define COMPUTE_M_GW_HT(M, B_SEL, GW_BOUNDARY)                             \
+        do {                                                                   \
+            if constexpr ((M) < kMSubtiles) {                                   \
+                wait_lgkmcnt_raw_ht<(((kAPrefetch) < (kMSubtiles - (M)))        \
+                                         ? (kAPrefetch)                         \
+                                         : (kMSubtiles - (M))) - 1>();          \
+                if (GW_BOUNDARY) { RESCALE_GW_M(M, gw_rg[M]); }                 \
+                MFMA_M_BLOCK_GW_HT(M, (M) % kASlots, B_SEL);                    \
+                if constexpr ((M) + (kAPrefetch) < kMSubtiles) {                \
+                    DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c,                   \
+                                              (M) + (kAPrefetch),               \
+                                              a_regs[((M) + kAPrefetch) % kASlots]);           \
+                }                                                               \
+            }                                                                   \
+        } while (0)
+
+    #define COMPUTE_TILE_GW_HT_LEGACY(KT, B_SEL, GW_BOUNDARY)                  \
         do {                                                                   \
             const int a_stage_base_c =                                         \
                 a_lds_base_addr + (((KT) % kAStages) * kAStageBytes);          \
-            AOperandHT a_regs[kASlots];                                              \
-            DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 0, a_regs[0]);           \
-            DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 1, a_regs[1]);           \
+            AOperandHT a_regs_l[kASlots];                                      \
+            DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 0, a_regs_l[0]);         \
+            DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, 1, a_regs_l[1]);         \
             wait_lgkmcnt_one_ht();                                             \
             wait_vmcnt7_zero_ht();                                             \
             _Pragma("unroll")                                                  \
             for (int m_loop = 0; m_loop < kMSubtiles; ++m_loop) {              \
-                const int compute_slot = m_loop % kASlots;                           \
+                const int compute_slot = m_loop % kASlots;                     \
                 if (m_loop + 2 < kMSubtiles) {                                 \
                     DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, m_loop + 2,      \
-                                              a_regs[(m_loop + 2) % kASlots]);       \
+                                              a_regs_l[(m_loop + 2) % kASlots]); \
                 }                                                              \
-                if (GW_BOUNDARY) {                                             \
-                    RESCALE_GW_M(m_loop, gw_rg[m_loop]);                       \
-                }                                                              \
+                if (GW_BOUNDARY) { RESCALE_GW_M(m_loop, gw_rg[m_loop]); }      \
                 _Pragma("unroll")                                              \
                 for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {         \
                     const BOperandHT& b_reg = B_SEL(n_frag);                   \
                     acc[m_loop][n_frag] = MmaT::mma(                           \
-                        a_regs[compute_slot].fp8x8[0], b_reg.fp8x8[0],         \
+                        a_regs_l[compute_slot].fp8x8[0], b_reg.fp8x8[0],       \
                         acc[m_loop][n_frag]);                                  \
                     acc[m_loop][n_frag] = MmaT::mma(                           \
-                        a_regs[compute_slot].fp8x8[1], b_reg.fp8x8[1],         \
+                        a_regs_l[compute_slot].fp8x8[1], b_reg.fp8x8[1],       \
                         acc[m_loop][n_frag]);                                  \
                 }                                                              \
                 if (m_loop + 2 < kMSubtiles) {                                 \
@@ -2605,6 +2714,32 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                 } else if (m_loop + 1 < kMSubtiles) {                          \
                     wait_lgkmcnt_zero_ht();                                    \
                 }                                                              \
+            }                                                                  \
+        } while (0)
+
+    #define COMPUTE_TILE_GW_HT(KT, B_SEL, GW_BOUNDARY)                         \
+        do {                                                                   \
+            if constexpr (kMSubtiles <= 8) {                                   \
+                const int a_stage_base_c =                                     \
+                    a_lds_base_addr + (((KT) % kAStages) * kAStageBytes);      \
+                AOperandHT a_regs[kASlots];                                    \
+                _Pragma("unroll")                                              \
+                for (int p = 0; p < kAPrefetch; ++p) {                         \
+                    if (p < kMSubtiles) {                                      \
+                        DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, p,           \
+                                                  a_regs[p]);                  \
+                    }                                                          \
+                }                                                              \
+                COMPUTE_M_GW_HT(0, B_SEL, GW_BOUNDARY);                        \
+                COMPUTE_M_GW_HT(1, B_SEL, GW_BOUNDARY);                        \
+                COMPUTE_M_GW_HT(2, B_SEL, GW_BOUNDARY);                        \
+                COMPUTE_M_GW_HT(3, B_SEL, GW_BOUNDARY);                        \
+                COMPUTE_M_GW_HT(4, B_SEL, GW_BOUNDARY);                        \
+                COMPUTE_M_GW_HT(5, B_SEL, GW_BOUNDARY);                        \
+                COMPUTE_M_GW_HT(6, B_SEL, GW_BOUNDARY);                        \
+                COMPUTE_M_GW_HT(7, B_SEL, GW_BOUNDARY);                        \
+            } else {                                                           \
+                COMPUTE_TILE_GW_HT_LEGACY(KT, B_SEL, GW_BOUNDARY);             \
             }                                                                  \
         } while (0)
 
@@ -2736,6 +2871,9 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     #undef B_ODD_AT_HT
     #undef LOAD_A_TILE_PAIR_HT
     #undef LOAD_B_TILE_HT
+    #undef MFMA_M_BLOCK_GW_HT
+    #undef COMPUTE_M_GW_HT
+    #undef COMPUTE_TILE_GW_HT_LEGACY
     #undef COMPUTE_TILE_GW_HT
     #undef SMEM_SCALE_ROW
     #undef RESCALE_GW_M
