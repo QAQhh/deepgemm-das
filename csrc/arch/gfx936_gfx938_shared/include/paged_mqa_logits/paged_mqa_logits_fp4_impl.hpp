@@ -134,8 +134,8 @@ __device__ inline const uint8_t* paged_fp4_token(const PagedMqaFp4Args& a, int r
     }
 }
 
-// Match LightOp's finite BF16 decode domain, including subnormals. Invalid
-// MX scale 255 and FP4 values overflowing BF16 decode to zero in this API.
+// Match LightOp's finite BF16 conversion range, including subnormals. Invalid
+// MX scale 255 and FP4 values overflowing BF16 convert to zero in this API.
 __device__ inline double paged_fp4_exact(unsigned code, unsigned scale) {
     const unsigned m = code & 7;
     if (m == 0 || scale == 255)
@@ -228,11 +228,144 @@ struct PagedFp4Fallback {
     }
 };
 
+// FP16's expanded Q uses more registers. Defer its exceptional tiles until
+// those fragments are dead; the FP8 sequence can replay after each split.
+template <class Math>
+constexpr bool paged_fp4_defer_fallback = std::is_same_v<Math, PagedFp4Fp16>;
+
+// The converted Q fragments live only while scoring regular tiles. A wave
+// can remember up to 64 exceptional (row, tile) pairs in this window.
+template <class Math, int HT, int Rows, int TableBlock>
+__device__ __forceinline__ uint64_t paged_fp4_score_window(
+    PagedMqaFp4Args a, int first, const int (&length)[Rows], int reach, int first_split, int last_split) {
+    const int lane = threadIdx.x & 63, pos = lane & 15, group = lane >> 4;
+    constexpr bool Deferred = paged_fp4_defer_fallback<Math>;
+    const int wave = Deferred ? __builtin_amdgcn_readfirstlane(threadIdx.x >> 6) : threadIdx.x >> 6;
+    using Pending = std::conditional_t<Deferred, uint64_t, unsigned>;
+    Pending pending = 0;
+    typename Math::Fragment q[Rows][HT][Math::Steps];
+    float weight[Rows][HT][4];
+    bool normal[Rows];
+#pragma unroll
+    for (int i = 0; i < Rows; ++i) {
+        normal[i] = false;
+        if (first_split * 256 >= length[i])
+            continue;
+        normal[i] = true;
+#pragma unroll
+        for (int h = 0; h < HT; ++h) {
+            const int head = h * 16 + pos;
+            const unsigned sf = a.sf[int64_t(first + i) * a.heads + head];
+            normal[i] &= Math::normal(sf);
+            const int pivot = Math::pivot(sf), exp = (sf >> (group * 8)) & 255;
+            const auto bits = *reinterpret_cast<const PagedFp4Uint4*>(
+                a.q + (int64_t(first + i) * a.heads + head) * 64 + group * 16);
+#pragma unroll
+            for (int step = 0; step < Math::Steps; ++step)
+                q[i][h][step] = Math::convert(bits, step, exp, pivot);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float w = a.weights[int64_t(first + i) * a.weight_stride + h * 16 + j * 4 + group];
+                normal[i] &= Math::normal_weight(w);
+                weight[i][h][j] = Math::prepare_weight(w, __shfl(pivot, j * 4 + group, 64));
+            }
+        }
+        normal[i] = __all(normal[i]);
+    }
+    for (int split = first_split; split < last_split; ++split) {
+        PagedFp4Uint4 payload[4];
+        unsigned scales[4];
+#pragma unroll
+        for (int tile = 0; tile < 4; ++tile) {
+            const int t = split * 256 + wave * 64 + tile * 16 + pos;
+            payload[tile] = {0, 0, 0, 0};
+            scales[tile] = 0x7f7f7f7f;
+            if (t < reach) {
+                int offset;
+                const uint8_t* page = paged_fp4_token<TableBlock>(a, first, t, offset);
+                scales[tile] = *reinterpret_cast<const unsigned*>(page + 4096 + offset * 4);
+                payload[tile] = *reinterpret_cast<const PagedFp4Uint4*>(page + offset * 64 + group * 16);
+            }
+        }
+#pragma unroll
+        for (int tile = 0; tile < 4; ++tile) {
+            const int start = split * 256 + wave * 64 + tile * 16, t = start + pos;
+            if (start >= reach)
+                break;
+            const unsigned sf = scales[tile];
+            const int pivot = Math::pivot(sf), exp = (sf >> (group * 8)) & 255;
+            bool fast[Rows], any_fast = false;
+#pragma unroll
+            for (int i = 0; i < Rows; ++i) {
+                fast[i] = start < length[i] && normal[i] && __all(t >= length[i] || Math::normal(sf));
+                any_fast |= fast[i];
+                if (start < length[i] && !fast[i]) {
+                    const int split_offset = Deferred ? (split - first_split) * Rows * 4 : 0;
+                    pending |= Pending{1} << (split_offset + i * 4 + tile);
+                }
+            }
+            if (!any_fast)
+                continue;
+            auto bits = payload[tile];
+            PagedFp4Float4 dots[Rows][HT];
+#pragma unroll
+            for (int i = 0; i < Rows; ++i)
+#pragma unroll
+                for (int h = 0; h < HT; ++h)
+                    dots[i][h] = {0, 0, 0, 0};
+#pragma unroll
+            for (int step = 0; step < Math::Steps; step += Math::ConvertSteps) {
+                asm volatile("" : "+v"(bits) : "v"(dots[0][0]));
+                typename Math::Fragment k[Math::ConvertSteps];
+                Math::convert_block(bits, step, exp, pivot, k);
+#pragma unroll
+                for (int i = 0; i < Rows; ++i) {
+                    if (!fast[i])
+                        continue;
+#pragma unroll
+                    for (int j = 0; j < Math::ConvertSteps; ++j)
+#pragma unroll
+                        for (int h = 0; h < HT; ++h)
+                            dots[i][h] = Math::mma(k[j], q[i][h][step + j], dots[i][h]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < Rows; ++i) {
+                if (!fast[i])
+                    continue;
+                float sum = 0;
+#pragma unroll
+                for (int h = 0; h < HT; ++h)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        sum = fmaf(fmaxf(dots[i][h][j], 0.f), weight[i][h][j], sum);
+                sum += __shfl_xor(sum, 16, 64);
+                sum += __shfl_xor(sum, 32, 64);
+                if (group == 0 && t < length[i])
+                    a.output[int64_t(first + i) * a.output_stride + t] = Math::finish(sum, pivot);
+            }
+        }
+        if constexpr (!Deferred) {
+            if (pending) {
+                PagedFp4Fallback<HT> fallback;
+                do {
+                    const int work = __ffs(pending) - 1;
+                    pending &= pending - 1;
+                    const int row = first + work / 4;
+                    const int start = split * 256 + wave * 64 + (work % 4) * 16;
+                    fallback.score(a, row, start);
+                } while (pending);
+            }
+        }
+    }
+    return pending;
+}
+
 // Keep only one converted Q representation live. Each task reuses Q across
 // adjacent KV tiles. Exceptional values use the exact fallback below.
 template <class Math, int HT, int Rows = 1, int TableBlock = 64>
 __device__ __forceinline__ void paged_mqa_fp4_compute(PagedMqaFp4Args a) {
-    const int lane = threadIdx.x & 63, pos = lane & 15, group = lane >> 4, wave = threadIdx.x >> 6;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
     // Use shorter grid tasks when four splits would leave resident CTAs idle.
     const int splits = !a.schedule && gridDim.x > uint64_t(a.routes) * ((int64_t(a.width) + 1023) / 1024) ? 1 : 4;
     const int chunks = (int64_t(a.width) + splits * 256 - 1) / (splits * 256);
@@ -260,105 +393,25 @@ __device__ __forceinline__ void paged_mqa_fp4_compute(PagedMqaFp4Args a) {
             }
             if (split0 * 256 >= reach)
                 continue;
-            typename Math::Fragment q[Rows][HT][Math::Steps];
-            float weight[Rows][HT][4];
-            bool normal[Rows];
-#pragma unroll
-            for (int i = 0; i < Rows; ++i) {
-                normal[i] = false;
-                if (split0 * 256 >= length[i])
-                    continue;
-                normal[i] = true;
-#pragma unroll
-                for (int h = 0; h < HT; ++h) {
-                    const int head = h * 16 + pos;
-                    const unsigned sf = a.sf[int64_t(first + i) * a.heads + head];
-                    normal[i] &= Math::normal(sf);
-                    const int pivot = Math::pivot(sf), exp = (sf >> (group * 8)) & 255;
-                    const auto bits = *reinterpret_cast<const PagedFp4Uint4*>(
-                        a.q + (int64_t(first + i) * a.heads + head) * 64 + group * 16);
-#pragma unroll
-                    for (int step = 0; step < Math::Steps; ++step)
-                        q[i][h][step] = Math::convert(bits, step, exp, pivot);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float w = a.weights[int64_t(first + i) * a.weight_stride + h * 16 + j * 4 + group];
-                        normal[i] &= Math::normal_weight(w);
-                        weight[i][h][j] = Math::prepare_weight(w, __shfl(pivot, j * 4 + group, 64));
-                    }
-                }
-                normal[i] = __all(normal[i]);
-            }
-            for (int split = split0; split < ::min(split1, (reach + 255) / 256); ++split) {
-                PagedFp4Uint4 payload[4];
-                unsigned scales[4];
-#pragma unroll
-                for (int tile = 0; tile < 4; ++tile) {
-                    const int t = split * 256 + wave * 64 + tile * 16 + pos;
-                    payload[tile] = {0, 0, 0, 0};
-                    scales[tile] = 0x7f7f7f7f;
-                    if (t < reach) {
-                        int offset;
-                        const uint8_t* page = paged_fp4_token<TableBlock>(a, first, t, offset);
-                        scales[tile] = *reinterpret_cast<const unsigned*>(page + 4096 + offset * 4);
-                        payload[tile] = *reinterpret_cast<const PagedFp4Uint4*>(page + offset * 64 + group * 16);
-                    }
-                }
-#pragma unroll
-                for (int tile = 0; tile < 4; ++tile) {
-                    const int start = split * 256 + wave * 64 + tile * 16, t = start + pos;
-                    if (start >= reach)
-                        break;
-                    const unsigned sf = scales[tile];
-                    const int pivot = Math::pivot(sf), exp = (sf >> (group * 8)) & 255;
-                    bool fast[Rows], any_fast = false;
-#pragma unroll
-                    for (int i = 0; i < Rows; ++i) {
-                        fast[i] = start < length[i] && normal[i] && __all(t >= length[i] || Math::normal(sf));
-                        any_fast |= fast[i];
-                        if (lane == 0 && start < length[i])
-                            a.exceptional[int64_t(first + i) * a.tiles + start / 16] = !fast[i];
-                    }
-                    if (!any_fast)
+            const int last_split = ::min(split1, (reach + 255) / 256);
+            if constexpr (!paged_fp4_defer_fallback<Math>) {
+                paged_fp4_score_window<Math, HT, Rows, TableBlock>(a, first, length, reach, split0, last_split);
+            } else {
+                constexpr int SplitsPerWindow = 64 / (Rows * 4);
+                for (int window = split0; window < last_split; window += SplitsPerWindow) {
+                    uint64_t pending = paged_fp4_score_window<Math, HT, Rows, TableBlock>(
+                        a, first, length, reach, window, ::min(window + SplitsPerWindow, last_split));
+                    if (!pending)
                         continue;
-                    auto bits = payload[tile];
-                    PagedFp4Float4 dots[Rows][HT];
-#pragma unroll
-                    for (int i = 0; i < Rows; ++i)
-#pragma unroll
-                        for (int h = 0; h < HT; ++h)
-                            dots[i][h] = {0, 0, 0, 0};
-#pragma unroll
-                    for (int step = 0; step < Math::Steps; step += Math::ConvertSteps) {
-                        asm volatile("" : "+v"(bits) : "v"(dots[0][0]));
-                        typename Math::Fragment k[Math::ConvertSteps];
-                        Math::convert_block(bits, step, exp, pivot, k);
-#pragma unroll
-                        for (int i = 0; i < Rows; ++i) {
-                            if (!fast[i])
-                                continue;
-#pragma unroll
-                            for (int j = 0; j < Math::ConvertSteps; ++j)
-#pragma unroll
-                                for (int h = 0; h < HT; ++h)
-                                    dots[i][h] = Math::mma(k[j], q[i][h][step + j], dots[i][h]);
-                        }
-                    }
-#pragma unroll
-                    for (int i = 0; i < Rows; ++i) {
-                        if (!fast[i])
-                            continue;
-                        float sum = 0;
-#pragma unroll
-                        for (int h = 0; h < HT; ++h)
-#pragma unroll
-                            for (int j = 0; j < 4; ++j)
-                                sum = fmaf(fmaxf(dots[i][h][j], 0.f), weight[i][h][j], sum);
-                        sum += __shfl_xor(sum, 16, 64);
-                        sum += __shfl_xor(sum, 32, 64);
-                        if (group == 0 && t < length[i])
-                            a.output[int64_t(first + i) * a.output_stride + t] = Math::finish(sum, pivot);
-                    }
+                    PagedFp4Fallback<HT> fallback;
+                    do {
+                        const int work = __builtin_ctzll(pending);
+                        pending &= pending - 1;
+                        const int split = window + work / (Rows * 4);
+                        const int row = first + (work / 4) % Rows;
+                        const int start = split * 256 + wave * 64 + (work % 4) * 16;
+                        fallback.score(a, row, start);
+                    } while (pending);
                 }
             }
         }
@@ -443,7 +496,8 @@ struct PagedFp4Small {
 // A small grid covers every visible tile directly. Larger grids consume the
 // persistent schedule; both retain the same lengths and row grouping semantics.
 template <class Math, int HT, int Rows = 1, int TableBlock = 64, bool Small = false>
-__global__ void paged_mqa_fp4_kernel(PagedMqaFp4Args a) {
+__global__ __launch_bounds__(paged_fp4_defer_fallback<Math> ? 256 : 1024)
+void paged_mqa_fp4_kernel(PagedMqaFp4Args a) {
     if constexpr (!Small) {
         paged_mqa_fp4_compute<Math, HT, Rows, TableBlock>(a);
     } else {
@@ -460,31 +514,6 @@ __global__ void paged_mqa_fp4_kernel(PagedMqaFp4Args a) {
                 if (i < count && start < ::min(a.width, a.lens[row]))
                     scorer.score(a, row, start);
             }
-        }
-    }
-}
-
-template <int HT>
-__global__ void paged_mqa_fp4_exception_kernel(PagedMqaFp4Args a) {
-    const int lane = threadIdx.x & 63;
-    PagedFp4Fallback<HT> fallback;
-    // One flag per lane, so normal traffic scans contiguous bytes rather than
-    // serially issuing a wave-wide load for every 16-token tile.
-    for (int64_t base = int64_t(blockIdx.x) * 256 + (threadIdx.x & ~63); base < int64_t(a.rows) * a.tiles;
-         base += int64_t(gridDim.x) * 256) {
-        const int64_t probe = base + lane;
-        bool active = false;
-        if (probe < int64_t(a.rows) * a.tiles) {
-            const int row = probe / a.tiles, start = (probe % a.tiles) * 16;
-            if (start < ::min(a.width, a.lens[row]))
-                active = a.exceptional[probe];
-        }
-        unsigned long long pending = __ballot(active);
-        while (pending) {
-            const int64_t task = base + __ffsll(pending) - 1;
-            pending &= pending - 1;
-            const int row = task / a.tiles, start = (task % a.tiles) * 16;
-            fallback.score(a, row, start);
         }
     }
 }
@@ -507,8 +536,6 @@ static void paged_fp4_launch_typed(PagedMqaFp4Args a, int device, hipStream_t st
                                 false);
     }
     paged_mqa_fp4_kernel<Math, HT, Rows, TableBlock, Small><<<grid, 256, 0, stream>>>(a);
-    if constexpr (!Small)
-        paged_mqa_fp4_exception_kernel<HT><<<grid, 256, 0, stream>>>(a);
 }
 
 template <class Math, int HT, int Rows = 1, int TableBlock = 64>

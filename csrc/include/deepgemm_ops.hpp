@@ -242,7 +242,7 @@
         py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"), \
         py::arg("context_lens"), py::arg("block_table"), py::arg("max_model_len"), \
         py::arg("out") = std::nullopt, py::arg("clean_logits") = true, \
-        py::arg("implementation") = "auto", py::arg("kernel_id") = -1, py::arg("is_prefill") = false); \
+        py::arg("is_prefill") = false); \
     m.def("page_mqa_logits_sparse_mask", &deepgemm::page_mqa_logits_sparse_mask, "Sparse paged MQA logits", \
         py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"), \
         py::arg("context_lens"), py::arg("block_table"), py::arg("max_model_len"), \

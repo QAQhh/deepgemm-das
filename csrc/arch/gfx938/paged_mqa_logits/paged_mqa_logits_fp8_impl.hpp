@@ -1,13 +1,11 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 
-#include "../../gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_impl.hpp"
+#include "paged_mqa_logits/paged_mqa_logits_impl.hpp"
 
 namespace deepgemm {
 
 typedef uint8_t fp8_t;
-typedef fp8_t fp8x2 __attribute__((ext_vector_type(2)));
-typedef fp8_t fp8x4 __attribute__((ext_vector_type(4)));
 typedef fp8_t fp8x8 __attribute__((ext_vector_type(8)));
 typedef fp8_t fp8x16 __attribute__((ext_vector_type(16)));
 
@@ -128,6 +126,36 @@ inline __device__ __forceinline__ float fp32_mov_dpp(const float value) {
     } data = {value};
     data.bits = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(data.bits, kDppCtrl, 0xf, 0xf, true));
     return data.fp32;
+}
+
+// Shared 16-token MLS scoring for regular and packed pages.
+template<int HeadTiles, bool E4M3 = true>
+__device__ __forceinline__ void score_fp8_mls_fragments(
+    const f8x16_t (&q)[HeadTiles][2], const f8x16_t (&k)[2],
+    const float* weights, fp32x4& scores) {
+    fp32x4 accumulators[HeadTiles] = {};
+    #pragma unroll
+    for (int h = 0; h < HeadTiles; ++h) {
+        #pragma unroll
+        for (int d = 0; d < 2; ++d) {
+            builtin_fp8_mmac_mls<E4M3>(q[h][d].front, k[d].front, accumulators[h]);
+            builtin_fp8_mmac_mls<E4M3>(q[h][d].rear, k[d].rear, accumulators[h]);
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < HeadTiles; ++h) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c)
+            scores[c] += fmaxf(accumulators[h][c], 0.f) * weights[h];
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float value = scores[c];
+        value += fp32_mov_dpp<0xb1>(value);
+        value += fp32_mov_dpp<0x4e>(value);
+        value += __shfl_xor(value, 4, 16);
+        scores[c] = value + fp32_mov_dpp<0x128>(value);
+    }
 }
 
 // gfx938 FP8 regular-page kernel. MLS and ds_read_matrix_trans load the Q/KV operands, while DPP moves handle three
@@ -325,32 +353,8 @@ __device__ __forceinline__ void paged_mqa_logits_fp8_persistent_tile_loop(const 
                 }
             }
 
-            fp32x4 acc[Q_ITER];
-            CLEAR_ACC(acc, Q_ITER);
-            #pragma unroll
-            for (int q_iter = 0; q_iter < Q_ITER; ++q_iter) {
-                builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][0].front, reg_kv_operand[0].front, acc[q_iter]);
-                builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][0].rear, reg_kv_operand[0].rear, acc[q_iter]);
-                builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][1].front, reg_kv_operand[1].front, acc[q_iter]);
-                builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][1].rear, reg_kv_operand[1].rear, acc[q_iter]);
-            }
-
-            fp32x4 sums = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (int q_iter = 0; q_iter < Q_ITER; ++q_iter) {
-                #pragma unroll
-                for (int component = 0; component < 4; ++component) {
-                    sums[component] += fmaxf(acc[q_iter][component], 0.0f) * reg_weights[q_iter];
-                }
-            }
-
-            #pragma unroll
-            for (int component = 0; component < 4; ++component) {
-                sums[component] += fp32_mov_dpp<0xb1>(sums[component]);
-                sums[component] += fp32_mov_dpp<0x4e>(sums[component]);
-                sums[component] += __shfl_xor(sums[component], 4, Q_TILE);
-                sums[component] += fp32_mov_dpp<0x128>(sums[component]);
-            }
+            fp32x4 sums = {};
+            score_fp8_mls_fragments<Q_ITER, is_e4m3>(reg_q_operand, reg_kv_operand, reg_weights, sums);
 
             if (lane_idx % Q_TILE == 0) {
                 #pragma unroll
@@ -388,8 +392,7 @@ __device__ __forceinline__ void paged_mqa_logits_fp8_persistent_tile_loop(const 
 
 template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 128, int BLOCK_KV = 64, int kBatchSplit,
           int kNumWarps = 4, int kTokensPerWarp = BLOCK_KV>
-__attribute__((amdgpu_flat_work_group_size(1, 512)))
-__global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, const float* kv_block_scales,
+__device__ __forceinline__ void paged_mqa_logits_fp8_load_pages(const Element* q, const Element* kv_block, const float* kv_block_scales,
                                      const float* weights, const int batch_size, const int num_kv_blocks,
                                      const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
                                      const uint64_t block_table_stride, const int* context_lens, float* logits,
@@ -600,32 +603,8 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
             }
         }
 
-        fp32x4 acc[Q_ITER];
-        CLEAR_ACC(acc, Q_ITER);
-        #pragma unroll
-        for (int q_iter = 0; q_iter < Q_ITER; ++q_iter) {
-            builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][0].front, reg_kv_operand[0].front, acc[q_iter]);
-            builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][0].rear, reg_kv_operand[0].rear, acc[q_iter]);
-            builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][1].front, reg_kv_operand[1].front, acc[q_iter]);
-            builtin_fp8_mmac_mls<is_e4m3>(reg_q_operand[q_iter][1].rear, reg_kv_operand[1].rear, acc[q_iter]);
-        }
-
-        fp32x4 sums = {0.0f, 0.0f, 0.0f, 0.0f};
-        #pragma unroll
-        for (int q_iter = 0; q_iter < Q_ITER; ++q_iter) {
-            #pragma unroll
-            for (int component = 0; component < 4; ++component) {
-                sums[component] += fmaxf(acc[q_iter][component], 0.0f) * reg_weights[q_iter];
-            }
-        }
-
-        #pragma unroll
-        for (int component = 0; component < 4; ++component) {
-            sums[component] += fp32_mov_dpp<0xb1>(sums[component]);
-            sums[component] += fp32_mov_dpp<0x4e>(sums[component]);
-            sums[component] += __shfl_xor(sums[component], 4, Q_TILE);
-            sums[component] += fp32_mov_dpp<0x128>(sums[component]);
-        }
+        fp32x4 sums = {};
+        score_fp8_mls_fragments<Q_ITER, is_e4m3>(reg_q_operand, reg_kv_operand, reg_weights, sums);
 
         if (lane_idx % Q_TILE == 0) {
             #pragma unroll
@@ -662,8 +641,7 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
 
 template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 128, int BLOCK_KV = 4,
           int kTokensPerWarp = 64, int kNumWarps = 4>
-__attribute__((amdgpu_flat_work_group_size(1, 512)))
-__global__ void paged_mqa_logits_fp8_small_block(
+__device__ __forceinline__ void paged_mqa_logits_fp8_load_subpages(
     const Element* q, const Element* kv_block, const float* kv_block_scales, const float* weights, const int batch_size,
     const int num_kv_blocks, const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
     const uint64_t block_table_stride, const int* context_lens, float* logits, const int* block_table,
@@ -681,7 +659,6 @@ __global__ void paged_mqa_logits_fp8_small_block(
     static constexpr int KV_ITER = kTokensPerWarp / KV_TILE;
     static constexpr int PAGES_PER_WARP = kTokensPerWarp / BLOCK_KV;
     static constexpr int SUBPAGES_PER_TILE = KV_TILE / BLOCK_KV;
-    static constexpr int Stages = kHeadDim / K_TILE;
     static_assert((BLOCK_KV == 4 || BLOCK_KV == 8) && kTokensPerWarp == 64, "Invalid small BLOCK_KV");
 
     extern __shared__ __align__(kSwizzleAlignment) uint8_t smem_buffer[];
@@ -843,7 +820,7 @@ __global__ void paged_mqa_logits_fp8_small_block(
         for (int subpage = 0; subpage < SUBPAGES_PER_TILE; ++subpage) {
             const int page_delta = load_kv_iter * SUBPAGES_PER_TILE + subpage;
             const int current_block_idx = kv_block_idx[page_delta];
-            auto gKv = kv_block + (int64_t)current_block_idx * BLOCK_KV * (kHeadDim + 4);
+            const auto* gKv = kv_block + static_cast<int64_t>(current_block_idx) * kv_cache_stride_bytes;
 
             long glob_kv_desc[2];
             glob_kv_desc[0] = *reinterpret_cast<const long*>(&gKv);
@@ -884,9 +861,9 @@ __global__ void paged_mqa_logits_fp8_small_block(
         for (int subpage = 0; subpage < SUBPAGES_PER_TILE; ++subpage) {
             const int page_delta = load_kv_iter * SUBPAGES_PER_TILE + subpage;
             const int current_block_idx = kv_block_idx[page_delta];
-            auto gKv = current_block_idx != -1
-                           ? kv_block + (int64_t)current_block_idx * BLOCK_KV * (kHeadDim + 4)
-                           : kv_block;
+            const auto* gKv = current_block_idx != -1
+                                  ? kv_block + static_cast<int64_t>(current_block_idx) * kv_cache_stride_bytes
+                                  : kv_block;
 
             long glob_kv_desc[2];
             glob_kv_desc[0] = *reinterpret_cast<const long*>(&gKv);
@@ -1015,14 +992,30 @@ __global__ void paged_mqa_logits_fp8_small_block(
     }
     __syncthreads();
 
-    float permuted_result = smem_write_back[lane_idx];
-
-    auto seq_kv_offset = base_seq_kv_offset + lane_idx;
+    const auto seq_kv_offset = base_seq_kv_offset + lane_idx;
+    if (seq_kv_offset >= logits_stride)
+        return;
     if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
-        logits[base_logits_offset + seq_kv_offset] = permuted_result;
+        logits[base_logits_offset + seq_kv_offset] = smem_write_back[lane_idx];
     } else if (clean_logits || seq_kv_offset < context_len) {
         logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
+}
+
+template <typename Element, int Next, int Heads, int Page>
+__attribute__((amdgpu_flat_work_group_size(1, 512)))
+__global__ void paged_mqa_logits_fp8(
+    const Element* q, const Element* kv, const float* scales, const float* weights, int batch, int num_pages,
+    uint64_t kv_stride, uint64_t logits_stride, uint64_t table_stride, const int* lens, float* logits,
+    const int* table, bool clean) {
+    constexpr int Warps = kPagedMqaWarps;
+    constexpr int TokensPerWave = kPagedMqaTokensPerWave;
+    if constexpr (Page < 16)
+        paged_mqa_logits_fp8_load_subpages<Element, Next, Heads, 128, Page, TokensPerWave, Warps>(
+            q, kv, scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, table, clean);
+    else
+        paged_mqa_logits_fp8_load_pages<Element, Next, Heads, 128, Page, Page * Warps, Warps, TokensPerWave>(
+            q, kv, scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, table, clean);
 }
 
 } // namespace deepgemm

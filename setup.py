@@ -51,7 +51,6 @@ GFX936_GFX938_SHARED_SOURCES = [
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_sparse_mqa.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_sparse.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_grouped_sparse.cu',
-    './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/opus/paged_mqa_logits_opus.cu',
     'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32.cu',
     'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_contiguous_pair32.cu',
     'csrc/arch/gfx936_gfx938_shared/mega_mhc.cu',
@@ -81,6 +80,7 @@ GFX928_SOURCES = [
 
 
 GFX936_SOURCES = [
+    './csrc/arch/gfx936/paged_mqa_logits/paged_mqa_logits_fp8.cu',
     './csrc/arch/gfx936/wfp4a16_contiguous_launch.cu',
     './csrc/arch/gfx936/wfp4a16_masked_launch.cu',
     './csrc/arch/gfx936/tf32_hc_prenorm_gemm.cu',
@@ -94,7 +94,7 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_prefill_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_grouped_sparse_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_fp8.cu',
-    './csrc/arch/gfx938/paged_mqa_logits/opus/paged_mqa_logits_opus_fp8.cu',
+    './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_mls.cu',
     './csrc/arch/gfx938/asm_m_grouped_fp8_gemm_nt_contiguous.cu',
     './csrc/arch/gfx938/einsum.cu',
     './csrc/arch/gfx938/fp8_gemm.cu',
@@ -765,12 +765,11 @@ class BuildReleaseExtension(BuildExtension):
                                 shlex.quote(flag)
                                 for flag in _get_rocm_arch_flags_for_archs(source_archs, cuda_post_cflags)
                             ]
-                            # Preserve the imported OPUS HCU kernel's JIT device-code flags.
-                            if os.path.splitext(os.path.basename(source))[0] in (
-                                'paged_mqa_logits_opus', 'paged_mqa_logits_opus_fp8',
-                            ):
+                            source_stem = os.path.splitext(os.path.normpath(source))[0]
+                            paged_mqa_mls = source_stem.endswith('/gfx938/paged_mqa_logits/paged_mqa_logits_mls')
+                            if paged_mqa_mls or source_stem.endswith('/gfx936/paged_mqa_logits/paged_mqa_logits_fp8'):
                                 arch_flags += [
-                                    '-std=c++20', '-fgpu-flush-denormals-to-zero',
+                                    '-std=c++20',
                                     '-fno-offload-uniform-block',
                                     '-mllvm', '-amdgpu-kernarg-preload-count=16',
                                     '-mllvm', '-lsr-drop-solution=1',
@@ -780,6 +779,9 @@ class BuildReleaseExtension(BuildExtension):
                                     '-mllvm', '-enable-post-misched=0',
                                     '-mllvm', '-support-768-vgprs=false',
                                 ]
+                            # The MLS kernels retain their original FP32 denormal mode.
+                            if paged_mqa_mls:
+                                arch_flags.append('-fgpu-flush-denormals-to-zero')
                             for variant in _source_path_variants(source):
                                 cuda_arch_flags_by_source[variant] = arch_flags
                     cuda_cflags = [shlex.quote(f) for f in common_cflags]

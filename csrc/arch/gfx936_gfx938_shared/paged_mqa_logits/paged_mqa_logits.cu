@@ -1,29 +1,26 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "paged_mqa_logits/cta_schedule.h"
 #include "paged_mqa_logits/paged_mqa_logits.h"
-#include "paged_mqa_logits_dispatch.hpp"
-#include "paged_mqa_logits_impl.hpp"
-#include "paged_mqa_logits_fp4_impl.hpp"
-#include "paged_mqa_logits_int8_impl.hpp"
+#include "paged_mqa_logits/paged_mqa_logits_dispatch.hpp"
+#include "paged_mqa_logits/paged_mqa_logits_impl.hpp"
+#include "paged_mqa_logits/paged_mqa_logits_fp4_impl.hpp"
+#include "paged_mqa_logits/paged_mqa_logits_int8_impl.hpp"
 
 #include "hip/hip_runtime.h"
 #include "hip/hip_fp16.h"
-#include "ATen/Dispatch.h"
 #include <algorithm>
-
 
 namespace deepgemm {
 
-torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
-                                      const torch::Tensor& fused_kv_cache,
-                                      const torch::Tensor& weights,
-                                      const torch::Tensor& context_lens,
-                                      const torch::Tensor& block_table,
-                                      const int& max_context_len,
-                                      const bool& clean_logits,
-                                      std::optional<torch::Tensor> supplied_output) {
-
-    // Declare these variables explicitly to avoid mis-binding in kernel launch lambdas
+torch::Tensor launch_paged_mqa_logits(
+    const torch::Tensor& q,
+    const torch::Tensor& fused_kv_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    int max_context_len,
+    bool clean_logits,
+    const std::optional<torch::Tensor>& supplied_output) {
     int batch_size, next_n, num_heads, head_dim;
     int num_kv_blocks, block_kv, num_heads_kv, head_dim_with_sf;
 
@@ -57,7 +54,6 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
 
     torch::Tensor kv_cache_scales;
     torch::Tensor kv_cache;
-    const bool q_is_fp8 = q.scalar_type() == torch::kFloat8_e4m3fn || q.scalar_type() == torch::kFloat8_e5m2;
     const bool kv_is_fp8 = fused_kv_cache.scalar_type() == torch::kByte;
     const bool q_is_int8 = q.scalar_type() == torch::kInt8;
     const bool kv_is_int8 = fused_kv_cache.scalar_type() == torch::kInt8;
@@ -65,7 +61,7 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
 
     if (kv_is_quantized) {
         TORCH_CHECK(head_dim_with_sf == head_dim + static_cast<int>(sizeof(float)));
-        TORCH_CHECK(kv_is_int8 ? q_is_int8 : (q_is_fp8 || q.scalar_type() == torch::kBFloat16));
+        TORCH_CHECK(kv_is_int8 ? q_is_int8 : q.scalar_type() == torch::kBFloat16);
         const auto kv_dtype = kv_is_int8 ? torch::kInt8 : torch::kFloat8_e4m3fn;
 
         kv_cache = torch::from_blob(
@@ -82,9 +78,9 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
             torch::TensorOptions().dtype(torch::kFloat32)
         );
     } else {
-        TORCH_CHECK(!q_is_fp8 && !q_is_int8);
+        TORCH_CHECK(!q_is_int8);
         TORCH_CHECK(fused_kv_cache.scalar_type() == torch::kFloat16 ||
-                            fused_kv_cache.scalar_type() == torch::kBFloat16);
+                    fused_kv_cache.scalar_type() == torch::kBFloat16);
         kv_cache = torch::from_blob(
             fused_kv_cache.data_ptr(),
             {num_kv_blocks, block_kv, head_dim},
@@ -93,242 +89,141 @@ torch::Tensor paged_mqa_logits_native(const torch::Tensor& q,
         );
     }
 
-    constexpr int num_math_warp_groups = 4;
+    constexpr int num_math_warp_groups = kPagedMqaWarps;
     constexpr int mmac_row_tile = 16;
-    constexpr int kTokensPerWarp = 64;
+    constexpr int kTokensPerWarp = kPagedMqaTokensPerWave;
     constexpr int kTokensPerCta = kTokensPerWarp * num_math_warp_groups;
 
-    const bool use_bf16_q_fp8_kv = kv_is_fp8 && q.scalar_type() == torch::kBFloat16;
-    // DeepGemm's supplied-output contract is contiguous with the exact requested width.
-    // The regular kernels mask the final tile, so they can write it directly.
-    // The small-block kernels retain their original padded-output allocation.
-    TORCH_CHECK(!supplied_output || block_kv >= mmac_row_tile,
-                "deep_gemm: supplied output requires BLOCK_KV >= 16");
+    // Subpage stores need padded storage even when the caller supplies an output.
+    const bool use_supplied_output = supplied_output && block_kv >= mmac_row_tile;
     const int64_t output_alignment = block_kv < mmac_row_tile ? kTokensPerCta : block_kv;
-    const int64_t aligned_max_context_len = supplied_output ? max_context_len :
+    const int64_t aligned_max_context_len = use_supplied_output ? max_context_len :
         align(static_cast<int64_t>(max_context_len), output_alignment);
 
-    // Both variants initialize their required positions in the kernel.
-    torch::Tensor logits = supplied_output ? *supplied_output :
-        torch::empty({batch_size * next_n, aligned_max_context_len}, q.options().dtype(torch::kFloat));
-    if (!supplied_output) {
-        logits = logits.slice(-1, 0, max_context_len);
-    }
+    torch::Tensor logits = use_supplied_output ? *supplied_output :
+        torch::empty({batch_size * next_n, aligned_max_context_len}, q.options().dtype(torch::kFloat))
+            .slice(-1, 0, max_context_len);
 
     // Shared memory required by the Q cache and KV pipeline.
-    // for fp8: prefetch_seq_kv_stage = 2, k_tile = 64;
     // for fp16: prefetch_seq_kv_stage = 1, k_tile = 32;
     // smem_per_warp = prefetch_seq_kv_stage * head_dim * seq_kv_tile(16) * sizeof(T) = 32 * head_dim
     const int smem_kv_pipe_size = num_math_warp_groups * 32 * head_dim;
     const int smem_q_cache_size = num_heads * head_dim * static_cast<int>(q.element_size());
     // The BF16/FP16 kernels reuse the Q cache for weights when a full four-wave H64 Q tile fills LDS. Quantized-Q
     // kernels retain Q, weights, and scales together until all three have been consumed.
-    const bool weights_reuse_q_cache = !q_is_fp8 && !q_is_int8 && num_heads >= mmac_row_tile * num_math_warp_groups;
+    const bool weights_reuse_q_cache = !q_is_int8 && num_heads >= mmac_row_tile * num_math_warp_groups;
     const int smem_weight_cache_size =
         weights_reuse_q_cache ? 0 : num_heads * static_cast<int>(sizeof(float));
     const int smem_scale_cache_size =
-        (q_is_fp8 || q_is_int8) ? num_math_warp_groups * 64 * static_cast<int>(sizeof(float)) : 0;
+        q_is_int8 ? num_math_warp_groups * 64 * static_cast<int>(sizeof(float)) : 0;
     const int smem_cache_size = smem_q_cache_size + smem_weight_cache_size + smem_scale_cache_size;
 
-    const int smem_size =
-        (block_kv < 16 ? (smem_kv_pipe_size > smem_cache_size ? smem_kv_pipe_size : smem_cache_size)
-                       : smem_kv_pipe_size);
+    const int smem_size = block_kv < mmac_row_tile ? std::max(smem_kv_pipe_size, smem_cache_size) : smem_kv_pipe_size;
     // The page-table shape is a fixed upper bound even when graph replay changes
-    // device context lengths. Output stride/width and backend selection stay independent.
+    // device context lengths. Output stride and launch width are independent.
     const int64_t launch_tokens = clean_logits ? max_context_len :
         std::min<int64_t>(max_context_len, static_cast<int64_t>(max_block_len) * block_kv);
     const int max_chunk_size = ceil_div(launch_tokens, int64_t{kTokensPerCta});
 
-    // Dispatch implementation
-    dim3 grid = {(uint32_t)max_chunk_size, (uint32_t)batch_size, 1};
     const dim3 multi_next_grid = {(uint32_t)max_chunk_size, (uint32_t)batch_size, 1};
-    const auto make_multi_next_legacy_grid = [&](int dispatched_next_n) {
+    const auto make_per_query_grid = [&](int dispatched_next_n) {
         return dim3{(uint32_t)(max_chunk_size * dispatched_next_n), (uint32_t)batch_size, 1};
     };
-    dim3 block = {(uint32_t)(num_math_warp_groups * WARP_SIZE_GPU), 1, 1};
+    const dim3 block = {(uint32_t)(num_math_warp_groups * WARP_SIZE_GPU), 1, 1};
 
     const auto stream = at::hip::getCurrentHIPStream();
 
     if (!kv_is_quantized) {
-        AT_DISPATCH_FLOATING_TYPES_AND2(
-                at::ScalarType::Half,
-                at::ScalarType::BFloat16,
-                q.scalar_type(),
-                "paged_mqa_float16",
-                ([&] {
-                    DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
-                        DISPATCH_MULTI_NEXT_N(next_n, NEXT_N, [&] {
-                            const dim3 legacy_grid = make_multi_next_legacy_grid(NEXT_N);
-                            DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
-                                constexpr bool kPageMajor = BLOCK_KV >= 16;
-                                constexpr bool kSmallHead = NUM_HEADS <= 16;
-                                constexpr bool kUseRegKv =
-                                    kPageMajor && kSmallHead && (NEXT_N == 3 || NEXT_N == 4);
-                                constexpr bool kUseLdsKv =
-                                    kPageMajor && NEXT_N >= 2 && (NEXT_N <= 3 || kSmallHead);
-                                // The one-CTA multi-next launch regresses stably for
-                                // N2/H64, so this new optimization keeps that shape
-                                // on the pre-existing legacy path.
-                                constexpr bool kN2WideHeadNeedsLegacy =
-                                    NEXT_N == 2 && NUM_HEADS == 64;
-                                constexpr bool kUseLdsKvMultiNext =
-                                    kUseLdsKv && !kN2WideHeadNeedsLegacy;
-
-                                if constexpr (kUseRegKv) {
-                                    dim3 multi_next_block = {(uint32_t)(4 * WARP_SIZE_GPU), 1, 1};
-                                    paged_mqa_logits_multi_next_reg_qw<
-                                        scalar_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, true>
-                                        <<<multi_next_grid, multi_next_block, 0, stream>>>(
-                                            reinterpret_cast<scalar_t*>(q.data_ptr()),
-                                            reinterpret_cast<scalar_t*>(kv_cache.data_ptr()),
-                                            weights.data_ptr<float>(), batch_size,
-                                            num_kv_blocks, kv_cache_stride_bytes, aligned_max_context_len,
-                                            block_table_stride, context_lens.data_ptr<int32_t>(),
-                                            logits.data_ptr<float>(),
-                                            block_table.data_ptr<int32_t>(),
-                                            clean_logits);
-                                } else if constexpr (kUseLdsKvMultiNext) {
-                                    dim3 multi_next_block = {(uint32_t)(4 * WARP_SIZE_GPU), 1, 1};
-                                    constexpr int multi_next_smem_size = 4 * 16 * 128 * sizeof(scalar_t);
-                                    paged_mqa_logits_multi_next_reg_qw<
-                                        scalar_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV>
-                                        <<<multi_next_grid, multi_next_block, multi_next_smem_size, stream>>>(
-                                            reinterpret_cast<scalar_t*>(q.data_ptr()),
-                                            reinterpret_cast<scalar_t*>(kv_cache.data_ptr()),
-                                            weights.data_ptr<float>(), batch_size,
-                                            num_kv_blocks, kv_cache_stride_bytes, aligned_max_context_len,
-                                            block_table_stride, context_lens.data_ptr<int32_t>(),
-                                            logits.data_ptr<float>(),
-                                            block_table.data_ptr<int32_t>(),
-                                            clean_logits);
-                                } else if constexpr (BLOCK_KV < 16) {
-                                    paged_mqa_logits_small_block<
-                                        scalar_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV,
-                                        kTokensPerWarp, num_math_warp_groups>
-                                        <<<legacy_grid, block, smem_size, stream>>>(
-                                        reinterpret_cast<scalar_t*>(q.data_ptr()),
-                                        reinterpret_cast<scalar_t*>(kv_cache.data_ptr()),
-                                        weights.data_ptr<float>(), batch_size,
-                                        num_kv_blocks, kv_cache_stride_bytes, aligned_max_context_len,
-                                        block_table_stride, context_lens.data_ptr<int32_t>(),
-                                        logits.data_ptr<float>(),
-                                        block_table.data_ptr<int32_t>(),
-                                        clean_logits);
-                                } else {
-                                    constexpr int split_kv = BLOCK_KV * 4;
-                                    paged_mqa_logits<
-                                        scalar_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv,
-                                        num_math_warp_groups, kTokensPerWarp>
-                            <<<paged_mqa_persistent_grid<NEXT_N>(legacy_grid, (paged_mqa_logits<
-                                        scalar_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv,
-                                        num_math_warp_groups, kTokensPerWarp>), block.x, smem_size, q.get_device(), clean_logits), block, smem_size, stream>>>(
-                                        reinterpret_cast<scalar_t*>(q.data_ptr()),
-                                        reinterpret_cast<scalar_t*>(kv_cache.data_ptr()),
-                                        weights.data_ptr<float>(), batch_size,
-                                        num_kv_blocks, kv_cache_stride_bytes, aligned_max_context_len,
-                                        block_table_stride, context_lens.data_ptr<int32_t>(),
-                                        logits.data_ptr<float>(),
-                                        block_table.data_ptr<int32_t>(),
-                                        clean_logits);
-                                }
-                            });
-                        });
+        const auto launch = [&](auto element) {
+            using Element = decltype(element);
+            DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
+                DISPATCH_MULTI_NEXT_N(next_n, NEXT_N, [&] {
+                    const dim3 per_query_grid = make_per_query_grid(NEXT_N);
+                    DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
+                        auto kernel = paged_mqa_logits<Element, NEXT_N, NUM_HEADS, BLOCK_KV>;
+                        auto launch_grid = per_query_grid;
+                        int lds = smem_size;
+                        if constexpr (paged_mqa_b16_reuses_kv<NEXT_N, NUM_HEADS, BLOCK_KV>) {
+                            constexpr bool kv_in_vgpr = paged_mqa_b16_kv_in_vgpr<NEXT_N, NUM_HEADS>;
+                            launch_grid = multi_next_grid;
+                            lds = kv_in_vgpr ? 0 : 4 * 16 * 128 * sizeof(Element);
+                        } else if constexpr (BLOCK_KV >= 16 && NEXT_N == 1) {
+                            launch_grid = paged_mqa_persistent_grid<NEXT_N>(
+                                per_query_grid, kernel, block.x, lds, q.get_device(), clean_logits);
+                        }
+                        paged_mqa_logits<Element, NEXT_N, NUM_HEADS, BLOCK_KV><<<launch_grid, block, lds, stream>>>(
+                            reinterpret_cast<Element*>(q.data_ptr()), reinterpret_cast<Element*>(kv_cache.data_ptr()),
+                            weights.data_ptr<float>(), batch_size, num_kv_blocks, kv_cache_stride_bytes,
+                            aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
+                            logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits);
                     });
-                })
-        );
-    } else if (use_bf16_q_fp8_kv) {
+                });
+            });
+        };
+        if (q.scalar_type() == at::kHalf) {
+            launch(at::Half{});
+        } else {
+            TORCH_INTERNAL_ASSERT(q.scalar_type() == at::kBFloat16);
+            launch(at::BFloat16{});
+        }
+    } else if (kv_is_fp8) {
         const int bf16_fp8_num_kv_stages = num_heads == 64 ? 2 : 1;
         const int bf16_fp8_raw_kv_smem_size = bf16_fp8_num_kv_stages * num_math_warp_groups * mmac_row_tile * head_dim;
         const int bf16_fp8_q_smem_size = num_heads * head_dim * static_cast<int>(sizeof(at::BFloat16));
         const int bf16_fp8_cache_smem_size = num_heads >= mmac_row_tile * num_math_warp_groups
                                                  ? bf16_fp8_q_smem_size
                                                  : bf16_fp8_q_smem_size + smem_weight_cache_size;
-        const int bf16_fp8_smem_size =
-            bf16_fp8_raw_kv_smem_size > bf16_fp8_cache_smem_size ? bf16_fp8_raw_kv_smem_size : bf16_fp8_cache_smem_size;
+        const int bf16_fp8_smem_size = std::max(bf16_fp8_raw_kv_smem_size, bf16_fp8_cache_smem_size);
 
         DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
             DISPATCH_NEXT_N(next_n, NEXT_N, [&] {
                 DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
-                    if constexpr (BLOCK_KV < 16) {
-                        paged_mqa_logits_bf16_fp8_kv_small_block<NEXT_N, NUM_HEADS, BLOCK_KV,
-                                                                 kTokensPerWarp, num_math_warp_groups>
-                            <<<grid, block, bf16_fp8_smem_size, stream>>>(
-                                reinterpret_cast<at::BFloat16*>(q.data_ptr()),
-                                reinterpret_cast<uint8_t*>(kv_cache.data_ptr()), kv_cache_scales.data_ptr<float>(),
-                                weights.data_ptr<float>(), kv_cache_stride_bytes, aligned_max_context_len,
-                                block_table_stride, context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                                block_table.data_ptr<int32_t>(), clean_logits);
-                    } else {
-                        // One CTA shares the decoded KV tile across all next queries,
-                        // for both runtime clean modes. R=1 keeps its original LDS size;
-                        // multi-next operands are loaded directly into registers.
-                        const int regular_smem_size = NEXT_N == 1 ? bf16_fp8_smem_size : 0;
-                        paged_mqa_logits_bf16_fp8_kv<NEXT_N, NUM_HEADS, BLOCK_KV, num_math_warp_groups,
-                                                     kTokensPerWarp>
-                            <<<paged_mqa_persistent_grid<NEXT_N>(multi_next_grid, (paged_mqa_logits_bf16_fp8_kv<NEXT_N, NUM_HEADS, BLOCK_KV, num_math_warp_groups,
-                                                     kTokensPerWarp>), block.x, regular_smem_size, q.get_device(), clean_logits), block, regular_smem_size, stream>>>(
-                                reinterpret_cast<at::BFloat16*>(q.data_ptr()),
-                                reinterpret_cast<uint8_t*>(kv_cache.data_ptr()), kv_cache_scales.data_ptr<float>(),
-                                weights.data_ptr<float>(), kv_cache_stride_bytes, aligned_max_context_len,
-                                block_table_stride, context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                                block_table.data_ptr<int32_t>(), clean_logits, batch_size);
+                    const int lds = BLOCK_KV < 16 || NEXT_N == 1 ? bf16_fp8_smem_size : 0;
+                    auto launch_grid = BLOCK_KV < 16 ? make_per_query_grid(NEXT_N) : multi_next_grid;
+                    if constexpr (NEXT_N == 1 && BLOCK_KV >= 16) {
+                        launch_grid = paged_mqa_persistent_grid<NEXT_N>(
+                            multi_next_grid, paged_mqa_logits_fp8_kv<NEXT_N, NUM_HEADS, BLOCK_KV>,
+                            block.x, lds, q.get_device(), clean_logits);
                     }
-                });
-            });
-        });
-    } else if (kv_is_int8) {
-        DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
-            DISPATCH_MULTI_NEXT_N(next_n, NEXT_N, [&] {
-                const dim3 legacy_grid = make_multi_next_legacy_grid(NEXT_N);
-                DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
-                    // R=1 uses the original entry with runtime persistent scheduling. H8/H16
-                    // multi-next cases use Register-QW: it loads every KV tile once
-                    // and reuses it for every next query without LDS Q/weight reads.
-                    // B4/B8 and H32/H64 retain their established kernels.
-                    constexpr bool kUseRegisterQwMultiNextKernel =
-                        NEXT_N >= 2 && BLOCK_KV >= 16 && NUM_HEADS <= 16;
-                    if constexpr (kUseRegisterQwMultiNextKernel) {
-                        dim3 multi_next_block = {(uint32_t)(4 * WARP_SIZE_GPU), 1, 1};
-                        paged_mqa_logits_int8_multi_next_reg_qw<int8_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV>
-                            <<<multi_next_grid, multi_next_block, 0, stream>>>(
-                                q.data_ptr<int8_t>(), kv_cache.data_ptr<int8_t>(), kv_cache_scales.data_ptr<float>(),
-                                weights.data_ptr<float>(), batch_size, num_kv_blocks, kv_cache_stride_bytes,
-                                aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
-                                logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits);
-                    } else if constexpr (BLOCK_KV < 16) {
-                        paged_mqa_logits_int8_small_block<
-                            int8_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, kTokensPerWarp, num_math_warp_groups>
-                            <<<legacy_grid, block, smem_size, stream>>>(
-                                q.data_ptr<int8_t>(), kv_cache.data_ptr<int8_t>(), kv_cache_scales.data_ptr<float>(),
-                                weights.data_ptr<float>(), batch_size, num_kv_blocks, kv_cache_stride_bytes,
-                                aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
-                                logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits);
-                    } else {
-                        constexpr int split_kv = BLOCK_KV * num_math_warp_groups;
-                        paged_mqa_logits_int8<
-                            int8_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv, num_math_warp_groups, kTokensPerWarp>
-                            <<<paged_mqa_persistent_grid<NEXT_N>(legacy_grid, (paged_mqa_logits_int8<
-                            int8_t, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv, num_math_warp_groups, kTokensPerWarp>), block.x, smem_size, q.get_device(), clean_logits), block, smem_size, stream>>>(
-                                q.data_ptr<int8_t>(), kv_cache.data_ptr<int8_t>(), kv_cache_scales.data_ptr<float>(),
-                                weights.data_ptr<float>(), batch_size, num_kv_blocks, kv_cache_stride_bytes,
-                                aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
-                                logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits);
-                    }
+                    paged_mqa_logits_fp8_kv<NEXT_N, NUM_HEADS, BLOCK_KV><<<launch_grid, block, lds, stream>>>(
+                        q.data_ptr<at::BFloat16>(), reinterpret_cast<uint8_t*>(kv_cache.data_ptr()),
+                        kv_cache_scales.data_ptr<float>(), weights.data_ptr<float>(), kv_cache_stride_bytes,
+                        aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
+                        logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits, batch_size);
                 });
             });
         });
     } else {
-#ifdef DEEPGEMM_ENABLE_GFX938
-        launch_paged_mqa_logits_fp8(q, kv_cache, kv_cache_scales, weights, context_lens,
-                                    block_table, logits, aligned_max_context_len, launch_tokens, clean_logits);
-#else
-        TORCH_CHECK(false, "paged_mqa_logits: native FP8 kernels were not built for gfx938");
-#endif
+        DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
+            DISPATCH_MULTI_NEXT_N(next_n, NEXT_N, [&] {
+                const dim3 per_query_grid = make_per_query_grid(NEXT_N);
+                DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
+                    auto kernel = paged_mqa_logits_int8<int8_t, NEXT_N, NUM_HEADS, BLOCK_KV>;
+                    auto launch_grid = per_query_grid;
+                    int lds = smem_size;
+                    if constexpr (paged_mqa_i8_reuses_kv<NEXT_N, NUM_HEADS, BLOCK_KV>) {
+                        launch_grid = multi_next_grid;
+                        lds = 0;
+                    } else if constexpr (BLOCK_KV >= 16 && NEXT_N == 1) {
+                        launch_grid = paged_mqa_persistent_grid<NEXT_N>(
+                            per_query_grid, kernel, block.x, lds, q.get_device(), clean_logits);
+                    }
+                    paged_mqa_logits_int8<int8_t, NEXT_N, NUM_HEADS, BLOCK_KV><<<launch_grid, block, lds, stream>>>(
+                        q.data_ptr<int8_t>(), kv_cache.data_ptr<int8_t>(), kv_cache_scales.data_ptr<float>(),
+                        weights.data_ptr<float>(), batch_size, num_kv_blocks, kv_cache_stride_bytes,
+                        aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
+                        logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits);
+                });
+            });
+        });
     }
 
     const hipError_t result = hipGetLastError();
-    TORCH_CHECK(result == hipSuccess, "paged_mqa_logits native launch: ", hipGetErrorString(result));
-
+    TORCH_CHECK(result == hipSuccess, "paged_mqa_logits launch: ", hipGetErrorString(result));
+    if (supplied_output && !use_supplied_output) {
+        supplied_output->copy_(logits);
+        return *supplied_output;
+    }
     return logits;
 }
 

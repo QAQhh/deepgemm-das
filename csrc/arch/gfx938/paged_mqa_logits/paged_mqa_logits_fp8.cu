@@ -1,82 +1,114 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "paged_mqa_logits/cta_schedule.h"
 #include "paged_mqa_logits/paged_mqa_logits.h"
-#include "../../gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_dispatch.hpp"
+#include "paged_mqa_logits/paged_mqa_logits_dispatch.hpp"
 #include "paged_mqa_logits_fp8_impl.hpp"
-#include "../../gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_fp4_impl.hpp"
+#include "paged_mqa_logits_mls.hpp"
+#include "paged_mqa_logits/paged_mqa_logits_fp4_impl.hpp"
+#include <algorithm>
+#include <type_traits>
 
 namespace deepgemm {
 
-#define DISPATCH_FP8_TYPES(scalar_type, FP8_TYPE, ...)              \
-    [&]() {                                                         \
-        if (scalar_type == at::ScalarType::Float8_e4m3fn) {         \
-            using FP8_TYPE = at::Float8_e4m3fn;                     \
-            __VA_ARGS__();                                          \
-            return;                                                 \
-        } else if (scalar_type == at::ScalarType::Float8_e5m2) {    \
-            using FP8_TYPE = at::Float8_e5m2;                       \
-            __VA_ARGS__();                                          \
-            return;                                                 \
-        }                                                           \
-        TORCH_CHECK(false, "unsupported fp8 type\n");               \
-    }()
+namespace {
 
-void launch_paged_mqa_logits_fp8(const torch::Tensor& q, const torch::Tensor& kv_cache,
-                                 const torch::Tensor& kv_cache_scales, const torch::Tensor& weights,
-                                 const torch::Tensor& context_lens, const torch::Tensor& block_table,
-                                 torch::Tensor& logits, int64_t aligned_max_context_len,
-                                 int64_t launch_tokens, bool clean_logits) {
-    const int batch_size = q.size(0), next_n = q.size(1), num_heads = q.size(2);
-    const int num_kv_blocks = kv_cache.size(0), block_kv = kv_cache.size(1);
-    const auto kv_cache_stride_bytes = kv_cache.stride(0), block_table_stride = block_table.stride(0);
-    constexpr int num_math_warp_groups = 4, mmac_row_tile = 16, kTokensPerWarp = 64;
-    constexpr int kTokensPerCta = num_math_warp_groups * kTokensPerWarp;
-    // The regular native-FP8 kernel reuses the first 8 KiB for Q, metadata, scales, and wave-private KV tiles. Its
-    // 1 KiB result scratch starts at offset 8 KiB, so no LDS above 9 KiB is addressable by this kernel.
-    constexpr int fp8_regular_tile_smem_size = num_math_warp_groups * mmac_row_tile * 128 * sizeof(uint8_t);
-    constexpr int fp8_regular_result_smem_size = kTokensPerCta * static_cast<int>(sizeof(float));
-    constexpr int fp8_regular_smem_size = fp8_regular_tile_smem_size + fp8_regular_result_smem_size;
-    // B4/B8 reuse their Q/weight/scale cache as a two-stage KV pipe after the first CTA barrier.
-    // Four waves * two stages * 16 tokens * 128 FP8 bytes = 16 KiB, not two disjoint 16 KiB regions.
-    constexpr int fp8_small_smem_size = num_math_warp_groups * 2 * mmac_row_tile * 128;
-    dim3 grid(ceil_div(launch_tokens, int64_t{kTokensPerCta}), batch_size);
-    const dim3 block(num_math_warp_groups * WARP_SIZE_GPU);
+constexpr int kFp8TokensPerCta = kPagedMqaWarps * kPagedMqaTokensPerWave;
+constexpr int kFp8Threads = kPagedMqaWarps * WARP_SIZE_GPU;
+constexpr int kFp8KvTileBytes = kPagedMqaWarps * 16 * 128;
+// Regular pages add result scratch. Subpages use a two-stage KV pipe.
+constexpr int kFp8PageLds = kFp8KvTileBytes + kFp8TokensPerCta * sizeof(float);
+constexpr int kFp8SubpageLds = 2 * kFp8KvTileBytes;
+
+} // namespace
+
+torch::Tensor launch_paged_mqa_logits_fp8_gfx938(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    int max_model_len,
+    bool clean_logits,
+    const std::optional<torch::Tensor>& out) {
+    const int batch_size = q.size(0), next_n = q.size(1), heads = q.size(2);
+    const int page_size = cache.size(1);
+    const bool subpages = page_size < 16;
+    const bool packed = paged_mqa_logits_has_packed_fp8_pages(q, cache, block_table);
+    TORCH_CHECK(packed || next_n == 1 || next_n == 2,
+                "paged_mqa_logits: unsupported dtype, shape or tensor layout");
+    if (packed)
+        check_paged_mqa_logits_fp8_packed_layout(q, cache, block_table);
+
+    const int64_t width = (packed || out) ? max_model_len :
+        align<int64_t>(max_model_len, subpages ? kFp8TokensPerCta : page_size);
+    auto logits = out ? *out :
+        torch::empty({int64_t(batch_size) * next_n, width}, q.options().dtype(torch::kFloat));
+    if (!packed && !out)
+        logits = logits.slice(-1, 0, max_model_len);
+
+    const auto* q_bytes = static_cast<const uint8_t*>(q.data_ptr());
+    const auto* kv_bytes = cache.data_ptr<uint8_t>();
+    const auto* weight_data = weights.data_ptr<float>();
+    const auto* lengths = context_lens.data_ptr<int>();
+    const auto* table = block_table.data_ptr<int>();
+    auto* output = logits.data_ptr<float>();
+    // PyTorch allows arbitrary row strides on a contiguous single-row view.
+    const uint64_t logits_stride = out ? max_model_len : logits.stride(0);
+
+    const auto table_width = block_table.size(1);
+    const int64_t launch_tokens = clean_logits ? max_model_len :
+        std::min<int64_t>(max_model_len, table_width * page_size);
+    const bool single_query = next_n == 1;
+    const bool persistent = single_query && !subpages && !clean_logits;
+    const int lds = subpages ? kFp8SubpageLds : kFp8PageLds;
     const auto stream = at::hip::getCurrentHIPStream();
-    DISPATCH_FP8_TYPES(q.scalar_type(), FP8_TYPE, [&] {
-        DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
+    const auto launch = [&](auto kernel, int tokens_per_cta, auto... args) {
+        dim3 grid(ceil_div(launch_tokens, int64_t{tokens_per_cta}) * next_n, batch_size);
+        if (persistent)
+            grid = paged_mqa_persistent_grid<1>(grid, kernel, kFp8Threads, lds, q.get_device(), false);
+        hipLaunchKernelGGL(kernel, grid, dim3(kFp8Threads), lds, stream, args...);
+    };
+
+    DISPATCH_NUM_HEADS(heads, NUM_HEADS, [&] {
+        if constexpr (NUM_HEADS == 32 || NUM_HEADS == 64) {
+            if (packed) {
+                const PagedMqaFp8PackedArgs args{
+                    q_bytes, kv_bytes, weight_data, lengths, table, output,
+                    max_model_len, static_cast<int>(table_width), batch_size, next_n / 2, clean_logits,
+                };
+                const auto launch_tiles = [&](auto tiles) {
+                    constexpr int Tiles = decltype(tiles)::value;
+                    const auto kernel = single_query ? paged_mqa_logits_fp8<NUM_HEADS, Tiles, true>
+                                                     : paged_mqa_logits_fp8<NUM_HEADS, Tiles, false>;
+                    launch(kernel, 64 * Tiles, args);
+                };
+                // Small grids favor less serial KV work per wave; large grids reuse Q.
+                const int64_t elements = int64_t(batch_size) * next_n * max_model_len;
+                if (elements <= 16384) {
+                    launch_tiles(std::integral_constant<int, 1>{});
+                } else if (elements <= 32768) {
+                    launch_tiles(std::integral_constant<int, 2>{});
+                } else {
+                    launch_tiles(std::integral_constant<int, 4>{});
+                }
+                return;
+            }
+        }
+        using Element = at::Float8_e4m3fn;
+        const auto* scales = reinterpret_cast<const float*>(kv_bytes + page_size * q.size(3));
+        const int num_pages = cache.size(0);
+        DISPATCH_BLOCK_KV(page_size, BLOCK_KV, [&] {
             DISPATCH_NEXT_N(next_n, NEXT_N, [&] {
-                DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
-                    if constexpr (BLOCK_KV < 16) {
-                        paged_mqa_logits_fp8_small_block<
-                            FP8_TYPE, NEXT_N, NUM_HEADS, 128, BLOCK_KV, kTokensPerWarp, num_math_warp_groups>
-                            <<<grid, block, fp8_small_smem_size, stream>>>(
-                                reinterpret_cast<FP8_TYPE*>(q.data_ptr()),
-                                reinterpret_cast<FP8_TYPE*>(kv_cache.data_ptr()),
-                                kv_cache_scales.data_ptr<float>(), weights.data_ptr<float>(),
-                                batch_size, num_kv_blocks, kv_cache_stride_bytes,
-                                aligned_max_context_len, block_table_stride,
-                                context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                                block_table.data_ptr<int32_t>(), clean_logits);
-                    } else {
-                        constexpr int split_kv = BLOCK_KV * 4;
-                        paged_mqa_logits_fp8<
-                            FP8_TYPE, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv,
-                            num_math_warp_groups, kTokensPerWarp>
-                            <<<paged_mqa_persistent_grid<NEXT_N>(grid, (paged_mqa_logits_fp8<
-                            FP8_TYPE, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv,
-                            num_math_warp_groups, kTokensPerWarp>), block.x, fp8_regular_smem_size, q.get_device(), clean_logits), block, fp8_regular_smem_size, stream>>>(
-                                reinterpret_cast<FP8_TYPE*>(q.data_ptr()),
-                                reinterpret_cast<FP8_TYPE*>(kv_cache.data_ptr()),
-                                kv_cache_scales.data_ptr<float>(), weights.data_ptr<float>(),
-                                batch_size, num_kv_blocks, kv_cache_stride_bytes,
-                                aligned_max_context_len, block_table_stride,
-                                context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                                block_table.data_ptr<int32_t>(), clean_logits);
-                    }
-                });
+                launch(paged_mqa_logits_fp8<Element, NEXT_N, NUM_HEADS, BLOCK_KV>, kFp8TokensPerCta,
+                       reinterpret_cast<const Element*>(q_bytes), reinterpret_cast<const Element*>(kv_bytes),
+                       scales, weight_data, batch_size, num_pages, uint64_t(cache.stride(0)),
+                       logits_stride, uint64_t(block_table.stride(0)), lengths, output, table, clean_logits);
             });
         });
     });
+    const auto error = hipGetLastError();
+    TORCH_CHECK(error == hipSuccess, "paged_mqa_logits launch: ", hipGetErrorString(error));
+    return logits;
 }
 
 using PagedFp4Fp8x8 = int __attribute__((ext_vector_type(2)));

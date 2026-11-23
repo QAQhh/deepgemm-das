@@ -337,8 +337,7 @@ paged_mqa_logits_int8_persistent_tile_loop(const Element* q, const Element* kv_b
 
 template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 128, int BLOCK_KV = 64, int kBatchSplit,
           int kNumWarps = 4, int kTokensPerWarp = BLOCK_KV>
-__attribute__((amdgpu_flat_work_group_size(1, 512))) __global__ void
-paged_mqa_logits_int8(const Element* q, const Element* kv_block, const float* kv_block_scales, const float* weights,
+__device__ __forceinline__ void paged_mqa_logits_int8_load_pages(const Element* q, const Element* kv_block, const float* kv_block_scales, const float* weights,
                       const int batch_size, const int num_kv_blocks, const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
                       const uint64_t block_table_stride, const int* context_lens, float* logits, const int* block_table,
                       bool clean_logits) {
@@ -686,8 +685,7 @@ paged_mqa_logits_int8(const Element* q, const Element* kv_block, const float* kv
 // that tile for all next queries.  Keeping every Q/weight operand in VGPRs is
 // practical for H8/H16 and avoids both per-next KV reloads and an LDS Q cache.
 template <typename Element, int kNextN, int kNumHeads, int kHeadDim = 128, int BLOCK_KV = 64>
-__attribute__((amdgpu_flat_work_group_size(1, 512))) __global__ void
-paged_mqa_logits_int8_multi_next_reg_qw(const Element* q,
+__device__ __forceinline__ void paged_mqa_logits_int8_reuse_kv(const Element* q,
                                          const Element* kv_block,
                                          const float* kv_block_scales,
                                          const float* weights,
@@ -870,8 +868,7 @@ paged_mqa_logits_int8_multi_next_reg_qw(const Element* q,
 
 template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 128, int BLOCK_KV = 4,
           int kTokensPerWarp = 64, int kNumWarps = 4>
-__attribute__((amdgpu_flat_work_group_size(1, 512))) __global__ void
-paged_mqa_logits_int8_small_block(const Element* q, const Element* kv_block, const float* kv_block_scales,
+__device__ __forceinline__ void paged_mqa_logits_int8_load_subpages(const Element* q, const Element* kv_block, const float* kv_block_scales,
                                   const float* weights, const int, const int, const uint64_t kv_cache_stride_bytes,
                                   const uint64_t logits_stride, const uint64_t block_table_stride,
                                   const int* context_lens, float* logits, const int* block_table, bool clean_logits) {
@@ -889,7 +886,6 @@ paged_mqa_logits_int8_small_block(const Element* q, const Element* kv_block, con
     static constexpr int KV_ITER = kTokensPerWarp / KV_TILE;
     static constexpr int PAGES_PER_WARP = kTokensPerWarp / BLOCK_KV;
     static constexpr int SUBPAGES_PER_TILE = KV_TILE / BLOCK_KV;
-    static constexpr int Stages = kHeadDim / K_TILE;
     static_assert(std::is_same<Element, int8_t>::value, "Invalid INT8 element type");
     static_assert((BLOCK_KV == 4 || BLOCK_KV == 8) && kTokensPerWarp == 64, "Invalid small BLOCK_KV");
 
@@ -1236,6 +1232,26 @@ paged_mqa_logits_int8_small_block(const Element* q, const Element* kv_block, con
         logits[base_logits_offset + seq_kv_offset] = permuted_result;
     } else if (clean_logits || seq_kv_offset < context_len) {
         logits[base_logits_offset + seq_kv_offset] = -INFINITY;
+    }
+}
+
+// Page geometry and query reuse select a loader at compile time.
+template <typename Element, int Next, int Heads, int Page>
+__attribute__((amdgpu_flat_work_group_size(1, 512)))
+__global__ void paged_mqa_logits_int8(const Element* q, const Element* kv, const float* kv_scales, const float* weights,
+    int batch, int num_pages, uint64_t kv_stride, uint64_t logits_stride, uint64_t table_stride,
+    const int* lens, float* logits, const int* block_table, bool clean) {
+    constexpr int Warps = kPagedMqaWarps;
+    constexpr int TokensPerWave = kPagedMqaTokensPerWave;
+    if constexpr (Page < 16) {
+        paged_mqa_logits_int8_load_subpages<Element, Next, Heads, 128, Page, TokensPerWave, Warps>(
+            q, kv, kv_scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, block_table, clean);
+    } else if constexpr (paged_mqa_i8_reuses_kv<Next, Heads, Page>) {
+        paged_mqa_logits_int8_reuse_kv<Element, Next, Heads, 128, Page>(
+            q, kv, kv_scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, block_table, clean);
+    } else {
+        paged_mqa_logits_int8_load_pages<Element, Next, Heads, 128, Page, Page * Warps, Warps, TokensPerWave>(
+            q, kv, kv_scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, block_table, clean);
     }
 }
 

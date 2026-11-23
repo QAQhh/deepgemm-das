@@ -7,7 +7,7 @@
 namespace deepgemm {
 
 // gfx938 FP8 prefill for 4/8-token pages: 32 queries x 128 KV positions
-// using native E4M3FN MMAC. Each wave retains 32 KV rows in registers
+// using E4M3FN MMAC. Each wave retains 32 KV rows in registers
 // and reuses them across all query heads.
 // Two Q buffers prevent overwriting data still consumed by another wave.
 template <int NumHeads, int BlockKV>
@@ -229,7 +229,7 @@ __device__ __forceinline__ void paged_mqa_prefill_fp8_wait_lds() {
 
 // gfx938 med3(infinity, dot, zero) matches fmaxf(dot, zero), including
 // signaling NaNs and signed zero. Operand order is significant: placing
-// infinity first avoids the extra canonicalization of native max.
+// infinity first avoids the extra canonicalization of max.
 __device__ __forceinline__ float paged_mqa_prefill_fp8_relu(float dot) {
     float value;
     const float upper = INFINITY;
@@ -544,7 +544,7 @@ __global__ __launch_bounds__(256) void paged_mqa_logits_prefill_fp8_kernel(
             q, packed_cache, weights, context_lens, block_table, logits, tokens, max_context_len, num_physical_pages);
     } else {
         // Small pages cross physical boundaries inside a 16-row MLS tile.
-        // Gather bytes using the native vector/MMAC implementation instead.
+        // Gather bytes using the vector/MMAC implementation instead.
         paged_mqa_logits_prefill_fp8_vector_device<NumHeads, BlockKV>(
             q, packed_cache, weights, context_lens, block_table, logits, tokens, max_context_len, num_physical_pages);
     }

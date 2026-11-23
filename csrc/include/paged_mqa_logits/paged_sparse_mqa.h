@@ -37,14 +37,9 @@ struct PagedSparseMqaAddressArgs {
     int block_shift, page_shift;
 };
 
-struct PagedSparseMqaKernelArgs {
-    PagedSparseMqaAddressArgs opt;
-    uint8_t* exceptional;
-};
-
 void launch_paged_sparse_mqa_metadata(const PagedSparseMqaMapping& mapping, int64_t* metadata, hipStream_t stream);
-void launch_paged_sparse_mqa_bf16(PagedSparseMqaKernelArgs args, bool fp4, int device, hipStream_t stream);
-void launch_paged_sparse_mqa_fp8(PagedSparseMqaKernelArgs args, bool fp4, int device, hipStream_t stream);
+void launch_paged_sparse_mqa_bf16(PagedSparseMqaAddressArgs args, bool fp4, int device, hipStream_t stream);
+void launch_paged_sparse_mqa_fp8(PagedSparseMqaAddressArgs args, bool fp4, int device, hipStream_t stream);
 
 // Opaque compact metadata. Valid sparse block indices are unique and strictly
 // increasing per row. Regenerate after mapping changes, including graph replay.

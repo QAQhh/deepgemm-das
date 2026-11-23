@@ -3,8 +3,6 @@
 #include "arch_dispatch.h"
 
 #include "paged_mqa_logits/dispatch.h"
-
-#include "paged_mqa_logits/opus/paged_mqa_logits.h"
 #include "paged_mqa_logits/paged_mqa_logits.h"
 #include "paged_mqa_logits/paged_mqa_logits_prefill.h"
 #include "paged_mqa_logits/paged_mqa_logits_sparse.h"
@@ -22,12 +20,9 @@
 #include <initializer_list>
 #include <optional>
 #include <sstream>
-#include <string>
 
 namespace deepgemm {
 namespace {
-
-enum class Backend { opus, native };
 
 struct DeviceInfo {
     bool gfx936;
@@ -56,48 +51,6 @@ bool is_one_of(int64_t value, std::initializer_list<int64_t> values) {
     return false;
 }
 
-// This is the only cross-implementation selection point. Device tensor contents,
-// including context_lens and block_table, must not affect the selected backend.
-Backend select_backend(const torch::Tensor& q,
-                       const torch::Tensor& cache, int64_t max_model_len,
-                       const std::string& implementation, int64_t kernel_id, bool gfx936,
-                       bool opus_supported, bool native_supported) {
-    std::string requested = implementation;
-    const char* override = std::getenv("DEEPGEMM_PAGED_MQA_LOGITS_BACKEND");
-    const bool overridden = override && *override;
-    // The environment override takes precedence on both architectures, including
-    // explicit implementation/kernel_id arguments. An unsupported override fails.
-    if (overridden) {
-        TORCH_CHECK(std::strcmp(override, "opus") == 0 || std::strcmp(override, "native") == 0,
-                    "paged_mqa_logits: DEEPGEMM_PAGED_MQA_LOGITS_BACKEND must be opus or native");
-        requested = override;
-    }
-    TORCH_CHECK(requested == "auto" || requested == "opus" || requested == "native",
-                "paged_mqa_logits: implementation must be auto, opus, or native");
-    if (requested == "opus" || (requested == "auto" && kernel_id != -1)) {
-        TORCH_CHECK(opus_supported, "paged_mqa_logits: OPUS backend does not support these tensor metadata");
-        return Backend::opus;
-    }
-    if (requested == "native") {
-        TORCH_CHECK(native_supported, "paged_mqa_logits: native backend does not support these tensor metadata");
-        TORCH_CHECK(overridden || kernel_id == -1,
-                    "paged_mqa_logits: kernel_id applies only to the OPUS backend");
-        return Backend::native;
-    }
-    TORCH_CHECK(opus_supported || native_supported,
-                "paged_mqa_logits: neither backend supports these tensor metadata");
-    if (!native_supported) return Backend::opus;
-    if (!opus_supported) return Backend::native;
-
-    if (!gfx936) return Backend::opus;
-    // On gfx936, OPUS favors one query or a small single-request cache.
-    // Multi-query requests with larger cache storage favor native KV reuse.
-    // Use allocation metadata only: graph replay may change device lengths.
-    const bool small_single = q.size(0) == 1 &&
-        (q.size(1) == 1 || cache.size(0) * cache.size(1) <= max_model_len / 2);
-    return small_single ? Backend::opus : Backend::native;
-}
-
 void print_debug_info(const torch::Tensor& q,
                       const torch::Tensor& fused_kv_cache,
                       const torch::Tensor& weights,
@@ -106,11 +59,9 @@ void print_debug_info(const torch::Tensor& q,
                       int64_t max_model_len,
                       const std::optional<torch::Tensor>& out,
                       bool clean_logits,
-                      const std::string& implementation,
-                      int64_t kernel_id,
                       bool gfx936,
-                      Backend backend,
-                      const char* mode = "decode") {
+                      const char* strategy,
+                      const char* mode = "paged_mqa_logits") {
     hipStreamCaptureStatus capture_status{};
     TORCH_CHECK(hipStreamIsCapturing(at::hip::getCurrentHIPStream(), &capture_status) == hipSuccess,
                 "paged_mqa_logits: cannot query HIP stream capture status");
@@ -119,8 +70,7 @@ void print_debug_info(const torch::Tensor& q,
     std::ostringstream log;
     log << "[paged_mqa_logits] arch=" << (gfx936 ? "gfx936" : "gfx938")
         << " logical_device=" << static_cast<int>(q.get_device()) << " phase=" << phase << " mode=" << mode << '\n'
-        << "  backend=" << (backend == Backend::opus ? "opus" : "native")
-        << " requested_implementation=" << implementation << " requested_kernel_id=" << kernel_id << '\n';
+        << "  strategy=" << strategy << '\n';
     const auto print_tensor = [&log](const char* name, const torch::Tensor& tensor) {
         log << "  " << name << ": shape=" << tensor.sizes() << " dtype=" << tensor.scalar_type()
             << " stride=" << tensor.strides() << '\n';
@@ -168,23 +118,20 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                int64_t max_model_len,
                                std::optional<torch::Tensor> out,
                                bool clean_logits,
-                               const std::string& implementation,
-                               int64_t kernel_id,
                                bool is_prefill) {
     if (is_prefill) {
         TORCH_CHECK(q.is_cuda(), "paged_mqa_logits: prefix prefill requires GPU tensors");
         const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(device_of(q));
         const auto& device = get_device_info(q.get_device());
-        select_backend(q, fused_kv_cache, max_model_len, implementation, kernel_id,
-                       device.gfx936, false, device.gfx936 || device.gfx938);
+        TORCH_CHECK(device.gfx936 || device.gfx938, "prefix prefill requires gfx936/gfx938");
         TORCH_CHECK(!out, "paged_mqa_logits: prefix prefill does not support supplied out");
 #if defined(DEEPGEMM_ENABLE_GFX936) || defined(DEEPGEMM_ENABLE_GFX938)
-        auto result = paged_mqa_logits_prefill_native(
+        auto result = launch_paged_mqa_logits_prefill(
             q, fused_kv_cache, weights, context_lens, block_table, max_model_len, clean_logits);
         const char* debug = std::getenv("DEEPGEMM_PAGED_MQA_LOGITS_DEBUG");
         if (debug && std::strcmp(debug, "1") == 0) {
             print_debug_info(q, fused_kv_cache, weights, context_lens, block_table, max_model_len,
-                             out, clean_logits, implementation, kernel_id, device.gfx936, Backend::native, "prefill");
+                             out, clean_logits, device.gfx936, "prefix", "prefill");
         }
         return result;
 #else
@@ -243,51 +190,40 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
     const bool half_cache = (cache_dtype == at::kHalf || cache_dtype == at::kBFloat16) &&
                             fused_kv_cache.size(3) == 128;
     const bool fp8_q = q_dtype == at::ScalarType::Float8_e4m3fn;
-    const bool opus_supported = fp8_q && fp8_cache && is_one_of(page_size, {1, 64}) &&
-                                 is_one_of(next_n, {1, 2, 4}) && is_one_of(heads, {32, 64}) &&
-                                 fused_kv_cache.size(0) <= INT_MAX / (page_size * 132) &&
-                                 fused_kv_cache.is_contiguous() && block_table.is_contiguous();
-    const bool native_supported = is_one_of(page_size, {4, 8, 16, 32, 64}) &&
-                                   ((fp8_cache && (fp8_q || q_dtype == at::kBFloat16) &&
-                                     is_one_of(next_n, {1, 2})) ||
-                                    (int8_cache && q_dtype == at::kChar && next_n >= 1 && next_n <= 5) ||
-                                    (half_cache && q_dtype == cache_dtype && next_n >= 1 && next_n <= 5));
-    const Backend backend = select_backend(q, fused_kv_cache, max_model_len,
-                                           implementation, kernel_id, gfx936,
-                                           opus_supported, native_supported);
+    const bool fp8 = fp8_q && fp8_cache;
+    TORCH_CHECK(is_one_of(page_size, {4, 8, 16, 32, 64}) &&
+                    (fp8 || (fp8_cache && q_dtype == at::kBFloat16 && is_one_of(next_n, {1, 2})) ||
+                     (int8_cache && q_dtype == at::kChar && next_n >= 1 && next_n <= 5) ||
+                     (half_cache && q_dtype == cache_dtype && next_n >= 1 && next_n <= 5)),
+                "paged_mqa_logits: unsupported dtype, shape or tensor layout");
+
     const char* debug = std::getenv("DEEPGEMM_PAGED_MQA_LOGITS_DEBUG");
     if (debug && std::strcmp(debug, "1") == 0) {
         print_debug_info(q, fused_kv_cache, weights, context_lens, block_table, max_model_len,
-                         out, clean_logits, implementation, kernel_id, gfx936, backend);
+                         out, clean_logits, gfx936, fp8 ? "fp8" : "standard");
     }
-    if (backend == Backend::opus) {
 #if DEEPGEMM_HAS_GFX93X
-        return opus::paged_mqa_logits(q, fused_kv_cache, weights, context_lens, block_table,
-                                       out, max_model_len, kernel_id, clean_logits);
+    if (fp8) {
+        if (gfx936) {
+#ifdef DEEPGEMM_ENABLE_GFX936
+            return launch_paged_mqa_logits_fp8_gfx936(
+                q, fused_kv_cache, weights, context_lens, block_table, max_model_len, clean_logits, out);
 #else
-        ::deepgemm::arch::unsupported("paged_mqa_logits");
+            ::deepgemm::arch::unsupported("paged_mqa_logits gfx936 FP8");
+#endif
+        }
+#ifdef DEEPGEMM_ENABLE_GFX938
+        return launch_paged_mqa_logits_fp8_gfx938(
+            q, fused_kv_cache, weights, context_lens, block_table, max_model_len, clean_logits, out);
+#else
+        ::deepgemm::arch::unsupported("paged_mqa_logits gfx938 FP8");
 #endif
     }
-
-    // gfx936 has no native FP8 MMAC. Match the upstream native public wrapper's
-    // FP8-Q to BF16 conversion; gfx938 keeps FP8 Q for its native FP8 MMAC path.
-    const torch::Tensor compute_q = gfx936 && fp8_q && fp8_cache ? q.to(at::kBFloat16) : q;
-    const bool small_block = page_size < 16;
-#if DEEPGEMM_HAS_GFX93X
-    torch::Tensor result = paged_mqa_logits_native(
-        compute_q, fused_kv_cache, weights, context_lens, block_table,
-        static_cast<int>(max_model_len), clean_logits, small_block ? std::nullopt : out);
+    return launch_paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table, max_model_len, clean_logits, out);
 #else
-    torch::Tensor result;
     ::deepgemm::arch::unsupported("paged_mqa_logits");
 #endif
-    if (out && small_block) {
-        // The upstream small-block kernel writes into padded storage. Preserve
-        // an exact-width supplied output without changing its boundary stores.
-        out->copy_(result);
-        return *out;
-    }
-    return result;
 }
 
 namespace {
@@ -304,36 +240,35 @@ std::vector<torch::Tensor> sparse_mqa_logits(
                 "sparse MQA: invalid max_model_len, num_warps, persistent_ctas, or group_size");
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(device_of(q));
     const auto& device = get_device_info(q.get_device());
-    select_backend(q, cache, max_model_len, "auto", -1, device.gfx936, false, true);
     if (independent_rows) {
         TORCH_CHECK(cache.is_contiguous(), "sparse MQA: independent-row cache must be contiguous");
     }
     const bool legacy = independent_rows && device.gfx936 && device.compute_units == 80 &&
                         q.scalar_type() == at::kBFloat16 && cache.scalar_type() == at::kBFloat16 &&
                         is_one_of(q.size(0), {8, 40}) && q.size(2) == 64;
-    const bool native_fp8 = !int8_kv && device.gfx938 && is_one_of(device.compute_units, {64, 72}) &&
+    const bool use_fp8_mmac = !int8_kv && device.gfx938 && is_one_of(device.compute_units, {64, 72}) &&
                             q.scalar_type() == at::ScalarType::Float8_e4m3fn &&
                             is_one_of(q.size(2), {8, 16, 32, 64}) &&
                             cache.scalar_type() == at::kByte;
     const bool fp8_q = q.scalar_type() == at::ScalarType::Float8_e4m3fn ||
                        q.scalar_type() == at::ScalarType::Float8_e4m3fnuz;
-    const torch::Tensor compute_q = cache.scalar_type() == at::kByte && fp8_q && !native_fp8
+    const torch::Tensor compute_q = cache.scalar_type() == at::kByte && fp8_q && !use_fp8_mmac
                                        ? q.to(at::kBFloat16) : q;
     // Tuned for 32 heads at this batch; measured slower for 8, 16 and 64 heads.
-    if (native_fp8 && group_size == 6 && q.size(0) == 30 && q.size(2) == 32 && persistent_ctas == 0) {
+    if (use_fp8_mmac && group_size == 6 && q.size(0) == 30 && q.size(2) == 32 && persistent_ctas == 0) {
         persistent_ctas = 128;
     }
     std::vector<torch::Tensor> result;
 #if DEEPGEMM_HAS_GFX93X
     if (legacy) {
-        result = page_mqa_logits_sparse_mask_native(compute_q, cache, weights, context_lens, block_table,
+        result = launch_page_mqa_logits_sparse_mask(compute_q, cache, weights, context_lens, block_table,
                                                     max_model_len, clean_logits, num_warps, persistent_ctas);
     } else if (int8_kv) {
-        result = page_mqa_logits_sparse_mask_grouped_int8_native(
+        result = launch_page_mqa_logits_sparse_mask_grouped_int8(
             compute_q, cache, weights, context_lens, block_table, max_model_len,
             clean_logits, num_warps, persistent_ctas, group_size);
     } else {
-        result = page_mqa_logits_sparse_mask_grouped_native(
+        result = launch_page_mqa_logits_sparse_mask_grouped(
             compute_q, cache, weights, context_lens, block_table, max_model_len,
             clean_logits, num_warps, persistent_ctas, group_size);
     }
@@ -343,7 +278,7 @@ std::vector<torch::Tensor> sparse_mqa_logits(
     const char* debug = std::getenv("DEEPGEMM_PAGED_MQA_LOGITS_DEBUG");
     if (debug && std::strcmp(debug, "1") == 0) {
         print_debug_info(q, cache, weights, context_lens, block_table, max_model_len,
-                         std::nullopt, clean_logits, "auto", -1, device.gfx936, Backend::native, "sparse");
+                         std::nullopt, clean_logits, device.gfx936, "mask", "sparse");
     }
     return result;
 }
@@ -494,13 +429,9 @@ torch::Tensor fp8_fp4_paged_mqa_logits(
     if (rows == 0 || width == 0)
         return out;
     TORCH_CHECK(kv.size(0) > 0, "nonempty output requires KV pages");
-    const int tiles = (width + 15) / 16;
     const bool paired = n > 1 && rows / n >= 8;
     const int routes = paired ? rows / n * ((n + 1) / 2) : rows;
     const bool small_kernel = uint64_t(routes) * ((width + 255) / 256) <= unsigned(device.compute_units);
-    torch::Tensor flags;
-    if (!small_kernel)
-        flags = torch::empty({rows, tiles}, q.options().dtype(at::kByte));
     PagedMqaFp4Args a{
         reinterpret_cast<const uint8_t*>(q.data_ptr()),
         kv.data_ptr<uint8_t>(),
@@ -510,18 +441,15 @@ torch::Tensor fp8_fp4_paged_mqa_logits(
         meta ? meta->data_ptr<int>() : nullptr,
         weights.data_ptr<float>(),
         out.data_ptr<float>(),
-        flags.defined() ? flags.data_ptr<uint8_t>() : nullptr,
         kv.stride(0),
         weights.stride(0),
         table.stride(0),
         out.stride(0),
-        int(rows),
         int(heads),
         int(width),
         block == 64 ? 6 : 3,
         int(n),
         routes,
-        tiles,
         ctas,
         paired,
         small_kernel};

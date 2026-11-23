@@ -53,7 +53,7 @@ namespace detail {
         TORCH_CHECK(false, "unsupported block_kv size\n");                     \
     }()
 
-// Only launches the gfx938 FP8 kernel; the shared native entry owns dtype
+// Only launches the gfx938 FP8 kernel; the prefill launcher owns dtype
 // dispatch, input validation, device guard, output allocation and launch errors.
 void launch_paged_mqa_logits_prefill_fp8(
     const torch::Tensor& q, const torch::Tensor& fused_kv_cache,
