@@ -109,6 +109,7 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_pair32.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32_v2.cu',
+    './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_actop_fused.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2.cu',
 ]
 

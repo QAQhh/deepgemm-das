@@ -366,6 +366,42 @@ def marlin_fp8_masked_weight(
 - `arch`：默认 `None`，内部使用当前 GPU 架构；一般不需要显式传入。
 - 返回值：重排后的 `weight`，作为 GEMM 的 `b[0]` 传入。
 
+### m_grouped_fp8_gemm_nt_masked_actop_fused
+
+在 pair32_v2 FP8 masked GEMM 上融合激活。权重使用 `pack_fp8_weight_pair32_v2` 打包；仅支持 gfx938。
+
+```python
+batch_m, threshold = deepgemm.m_grouped_fp8_gemm_nt_masked_actop_fused(
+    a, b, d, masked_m, expected_m_per_group,
+    enable_overlap=False, signal=None, config={"MODE": 1001},
+    activation="swiglustep", activation_params={"limit": 7.0},
+)
+```
+
+前八个参数及其顺序与 `m_grouped_fp8_gemm_nt_masked_pair32_v2` 相同，新增参数为 keyword-only：
+
+- `activation`：激活名称，默认 `"none"`。
+- `activation_params`：数学参数字典，默认 `None`。未知参数报错，不能用于配置 kernel。
+
+| activation | 公式 | activation_params | 输出最后一维 |
+|---|---|---|---|
+| `none` | x | 无 | N |
+| `silu` | SiLU(x) | 无 | N |
+| `gelu` | GELU(x)，erf 形式 | 无 | N |
+| `gelu_tanh` | GELU(x)，tanh 近似 | 无 | N |
+| `swiglu` | SiLU(g) × u | 无 | N/2 |
+| `geglu` | GELU(g) × u | 无 | N/2 |
+| `swiglustep` | min(SiLU(g), L) × clamp(u, -L, L) | `limit=7.0` | N/2 |
+| `swiglu_gpt_oss` | g′ × sigmoid(alpha × g′) × (u′ + 1) | `alpha=1.702, limit=7.0` | N/2 |
+
+N 为激活前 GEMM 宽度。gated 类型按前 N/2 列 gate、后 N/2 列 up 配对；`g′=min(g,L)`，`u′=clamp(u,-L,L)`，不使用交错布局。`limit` 必须有限且非负，`alpha` 必须有限且为正。
+
+所有非 identity 激活都先将乘 scale 的 FP32 GEMM 结果舍入到 BF16，再以 FP32 计算激活，最后写 BF16；`none` 保留原 BF16 GEMM 写回路径。
+
+mode `1001` 使用 BM128，返回 `(128, ceil_div(N,256))`；mode `1002` 使用 BM32，返回 `(64, 2*ceil_div(N,256))`。signal 必须在最终激活结果写回后通知。BM32 的 64 行通知和尾批补齐规则与 pair32_v2 一致，且保留最多 64 experts、K>0 的限制。N 必须为 256 的倍数，K 必须为 128 的倍数。
+
+省略 `config['MODE']` 时复用 `hipc_pair32_v2` 的选型表，以激活前 N 查询；该选型表并未单独为融合激活调优。C++ host 按激活类型分发到模板实例，GPU GEMM 主循环中没有运行时激活类型分支。
+
 ### overlap特性
 
 overlap特性是在做grouped_gemm时，向外通知已完成并写回显存的数据，供下游使用的特性。
@@ -395,7 +431,7 @@ def m_grouped_fp8_gemm_nt_masked(
 - signal 需要传入全 0 数组，shape = `size_e × ceil_div(size_m, 64)`
 - `m_grouped_fp8_gemm_nt_masked`返回值为`(batch_m, threshold)`, `batch_m`等于`64`或`128`
 - 当grouped_gemm完成第`e`个专家的第`m`个`batch_m`计算写回时，`signal`的第`e*ceil_div(size_m/batch_m)+m`的值会等于`threshold`，表示数据已准备完成。
-- 已支持overlap特性算子：`m_grouped_fp8_gemm_nt_masked`，`m_grouped_w4a8_gemm_nt_masked_hipc`
+- 已支持overlap特性算子：`m_grouped_fp8_gemm_nt_masked`，`m_grouped_w4a8_gemm_nt_masked_hipc`，`m_grouped_fp8_gemm_nt_masked_actop_fused`
 
 ## 其余算子
 

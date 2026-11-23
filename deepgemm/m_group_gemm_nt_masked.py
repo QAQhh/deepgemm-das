@@ -297,6 +297,58 @@ def m_grouped_fp8_gemm_nt_masked_pair32_v2(
 
 
 
+def m_grouped_fp8_gemm_nt_masked_actop_fused(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    activation: str = "none",
+    activation_params: Optional[Dict[str, float]] = None,
+) -> tuple[int, int]:
+    """pair32_v2 FP8 GEMM + activation; BF16 intermediate rounding.
+
+    Gated activations take W=[E,2D,K] packed with pack_fp8_weight_pair32_v2
+    and write d=[E,M,D]. Non-gated activations write all GEMM columns.
+    Returns (overlap batch_m, threshold), as the pair32_v2 GEMM API does.
+    """
+    import math
+
+    types = {"none": 0, "silu": 1, "gelu": 2, "gelu_tanh": 3,
+             "swiglu": 4, "geglu": 5, "swiglustep": 6, "swiglu_gpt_oss": 7}
+    if not isinstance(activation, str):
+        raise TypeError("activation must be a string")
+    activation = activation.lower()
+    if activation not in types:
+        raise ValueError(f"Unsupported activation: {activation}")
+    params = dict(activation_params or {})
+    allowed = ({"alpha", "limit"} if activation == "swiglu_gpt_oss" else
+               {"limit"} if activation == "swiglustep" else set())
+    if params.keys() - allowed:
+        raise ValueError(f"Unsupported parameters for {activation}: {params.keys() - allowed}")
+    alpha = float(params.get("alpha", 1.702 if activation == "swiglu_gpt_oss" else 1.0))
+    limit = float(params.get("limit", 7.0))
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError("activation alpha must be finite and positive")
+    if not math.isfinite(limit) or limit < 0:
+        raise ValueError("activation limit must be finite and nonnegative")
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+    gated = types[activation] >= 4
+    gemm_n = d.shape[-1] * (2 if gated else 1)
+    mode = (config['MODE'] if config is not None and 'MODE' in config else
+            select_w8a8_masked_mode(int(expected_m_per_group), gemm_n,
+                                   matrix_a.shape[2], matrix_a.shape[0], "hipc_pair32_v2"))
+    return op.m_grouped_fp8_gemm_nt_masked_actop_fused(
+        matrix_a, matrix_b, a_scale, b_scale, masked_m, d,
+        enable_overlap, signal, mode, types[activation], alpha, limit)
+
+
+
 def m_grouped_i8_gemm_nt_masked(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],

@@ -2,6 +2,7 @@
 #include <tuple>
 
 #include "bm128_bn256_bk128.inc.cuh"
+#include "bm32_bn256_bk128.inc.cuh"
 
 
 template <typename T>
@@ -26,7 +27,10 @@ std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_pair32_v2 (torch::Tens
   if (mode == 1001) {
     m_grouped_fp8_gemm_nt_masked_bm128_bn256_bk128_v2::launch(input, b_qweight, a_scale, b_scale, masked_m, enable_overlap, signal_tensor, output);
     return std::tuple<int64_t, int64_t>(128, ceil_div(N, 256));
-  }else{
+  } else if (mode == 1002) {
+    masked_pair32_v2_bm32_bn256_bk128::launch(input, b_qweight, a_scale, b_scale, masked_m, enable_overlap, signal_tensor, output);
+    return std::tuple<int64_t, int64_t>(64, 2 * ceil_div(N, 256));
+  } else {
     TORCH_CHECK(false, "unsupported mode=", mode);  
   }      
 }
