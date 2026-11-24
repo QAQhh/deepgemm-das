@@ -2,6 +2,10 @@
 
 #include <cstdint>
 #include <hip/hip_runtime.h>
+// hip_bfloat16 (the un-suffixed alias used throughout the megamoe kernels)
+// lives here; pulling it in from params.h keeps every header in the tree self
+// sufficient instead of depending on the include order of mega_moe.cu.
+#include <hip/hip_bfloat16.h>
 
 // ============================================================================
 // Debug logging macros with levels.

@@ -43,6 +43,12 @@
 // blockM >= 64 instantiates the HT gemm_ht_tile family.
 #include "kernels/mega_moe_kernel_unified.cuh"
 #endif
+// Decode-only phased backend (small-token models).  Parallel to the unified
+// kernel: nothing above changes, it only adds a third launch family that is
+// selected when the runtime config matches a compiled decode instance.
+#if !defined(DG_MEGA_SKIP_DECODE)
+#include "kernels/decode_phased/decode_kernel.cuh"
+#endif
 #include "kernels/mega_moe_preprocess.cuh"
 
 namespace deep_gemm::mega::hcu {
@@ -383,7 +389,8 @@ get_symm_buffer_size_for_mega_moe(
     int num_ranks, int num_experts,
     int num_max_tokens_per_rank, int num_topk,
     int hidden, int intermediate_hidden,
-    bool use_fp8_dispatch, const std::string& activation) {
+    bool use_fp8_dispatch, const std::string& activation,
+    bool decode = false) {
     TORCH_CHECK(num_experts % num_ranks == 0, "num_experts must be divisible by num_ranks");
     TORCH_CHECK(use_fp8_dispatch, "Only FP8 dispatch is supported");
     TORCH_CHECK(activation == "swiglu", "Only swiglu activation is supported");
@@ -397,11 +404,14 @@ get_symm_buffer_size_for_mega_moe(
     const auto ipc_bytes = get_total_ipc_buffer_bytes(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden);
+    // decode = true only appends the two decode-only fields at the tail of the
+    // local region; every offset the unified LL/HT kernels use is unchanged.
     const auto local_bytes = get_local_buffer_total_bytes(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden, num_sms,
         l1_ring_enabled_for_shape(hidden, intermediate_hidden,
-                                  num_max_tokens_per_rank));
+                                  num_max_tokens_per_rank),
+        decode);
 
     // Slice function (returns tensors that view into ipc_buffer + local_buffer)
     auto slice_fn = pybind11::cpp_function([=](const torch::Tensor& ipc_buffer,
@@ -413,7 +423,8 @@ get_symm_buffer_size_for_mega_moe(
                                          num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_sms,
                                          l1_ring_enabled_for_shape(hidden, intermediate_hidden,
-                                                                   num_max_tokens_per_rank));
+                                                                   num_max_tokens_per_rank),
+                                         decode);
 
         auto device = ipc_buffer.device();
         auto fp8_opts = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device);
@@ -485,7 +496,8 @@ static void fp8_mega_moe_launch(
     float activation_clamp,
     bool fast_math,
     bool is_int8 = false,
-    int64_t tokens_all_ranks = -1) {
+    int64_t tokens_all_ranks = -1,
+    bool decode_buffer = false) {
     init_dbug_level_from_env();
     TORCH_CHECK(y.is_cuda() && l1_weights.is_cuda() && l2_weights.is_cuda(),
                 "Tensors must be CUDA");
@@ -519,23 +531,28 @@ static void fp8_mega_moe_launch(
     const int l2_dim = static_cast<int>(l2_sizes.size());
 
     int ep_r1, ih2, hid1, ep_r2, hid2, ih;
+    // Weight layout detection: 3D / 6D = Marlin w6 (gate/up interleaved), 7D =
+    // native pair32 (gate/up separated halves).  Only the 7D layout can feed
+    // the decode phased kernel; both are produced by the same Python entry
+    // point (transform_weights_for_mega_moe), so callers never pick manually.
+    const bool pair32_weights = (l1_dim == 7 && l2_dim == 7);
     if (l1_dim == 3) {
         ep_r1 = l1_sizes[0]; ih2 = l1_sizes[1]; hid1 = l1_sizes[2];
-    } else if (l1_dim == 6) {
+    } else if (l1_dim == 6 || l1_dim == 7) {
         ep_r1 = l1_sizes[0];
         ih2 = static_cast<int>(l1_weights.numel()) / ep_r1 / hidden;
         hid1 = hidden;
     } else {
-        TORCH_CHECK(false, "l1_weights must be 3D or 6D, got ", l1_dim, "D");
+        TORCH_CHECK(false, "l1_weights must be 3D, 6D (w6) or 7D (pair32), got ", l1_dim, "D");
     }
     if (l2_dim == 3) {
         ep_r2 = l2_sizes[0]; hid2 = l2_sizes[1]; ih = l2_sizes[2];
-    } else if (l2_dim == 6) {
+    } else if (l2_dim == 6 || l2_dim == 7) {
         ep_r2 = l2_sizes[0];
         ih = static_cast<int>(l2_weights.numel()) / ep_r2 / hidden;
         hid2 = hidden;
     } else {
-        TORCH_CHECK(false, "l2_weights must be 3D or 6D, got ", l2_dim, "D");
+        TORCH_CHECK(false, "l2_weights must be 3D, 6D (w6) or 7D (pair32), got ", l2_dim, "D");
     }
 
     const int intermediate_hidden = static_cast<int>(ih);
@@ -547,6 +564,27 @@ static void fp8_mega_moe_launch(
     TORCH_CHECK(intermediate_hidden % kGroupQuantSize == 0,
                 "intermediate_hidden must be divisible by the l2 group-quant size (",
                 kGroupQuantSize, ")");
+
+    // 7D pair32 layout: [E, K/64, N/32, 2, 4, 16, 16].  Shape alone cannot
+    // tell a pair32 tensor from a w6 one (same numel), so the leading dims are
+    // validated here; a wrong layout would silently produce garbage otherwise.
+    if (pair32_weights) {
+        auto check_pair32 = [](const torch::Tensor& w, const char* tag,
+                               int64_t experts, int64_t n, int64_t k) {
+            const auto s = w.sizes();
+            TORCH_CHECK(s[0] == experts && s[1] == k / 64 && s[2] == n / 32 &&
+                        s[3] == 2 && s[4] == 4 && s[5] == 16 && s[6] == 16,
+                        tag, " weights must use the pair32 layout "
+                        "[E, K/64, N/32, 2, 4, 16, 16] = [",
+                        experts, ",", k / 64, ",", n / 32, ",2,4,16,16], got [",
+                        s[0], ",", s[1], ",", s[2], ",", s[3], ",", s[4], ",",
+                        s[5], ",", s[6], "]");
+        };
+        check_pair32(l1_weights, "l1", num_experts_per_rank,
+                     2 * intermediate_hidden, hidden);
+        check_pair32(l2_weights, "l2", num_experts_per_rank,
+                     hidden, intermediate_hidden);
+    }
 
     // Signal ptrs are already stored in the sym_buffer IPC header by
     // set_mega_moe_peer_ptrs at init --no per-launch H2D copy needed.
@@ -561,6 +599,11 @@ static void fp8_mega_moe_launch(
 
     const size_t expert_count_bytes = static_cast<size_t>(num_experts) * sizeof(uint32_t);
     const size_t expert_count_aligned = ((expert_count_bytes + 255) / 256) * 256;
+
+    // Decode phased backend: 8 KB dynamic smem.  The 16x128 A staging buffer
+    // (2 stages) and the 16x256 BF16 scatter tile share the same region -- the
+    // scatter reads it only after the tile's last LDS barrier.
+    constexpr size_t smem_bytes_decode = 16 * 256 * sizeof(hip_bfloat16);
 
     // Scatter address fast path is permanently enabled (LDS peer_delta[]):
     // verified no regression and 2~3% win across 1~4096 tokens.
@@ -631,13 +674,16 @@ static void fp8_mega_moe_launch(
         (tokens_all_ranks >= 0)
             ? expected_tokens_per_expert
             : static_cast<float>(num_max_tokens_per_rank) * tok2exp;
-    const bool use_ht = (expected_tokens_per_expert >= ht_expected_threshold) ||
-                        (ht_on_empty && num_tokens == 0 &&
-                         empty_recv_expected >= ht_expected_threshold);
+    // Not const: an active decode backend below forces this off (its pair32
+    // weight pack cannot feed the HT kernels, and the env switch must stay the
+    // single source of truth).
+    bool use_ht = (expected_tokens_per_expert >= ht_expected_threshold) ||
+                  (ht_on_empty && num_tokens == 0 &&
+                   empty_recv_expected >= ht_expected_threshold);
 #elif defined(DG_MEGA_SKIP_HT)
-    const bool use_ht = false;
+    bool use_ht = false;
 #else
-    const bool use_ht = true;
+    bool use_ht = true;
 #endif
 
     // Runtime CU detection (shared). Family-scoped opt-outs:
@@ -670,6 +716,69 @@ static void fp8_mega_moe_launch(
         l1_ring_enabled_for_shape(hidden, intermediate_hidden,
                                   num_max_tokens_per_rank) &&
         num_max_pool_tokens > get_l1_ring_activation_pool_tokens();
+
+    // ---- Decode (phased) backend selection -------------------------------
+    // Structure-level alternative to the unified LL path for very small token
+    // counts: 3 CTAs/CU, whole-grid phase barriers, source-driven dispatch and
+    // the 7D pair32 weight gather.  It is a PREFERENCE, not a replacement:
+    // any mismatch falls back to the unified path, and the caller can force
+    // that with DG_MEGA_DECODE_PHASED=0.
+    //   DG_MEGA_DECODE_PHASED    0 disables it (old unified LL/HT flow)
+    //   DG_MEGA_DECODE_MAX_CAP   advisory capacity bound (64)
+    //   DG_MEGA_DECODE_VARIANT   "phased" = Step5 baseline, default = the
+    //                            best measured Step5 schedule
+    //                            (packed-row scatter + fused completion)
+    const bool decode_env_on =
+        !std::getenv("DG_MEGA_DECODE_PHASED") ||
+        std::atoi(std::getenv("DG_MEGA_DECODE_PHASED")) != 0;
+    // Advisory capacity bound only: the buffer tail and the pair32 weights are
+    // already sized/packed from the same env+shape decision, so switching the
+    // backend here on capacity alone would desynchronise them.  Exceeding it
+    // prints a warning once per rank instead (see below).
+    const int64_t decode_max_cap = std::getenv("DG_MEGA_DECODE_MAX_CAP")
+        ? std::atoll(std::getenv("DG_MEGA_DECODE_MAX_CAP")) : 64;
+    bool use_decode_phased = decode_env_on && !is_int8 &&
+        num_ranks == 8 && num_topk == 8 &&
+        hidden == 4096 && intermediate_hidden == 1536 &&
+        num_experts_per_rank == 44 && pair32_weights && decode_buffer;
+    if (use_decode_phased && use_ring_buffer) {
+        // The phased pool addressing assumes a full (non-ring) L1 staging area.
+        use_decode_phased = false;
+    }
+    if (use_decode_phased) {
+        // Decode wins over the HT/LL family heuristic: the pair32 weights were
+        // packed for this kernel and cannot feed the HT path, so the env switch
+        // must stay authoritative at every token count (large capacities only
+        // produce the capacity warning below).
+        use_ht = false;
+    }
+    if (use_decode_phased &&
+        static_cast<int64_t>(num_max_tokens_per_rank) > decode_max_cap) {
+        static bool cap_warned = false;
+        if (!cap_warned) {
+            cap_warned = true;
+            fprintf(stderr,
+                "[megamoe][WARNING] DG_MEGA_DECODE_PHASED is enabled but "
+                "num_max_tokens_per_rank=%d exceeds DG_MEGA_DECODE_MAX_CAP=%lld; "
+                "the decode phased kernel is tuned for small token counts, "
+                "expect lower throughput at this capacity "
+                "(DG_MEGA_DECODE_PHASED=0 switches to the unified LL/HT flow).\n",
+                num_max_tokens_per_rank, static_cast<long long>(decode_max_cap));
+            fflush(stderr);
+        }
+    }
+    // A pair32 weight tensor cannot feed the unified kernels (different byte
+    // layout, same shape), so refuse instead of producing silent garbage.
+    if (pair32_weights && !use_decode_phased) {
+        TORCH_CHECK(false,
+            "pair32 (7D) MegaMoE weights require the decode phased kernel, which "
+            "is not active: DG_MEGA_DECODE_PHASED=0, num_ranks!=8, topk!=8, "
+            "hidden/ih/epr != 4096/1536/44, is_int8=1, the L1 ring buffer is "
+            "enabled, or the SymmBuffer was created without the decode tail. "
+            "Set DG_MEGA_DECODE_PHASED=0 and re-pack the weights ("
+            "transform_weights_for_mega_moe then emits the w6 layout) to use "
+            "the unified path instead.");
+    }
 
     // Dispatch SM count. DG_MEGA_NDISP_SMS env override wins; otherwise a
     // family-specific heuristic from the 8-card sweeps. Per-rank values need
@@ -991,7 +1100,11 @@ static void fp8_mega_moe_launch(
     int cfg_bm, cfg_bn, cfg_lb, cfg_math;
     size_t cfg_smem;
 #if !defined(DG_MEGA_SKIP_HT) && !defined(DG_MEGA_SKIP_LL)
-    if (use_ht) {
+    if (use_decode_phased) {
+        // 16-row tiles, 256-wide G2, 256 threads (4 waves), 8 KB smem.
+        cfg_bm = 16; cfg_bn = 256; cfg_lb = 256;
+        cfg_math = 4; cfg_smem = smem_bytes_decode;
+    } else if (use_ht) {
         cfg_bm = block_m_ht; cfg_bn = block_n_ht; cfg_lb = ht_lb;
         cfg_math = (block_m_ht == 64 && block_n_ht == 256) ? 4
                  : (block_n_ht == 768) ? 12 : 8;
@@ -1006,8 +1119,13 @@ static void fp8_mega_moe_launch(
              : (block_n_ht == 768) ? 12 : 8;
     cfg_smem = smem_bytes_ht;
 #else
-    cfg_bm = block_m_tile; cfg_bn = 256; cfg_lb = ll_lb;
-    cfg_math = n_math; cfg_smem = smem_bytes_ll;
+    if (use_decode_phased) {
+        cfg_bm = 16; cfg_bn = 256; cfg_lb = 256;
+        cfg_math = 4; cfg_smem = smem_bytes_decode;
+    } else {
+        cfg_bm = block_m_tile; cfg_bn = 256; cfg_lb = ll_lb;
+        cfg_math = n_math; cfg_smem = smem_bytes_ll;
+    }
 #endif
 
     // Config log: DG_MEGA_CFG_VERBOSE -> stderr; DG_MEGA_CFG_LOG=1 ->
@@ -1039,7 +1157,7 @@ static void fp8_mega_moe_launch(
                 num_experts, num_experts_per_rank, num_topk, hidden,
                 intermediate_hidden, static_cast<int>(is_int8),
                 activation_clamp, static_cast<int>(fast_math),
-                use_ht ? "HT" : "LL", cfg_bm,
+                use_decode_phased ? "DECODE" : (use_ht ? "HT" : "LL"), cfg_bm,
                 (use_ht && use_w16_l2w16) ? "w16l2w16"
                 : (use_ht && use_w16_l2w12) ? "w16l2"
                 : (use_ht && use_l1w16) ? "l1w16"
@@ -1079,7 +1197,7 @@ static void fp8_mega_moe_launch(
                 static_cast<uint32_t>(num_topk),
                 static_cast<uint32_t>(hidden),
                 static_cast<uint32_t>(intermediate_hidden),
-                static_cast<uint32_t>(num_sms), use_ring_buffer);
+                static_cast<uint32_t>(num_sms), use_ring_buffer, decode_buffer);
             auto topk_view = torch::from_blob(
                 stats_slices.input_topk_idx_buffer.base, {num_tokens, num_topk},
                 torch::TensorOptions().dtype(torch::kInt64).device(y.device()));
@@ -1499,6 +1617,55 @@ static void fp8_mega_moe_launch(
         } while (0)
 #endif // DG_MEGA_SKIP_LL
 
+    // ---- Decode phased launch (3 CTAs/CU x 256 threads) -------------------
+    // Instantiated shapes: one row per decode-capable model.  The Step5 row is
+    // the only one for now; adding another model means adding one `if constexpr`
+    // arm below plus a matching row in DG_MEGA_DISPATCH_TABLE.
+#if !defined(DG_MEGA_SKIP_DECODE)
+    #define DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, SCHED_, PACKED_, FUSED_) \
+        do { \
+            constexpr uint32_t decode_blocks = 3u * static_cast<uint32_t>(NUM_SMS); \
+            static_assert(decode_blocks % 3u == 0 && decode_blocks <= 65535u, \
+                          "decode grid must be a multiple of 3 CTAs/CU"); \
+            auto decode_kernel = mega_moe_fp8_kernel_decode_phased< \
+                TOPK_, H_, IH_, EPR_, NR_, decode_blocks, SCHED_, PACKED_, FUSED_>; \
+            int decode_resident = 0; \
+            TORCH_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor( \
+                            &decode_resident, decode_kernel, 256, smem_bytes_decode) == hipSuccess \
+                        && decode_resident >= 3, \
+                        "decode phased kernel needs three resident CTAs per CU (got ", \
+                        decode_resident, ")"); \
+            uint64_t* decode_prof = mega_moe_prof_ptr(decode_blocks, y.options()); \
+            hipLaunchKernelGGL(decode_kernel, dim3(decode_blocks), dim3(256), \
+                               smem_bytes_decode, stream, \
+                               DG_MEGA_LAUNCH_ARGS, decode_prof); \
+        } while (0)
+    // Default variant == the best measured Step5 schedule (packed-row scatter +
+    // fused completion).  DG_MEGA_DECODE_VARIANT=phased reproduces the plain
+    // Step5 baseline for same-run A/B.
+    #define LAUNCH_MEGA_MOE_DECODE(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \
+        do { \
+            if constexpr ((TOPK_) == 8 && (H_) == 4096 && (IH_) == 1536 && \
+                          (EPR_) == 44 && (NR_) == 8) { \
+                const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT"); \
+                if (decode_variant != nullptr && std::strcmp(decode_variant, "phased") == 0) { \
+                    DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, \
+                        DecodeG1Schedule::Narrow, false, false); \
+                } else { \
+                    DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, \
+                        DecodeG1Schedule::Narrow, true, true); \
+                } \
+            } else { \
+                TORCH_CHECK(false, "no decode phased instance for " \
+                            "(topk, hidden, ih, experts_per_rank, ranks) = (", \
+                            TOPK_, ", ", H_, ", ", IH_, ", ", EPR_, ", ", NR_, ")"); \
+            } \
+        } while (0)
+#else
+    #define LAUNCH_MEGA_MOE_DECODE(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \
+        TORCH_CHECK(false, "decode phased kernels were not built (DG_MEGA_BUILD_DECODE=0)")
+#endif // DG_MEGA_SKIP_DECODE
+
     // ---- Single dispatch + host sync -------------------------------------
     // Launch one config family for a given (topk, hidden, ih) shape and a
     // compile-time topology (EPR experts/rank x NR ranks; 0,0 = runtime
@@ -1509,6 +1676,9 @@ static void fp8_mega_moe_launch(
             if (use_ht) { \
                 if (num_sms == 64) { LAUNCH_HT_FOR_SMS(64, TOPK_, H_, IH_, EPR_, NR_); } \
                 else { LAUNCH_HT_FOR_SMS(72, TOPK_, H_, IH_, EPR_, NR_); } \
+            } else if (use_decode_phased) { \
+                if (num_sms == 64) { LAUNCH_MEGA_MOE_DECODE(64, TOPK_, H_, IH_, EPR_, NR_); } \
+                else { LAUNCH_MEGA_MOE_DECODE(72, TOPK_, H_, IH_, EPR_, NR_); } \
             } else { \
                 if (num_sms == 64) { DISPATCH_TOPK_SPLIT(64, TOPK_, H_, IH_, EPR_, NR_); } \
                 else { DISPATCH_TOPK_SPLIT(72, TOPK_, H_, IH_, EPR_, NR_); } \
@@ -1523,8 +1693,13 @@ static void fp8_mega_moe_launch(
 #else
     #define DG_MEGA_LAUNCH_KERNELS(TOPK_, H_, IH_, EPR_, NR_) \
         do { \
-            if (num_sms == 64) { DISPATCH_TOPK_SPLIT(64, TOPK_, H_, IH_, EPR_, NR_); } \
-            else { DISPATCH_TOPK_SPLIT(72, TOPK_, H_, IH_, EPR_, NR_); } \
+            if (use_decode_phased) { \
+                if (num_sms == 64) { LAUNCH_MEGA_MOE_DECODE(64, TOPK_, H_, IH_, EPR_, NR_); } \
+                else { LAUNCH_MEGA_MOE_DECODE(72, TOPK_, H_, IH_, EPR_, NR_); } \
+            } else { \
+                if (num_sms == 64) { DISPATCH_TOPK_SPLIT(64, TOPK_, H_, IH_, EPR_, NR_); } \
+                else { DISPATCH_TOPK_SPLIT(72, TOPK_, H_, IH_, EPR_, NR_); } \
+            } \
         } while (0)
 #endif
 
@@ -1607,6 +1782,12 @@ static void fp8_mega_moe_launch(
                 DG_MEGA_DISPATCH_SHAPE(6, 4096, 2048, 32);   /* deepseek-v4: 256 experts / 8 ranks */ \
             } else if (num_topk == 8 && hidden == 6144 && intermediate_hidden == 2048) { \
                 DG_MEGA_DISPATCH_SHAPE_NR16(8, 6144, 2048, 32, 17);   /* hy4: 256 (8x32) / 272 (16x17) experts */ \
+            } else if (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) { \
+                /* step5 decode: 352 experts / 8 ranks = 44 per rank.  This row \
+                   also instantiates the decode phased kernel (see \
+                   LAUNCH_MEGA_MOE_DECODE); any other topology of the same \
+                   shape keeps the generic <0,0> unified fallback. */ \
+                DG_MEGA_DISPATCH_SHAPE(8, 4096, 1536, 44); \
             } else { \
                 TORCH_CHECK(false, "Unsupported (topk, hidden, ih) = (", \
                             num_topk, ", ", hidden, ", ", intermediate_hidden, ")"); \
@@ -1679,6 +1860,8 @@ static void fp8_mega_moe_launch(
     #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W_K
     #undef DISPATCH_SPLIT_INNER
     #undef DISPATCH_TOPK_SPLIT
+    #undef LAUNCH_MEGA_MOE_DECODE
+    #undef DG_MEGA_DECODE_LAUNCH
 
     #undef DG_MEGA_LAUNCH_ARGS
 }
@@ -1770,7 +1953,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("num_ranks"), pybind11::arg("num_experts"),
           pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("num_topk"),
           pybind11::arg("hidden"), pybind11::arg("intermediate_hidden"),
-          pybind11::arg("use_fp8_dispatch"), pybind11::arg("activation"));
+          pybind11::arg("use_fp8_dispatch"), pybind11::arg("activation"),
+          pybind11::arg("decode") = false);
     m.def("get_mega_moe_hip_build_config", &get_mega_moe_hip_build_config);
 
     m.def("allocate_hip_ipc_buffer", &allocate_hip_ipc_buffer,
@@ -1823,6 +2007,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("activation_clamp"), pybind11::arg("fast_math"),
           pybind11::arg("is_int8") = false,
           pybind11::arg("tokens_all_ranks") = -1,
+          pybind11::arg("decode_buffer") = false,
           pybind11::call_guard<pybind11::gil_scoped_release>());
 #endif
 

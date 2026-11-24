@@ -8,6 +8,9 @@ from .mega_moe import (
     interleave_gate_up_scales,
     fp8_mega_moe,
     mega_moe_preprocess,
+    decode_enabled_for_config,
+    decode_phased_build_enabled,
+    decode_phased_max_cap,
 )
 
 __all__ = [
@@ -20,4 +23,7 @@ __all__ = [
     "interleave_gate_up_scales",
     "fp8_mega_moe",
     "mega_moe_preprocess",
+    "decode_enabled_for_config",
+    "decode_phased_build_enabled",
+    "decode_phased_max_cap",
 ]
