@@ -186,6 +186,10 @@ void mega_moe_fp8_kernel_decode_phased(
     static_assert(kBlocks % CTAsPerCU == 0 && kBlocks <= 65535);
     constexpr uint32_t g1_columns = kSchedule == DecodeG1Schedule::Narrow ? 128 : 256;
     constexpr uint32_t g2_columns = 256;
+    // The combine loop handles 8 BF16 values per lane per int4 chunk.  Step5
+    // hidden=4096 gave 8 chunks; V4.1 hidden=5120 needs 10.
+    constexpr uint32_t combine_chunks = hidden / (8 * kWarpSize);
+    static_assert(hidden % (8 * kWarpSize) == 0);
     const uint32_t lane = threadIdx.x % kWarpSize;
     const uint32_t wave = threadIdx.x / kWarpSize;
     const uint32_t block = blockIdx.x;
@@ -466,10 +470,12 @@ void mega_moe_fp8_kernel_decode_phased(
     }
     phase_profile_stamp(profile, 6);
 
-    // Preserve the existing eight-wave-per-token weighted BF16 combine.
-    for (uint32_t job = block * Waves + wave; job < static_cast<uint32_t>(num_tokens) * 8; job += kBlocks * Waves) {
-        const uint32_t token = job / 8;
-        const uint32_t chunk = job % 8;
+    // Weighted BF16 combine; the chunk count follows the instantiated hidden.
+    for (uint32_t job = block * Waves + wave;
+         job < static_cast<uint32_t>(num_tokens) * combine_chunks;
+         job += kBlocks * Waves) {
+        const uint32_t token = job / combine_chunks;
+        const uint32_t chunk = job % combine_chunks;
         float weights[topk];
         #pragma unroll
         for (uint32_t k = 0; k < topk; ++k)
