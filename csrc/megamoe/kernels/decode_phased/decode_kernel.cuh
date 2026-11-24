@@ -391,7 +391,7 @@ void mega_moe_fp8_kernel_decode_phased(
                     slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(output_row),
                     slices.l2_token_buffer.get_data_buffer<uint8_t>(output_row),
                     slices.decode_l2_sf_buffer.get_data_buffer<float>(output_row), 1, 0);
-            } else {
+            } else if ((threadIdx.x / kWarpSize) == 0) {
                 decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride, 32>(
                     slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(output_row),
                     slices.l2_token_buffer.get_data_buffer<uint8_t>(output_row),
