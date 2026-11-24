@@ -737,10 +737,17 @@ static void fp8_mega_moe_launch(
     // prints a warning once per rank instead (see below).
     const int64_t decode_max_cap = std::getenv("DG_MEGA_DECODE_MAX_CAP")
         ? std::atoll(std::getenv("DG_MEGA_DECODE_MAX_CAP")) : 64;
+    // Decode-capable shapes.  Keep this list in sync with Python
+    // _DECODE_PHASED_INSTANCES and LAUNCH_MEGA_MOE_DECODE below.
+    const bool decode_shape_ok =
+        (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536 &&
+         num_experts_per_rank == 44) ||
+        (num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304 &&
+         (num_experts_per_rank == 48 || num_experts_per_rank == 52)) ||
+        (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304 &&
+         (num_experts_per_rank == 16 || num_experts_per_rank == 20));
     bool use_decode_phased = decode_env_on && !is_int8 &&
-        num_ranks == 8 && num_topk == 8 &&
-        hidden == 4096 && intermediate_hidden == 1536 &&
-        num_experts_per_rank == 44 && pair32_weights && decode_buffer;
+        num_ranks == 8 && decode_shape_ok && pair32_weights && decode_buffer;
     if (use_decode_phased && use_ring_buffer) {
         // The phased pool addressing assumes a full (non-ring) L1 staging area.
         use_decode_phased = false;
@@ -773,7 +780,9 @@ static void fp8_mega_moe_launch(
         TORCH_CHECK(false,
             "pair32 (7D) MegaMoE weights require the decode phased kernel, which "
             "is not active: DG_MEGA_DECODE_PHASED=0, num_ranks!=8, topk!=8, "
-            "hidden/ih/epr != 4096/1536/44, is_int8=1, the L1 ring buffer is "
+            "hidden/ih/epr is not a decode instance (8/4096/1536/44, "
+            "6/5120/2304/48,52 or 3/5120/2304/16,20), is_int8=1, "
+            "the L1 ring buffer is "
             "enabled, or the SymmBuffer was created without the decode tail. "
             "Set DG_MEGA_DECODE_PHASED=0 and re-pack the weights ("
             "transform_weights_for_mega_moe then emits the w6 layout) to use "
@@ -1673,9 +1682,9 @@ static void fp8_mega_moe_launch(
 #endif // DG_MEGA_SKIP_LL
 
     // ---- Decode phased launch (3 CTAs/CU x 256 threads) -------------------
-    // Instantiated shapes: one row per decode-capable model.  The Step5 row is
-    // the only one for now; adding another model means adding one `if constexpr`
-    // arm below plus a matching row in DG_MEGA_DISPATCH_TABLE.
+    // Instantiated shapes: one row per decode-capable model (Step5 and V4.1
+    // topk6/topk3).  Adding another model means adding one `if constexpr` arm below
+    // plus a matching row in DG_MEGA_DISPATCH_TABLE.
 #if !defined(DG_MEGA_SKIP_DECODE)
     #define DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, SCHED_, PACKED_, FUSED_) \
         do { \
@@ -1698,18 +1707,28 @@ static void fp8_mega_moe_launch(
     // Default variant == the best measured Step5 schedule (packed-row scatter +
     // fused completion).  DG_MEGA_DECODE_VARIANT=phased reproduces the plain
     // Step5 baseline for same-run A/B.
+    #define DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \
+        do { \
+            const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT"); \
+            if (decode_variant != nullptr && std::strcmp(decode_variant, "phased") == 0) { \
+                DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, \
+                    DecodeG1Schedule::Narrow, false, false); \
+            } else { \
+                DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, \
+                    DecodeG1Schedule::Narrow, true, true); \
+            } \
+        } while (0)
     #define LAUNCH_MEGA_MOE_DECODE(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \
         do { \
             if constexpr ((TOPK_) == 8 && (H_) == 4096 && (IH_) == 1536 && \
                           (EPR_) == 44 && (NR_) == 8) { \
-                const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT"); \
-                if (decode_variant != nullptr && std::strcmp(decode_variant, "phased") == 0) { \
-                    DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, \
-                        DecodeG1Schedule::Narrow, false, false); \
-                } else { \
-                    DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, \
-                        DecodeG1Schedule::Narrow, true, true); \
-                } \
+                DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_); \
+            } else if constexpr ((TOPK_) == 6 && (H_) == 5120 && (IH_) == 2304 && \
+                                 ((EPR_) == 48 || (EPR_) == 52) && (NR_) == 8) { \
+                DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_); \
+            } else if constexpr ((TOPK_) == 3 && (H_) == 5120 && (IH_) == 2304 && \
+                                 ((EPR_) == 16 || (EPR_) == 20) && (NR_) == 8) { \
+                DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_); \
             } else { \
                 TORCH_CHECK(false, "no decode phased instance for " \
                             "(topk, hidden, ih, experts_per_rank, ranks) = (", \
@@ -1831,8 +1850,6 @@ static void fp8_mega_moe_launch(
             } else if (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304) { \
                 /* dspark-mark: plain 128 (16/rank) + EPLB-r32 160 (20/rank) */ \
                 DG_MEGA_DISPATCH_SHAPE_EPLB(3, 5120, 2304, 16, 20); \
-            } else if (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) { \
-                DG_MEGA_DISPATCH_SHAPE(8, 4096, 1536, 44);   /* step5: 352 experts / 8 ranks */ \
             } else if (num_topk == 6 && hidden == 7168 && intermediate_hidden == 3072) { \
                 DG_MEGA_DISPATCH_SHAPE(6, 7168, 3072, 48);   /* 384 experts / 8 ranks */ \
             } else if (num_topk == 6 && hidden == 4096 && intermediate_hidden == 2048) { \

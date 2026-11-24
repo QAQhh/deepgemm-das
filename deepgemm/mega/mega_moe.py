@@ -134,6 +134,10 @@ def _require_fabric_support() -> None:
 # experts_per_rank, num_ranks).  Mirrors LAUNCH_MEGA_MOE_DECODE in mega_moe.cu.
 _DECODE_PHASED_INSTANCES = frozenset({
     (8, 4096, 1536, 44, 8),   # step5 decode: 352 experts / 8 ranks
+    (6, 5120, 2304, 48, 8),   # V4.1 decode: 384 experts / 8 ranks
+    (6, 5120, 2304, 52, 8),   # V4.1 EPLB: 416 experts / 8 ranks
+    (3, 5120, 2304, 16, 8),   # dspark-mark decode: 128 experts / 8 ranks
+    (3, 5120, 2304, 20, 8),   # dspark-mark EPLB: 160 experts / 8 ranks
 })
 _DECODE_PHASED_WARNED = set()
 

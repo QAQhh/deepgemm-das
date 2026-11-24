@@ -418,9 +418,15 @@ decode phased 是 **LL 家族在小 token decode 场景的替代实现**：源�
 在启动时一次性确定，运行期不能按请求切换。所有 rank 必须设置**相同** env 并使用同一份权重；
 否则 launcher 会直接 `TORCH_CHECK` 报错，不会静默产出错误结果。
 
-当前编译实例只覆盖：**FP8、8 rank、topk=8、hidden=4096、intermediate_hidden=1536、
-每 rank 44 专家（总 352 专家）、非 INT8、非 ring**。其它 shape 即使 env 打开也会自动走原
-unified 路径，权重仍是 w6。
+当前编译实例只覆盖 **FP8、8 rank、非 INT8、非 ring**，shape 为：
+
+- step5：`topk=8 / hidden=4096 / ih=1536 / 每 rank 44 专家`（总 352）
+- V4.1：`topk=6 / hidden=5120 / ih=2304 / 每 rank 48 专家`（总 384）
+- V4.1 EPLB：`topk=6 / hidden=5120 / ih=2304 / 每 rank 52 专家`（总 416）
+- V4.1 topk3：`topk=3 / hidden=5120 / ih=2304 / 每 rank 16 专家`（总 128）
+- V4.1 topk3 EPLB：`topk=3 / hidden=5120 / ih=2304 / 每 rank 20 专家`（总 160）
+
+其它 shape 即使 env 打开也会自动走原 unified 路径，权重仍是 w6。
 
 ### 5.2 开启方式（仅 D 实例）
 
