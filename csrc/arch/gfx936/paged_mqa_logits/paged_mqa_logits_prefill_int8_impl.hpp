@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 
-#include "../../gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_int8_impl.hpp"
+#include "paged_mqa_logits/paged_mqa_logits_int8_impl.hpp"
 
 namespace deepgemm {
 
-// 32 query tokens x 256 KV positions, native INT8 MMAC. Each wave
+// 32 query tokens x 256 KV positions, INT8 MMAC. Each wave
 // retains 64 KV rows in registers and reuses them across all query heads.
 // Two Q buffers overlap the next Q vector load with current-head MMAC
 // while retaining one CTA barrier per head.

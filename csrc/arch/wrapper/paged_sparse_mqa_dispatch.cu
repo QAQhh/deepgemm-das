@@ -124,7 +124,7 @@ torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const torch::Tensor& q, const torc
     TORCH_CHECK(create_metadata == table.has_value(), "block_table is required only for metadata=None");
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
     const auto props = sparse_mqa_device_properties(q.get_device());
-    const bool native_fp8 = std::string(props.gcnArchName).rfind("gfx938", 0) == 0;
+    const bool use_fp8_mmac = std::string(props.gcnArchName).rfind("gfx938", 0) == 0;
     torch::Tensor generated_metadata;
     PagedSparseMqaArgs a{};
     a.mapping.rows = rows;
@@ -196,17 +196,13 @@ torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const torch::Tensor& q, const torc
     a.mask_tail = tail;
     TORCH_CHECK(uint64_t(rows) * a.tiles_per_row <= UINT_MAX, "sparse MQA grid is too large");
     const auto stream = at::hip::getCurrentHIPStream();
-    torch::Tensor flags;
-    if (!native_fp8 || fp4)
-        flags = torch::empty({int64_t(rows) * a.tiles_per_row * 4}, q.options().dtype(at::kByte));
     const int page_shift = (page & (page - 1)) ? -1 : __builtin_ctz(unsigned(page));
-    PagedSparseMqaKernelArgs args{{a, block == 8 ? 3 : 4, page_shift},
-                                  flags.defined() ? flags.data_ptr<uint8_t>() : nullptr};
-    if (native_fp8) {
+    const PagedSparseMqaAddressArgs args{a, block == 8 ? 3 : 4, page_shift};
+    if (use_fp8_mmac) {
 #if defined(DEEPGEMM_ENABLE_GFX938)
         launch_paged_sparse_mqa_fp8(args, fp4, q.get_device(), stream);
 #else
-        TORCH_CHECK(false, "native FP8 requires a gfx938 build");
+        TORCH_CHECK(false, "FP8 requires a gfx938 build");
 #endif
     } else {
 #if DEEPGEMM_HAS_GFX93X

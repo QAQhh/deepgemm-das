@@ -22,18 +22,18 @@ def paged_mqa_logits(
 ) -> torch.Tensor:
     """Return FP32 logits with causal masking.
 
-    For decode, ``clean_logits=False`` leaves positions at or beyond each
-    context length unspecified. Valid logits and causal masking inside the
-    context are identical to the clean path. Launch geometry depends only on
+    With ``is_prefill=False`` and ``clean_logits=False``, positions at or beyond
+    each context length are unspecified. Valid logits and causal masking inside
+    the context are identical to the clean path. Launch geometry depends only on
     tensor metadata, so device context lengths may change during graph replay.
 
-    Prefix prefill on gfx938 supports native E4M3FN FP8 Q and FP8 KV bytes
+    Prefix prefill on gfx938 supports E4M3FN FP8 Q and FP8 KV bytes
     in a packed uint8 cache. INT8 Q and packed INT8 KV remain available on
-    gfx936/gfx938. The shared native entry dispatches by Q/cache dtype.
+    gfx936/gfx938. The prefill launcher selects by Q and KV dtype.
     Both paths take one context length per query and a shared block table;
     Q scales must be folded into weights. Launch parameters depend only on
     tensor metadata and remain fixed during Graph replay. Supplied ``out``
-    is supported only for decode.
+    is supported with ``is_prefill=False``.
     """
     return op.paged_mqa_logits(
         q, fused_kv_cache, weights, context_lens, block_table, max_model_len,
@@ -146,8 +146,8 @@ def fp8_fp4_paged_sparse_mqa_logits(
     """Return FP32 candidate-slot logits for group32 MXFP4/MXFP8, D=128.
 
     Q contains the payload and packed UE8M0 scales. Weights are FP32.
-    The architecture selects BF16 or native FP8 computation internally, with
-    complete exceptional-scale arithmetic. No prefill/decode flag is needed.
+    The architecture selects BF16 or FP8 computation internally, with
+    complete exceptional-scale arithmetic.
     With context lengths and candidates, partial tails are masked unless
     mask_tail=False; unused candidate slots are always -inf.
     If metadata is None, supply block_table, context_lens and candidates:

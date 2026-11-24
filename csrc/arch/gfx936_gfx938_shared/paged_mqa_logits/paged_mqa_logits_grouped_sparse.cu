@@ -809,14 +809,14 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_impl(
     const bool supported_heads = q.dim() == 4 &&
         (q.size(2) == 8 || q.size(2) == 16 || q.size(2) == 32 ||
          q.size(2) == 64);
-    const bool native_fp8_path = is_supported_gfx938 && !int8_kv &&
+    const bool use_fp8_mmac = is_supported_gfx938 && !int8_kv &&
         q.scalar_type() == torch::kFloat8_e4m3fn &&
         fused_kv_cache.scalar_type() == torch::kUInt8 && supported_heads;
     TORCH_CHECK(
-        (q.scalar_type() == torch::kBFloat16 || native_fp8_path) && q.dim() == 4 &&
+        (q.scalar_type() == torch::kBFloat16 || use_fp8_mmac) && q.dim() == 4 &&
             supported_batch && q.size(1) == 1 && supported_heads &&
             q.size(3) == kHeadDim && q.is_contiguous(),
-        "q must be contiguous BF16 [batch, 1, heads, 128], or native "
+        "q must be contiguous BF16 [batch, 1, heads, 128], or "
         "E4M3FN [batch, 1, heads, 128] with packed FP8 KV on gfx938/64CU/72CU, with positive "
         "batch, batch divisible by group_size for group_size 3/4/5/6, and "
         "heads in 8/16/32/64");
@@ -882,13 +882,13 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_impl(
         ? static_cast<int>(std::min<int64_t>(max_chunks, 32))
         : static_cast<int>(std::min<int64_t>(persistent_ctas, max_chunks));
     auto stream = at::cuda::getCurrentCUDAStream(q.get_device());
-    if (native_fp8_path) {
+    if (use_fp8_mmac) {
 #if defined(DEEPGEMM_ENABLE_GFX938)
         launch_paged_mqa_logits_grouped_fp8(
             group_size, q, fused_kv_cache, weights, context_lens, block_table,
             logits, nonzero_mask, resolved, stream);
 #else
-        TORCH_CHECK(false, "native FP8 sparse MQA was not built for gfx938");
+        TORCH_CHECK(false, "FP8 sparse MQA was not built for gfx938");
 #endif
     } else if (int8_kv) {
         dispatch_grouped_rows<false, true>(
@@ -908,7 +908,7 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_impl(
 
 }  // namespace
 
-std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_native(
+std::vector<torch::Tensor> launch_page_mqa_logits_sparse_mask_grouped(
     const torch::Tensor& q,
     const torch::Tensor& fused_kv_cache,
     const torch::Tensor& weights,
@@ -933,7 +933,7 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_native(
         false);
 }
 
-std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_int8_native(
+std::vector<torch::Tensor> launch_page_mqa_logits_sparse_mask_grouped_int8(
     const torch::Tensor& q,
     const torch::Tensor& packed_kv_cache,
     const torch::Tensor& weights,

@@ -212,7 +212,7 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_impl(
 
 }  // namespace
 
-std::vector<torch::Tensor> page_mqa_logits_sparse_mask_native(
+std::vector<torch::Tensor> launch_page_mqa_logits_sparse_mask(
     const torch::Tensor& q,
     const torch::Tensor& fused_kv_cache,
     const torch::Tensor& weights,

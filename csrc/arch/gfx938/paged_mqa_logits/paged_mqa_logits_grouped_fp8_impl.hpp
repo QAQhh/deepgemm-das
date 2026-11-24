@@ -8,7 +8,7 @@
 #include "paged_mqa_logits_fp8_impl.hpp"
 
 namespace deepgemm {
-namespace grouped_sparse_native_fp8 {
+namespace grouped_sparse_fp8 {
 
 constexpr int kHeadDim = 128;
 constexpr int kPageSize = 64;
@@ -26,7 +26,7 @@ constexpr int kTokensPerCta = kTokenWarps * kPageSize;
 template <int kHeads, int kGroupedRows,
           int kRowsPerCta = (kGroupedRows == 1 ? 1 : 2)>
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-__global__ void paged_mqa_logits_grouped_native_fp8_kernel(
+__global__ void paged_mqa_logits_grouped_fp8_kernel(
     const at::Float8_e4m3fn* q,
     const uint8_t* kv_block,
     const uint64_t kv_cache_stride_bytes,
@@ -299,11 +299,11 @@ void launch_grouped_kernel(
     const auto block_table_stride = static_cast<uint64_t>(block_table.stride(0));
     const int64_t requests = q.size(0) / kGroupedRows;
     const int64_t blocks = persistent_ctas * requests * kPairsPerRequest;
-    TORCH_CHECK(blocks <= INT32_MAX, "native FP8 sparse MQA grid is too large");
+    TORCH_CHECK(blocks <= INT32_MAX, "FP8 sparse MQA grid is too large");
     const dim3 grid(static_cast<unsigned int>(blocks), 1, 1);
     const dim3 block(kThreads, 1, 1);
 
-    paged_mqa_logits_grouped_native_fp8_kernel<kHeads, kGroupedRows,
+    paged_mqa_logits_grouped_fp8_kernel<kHeads, kGroupedRows,
                                                kRowsPerCta><<<
         grid, block, kSmemBytes, stream>>>(
         q.data_ptr<at::Float8_e4m3fn>(),
@@ -318,7 +318,7 @@ void launch_grouped_kernel(
         nonzero_mask.data_ptr<int16_t>(),
         persistent_ctas);
     const auto error = hipGetLastError();
-    TORCH_CHECK(error == hipSuccess, "native FP8 sparse MQA launch failed: ",
+    TORCH_CHECK(error == hipSuccess, "FP8 sparse MQA launch failed: ",
                 hipGetErrorString(error));
 }
 
@@ -369,7 +369,7 @@ void dispatch_grouped_rows_for_heads(
             return;
         }
         default:
-            TORCH_CHECK(false, "native FP8 sparse MQA supports group_size 1/3/4/5/6");
+            TORCH_CHECK(false, "FP8 sparse MQA supports group_size 1/3/4/5/6");
     }
 }
 
@@ -406,9 +406,9 @@ inline void dispatch_grouped_rows(
                 logits, nonzero_mask, persistent_ctas, stream);
             return;
         default:
-            TORCH_CHECK(false, "native FP8 sparse MQA supports heads 8/16/32/64");
+            TORCH_CHECK(false, "FP8 sparse MQA supports heads 8/16/32/64");
     }
 }
 
-}  // namespace grouped_sparse_native_fp8
+}  // namespace grouped_sparse_fp8
 }  // namespace deepgemm

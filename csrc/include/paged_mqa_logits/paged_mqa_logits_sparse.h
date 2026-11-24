@@ -8,7 +8,7 @@
 
 namespace deepgemm {
 
-std::vector<torch::Tensor> page_mqa_logits_sparse_mask_native(
+std::vector<torch::Tensor> launch_page_mqa_logits_sparse_mask(
     const torch::Tensor& q,
     const torch::Tensor& fused_kv_cache,
     const torch::Tensor& weights,
@@ -19,7 +19,7 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_native(
     const int& num_warps,
     const int& persistent_ctas);
 
-std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_native(
+std::vector<torch::Tensor> launch_page_mqa_logits_sparse_mask_grouped(
     const torch::Tensor& q,
     const torch::Tensor& fused_kv_cache,
     const torch::Tensor& weights,
@@ -31,7 +31,7 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_native(
     const int& persistent_ctas,
     const int& group_size);
 
-std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_int8_native(
+std::vector<torch::Tensor> launch_page_mqa_logits_sparse_mask_grouped_int8(
     const torch::Tensor& q,
     const torch::Tensor& packed_kv_cache,
     const torch::Tensor& weights,

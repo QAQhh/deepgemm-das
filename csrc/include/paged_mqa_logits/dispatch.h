@@ -6,7 +6,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <vector>
 
 namespace deepgemm {
@@ -20,8 +19,6 @@ torch::Tensor paged_mqa_logits(
     int64_t max_model_len,
     std::optional<torch::Tensor> out,
     bool clean_logits,
-    const std::string& implementation,
-    int64_t kernel_id,
     bool is_prefill);
 
 std::vector<torch::Tensor> page_mqa_logits_sparse_mask(

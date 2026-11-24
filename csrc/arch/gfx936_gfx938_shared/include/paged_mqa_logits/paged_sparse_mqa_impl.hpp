@@ -35,7 +35,7 @@ __device__ inline SparseMqaFloat4 sparse_mqa_bf16_mmac(SparseMqaBf16x4 a, Sparse
 #endif
 }
 
-template <bool FP4> __device__ __forceinline__ SparseMqaBf16x4 sparse_mqa_decode_bf16(const uint8_t* p, int d) {
+template <bool FP4> __device__ __forceinline__ SparseMqaBf16x4 sparse_mqa_unpack_bf16(const uint8_t* p, int d) {
     unsigned word;
     if constexpr (FP4) {
         uint16_t v;
@@ -193,11 +193,126 @@ template <int Reuse> __global__ void paged_sparse_mqa_metadata_kernel(PagedSpars
     }
 }
 
-template <bool FP4, int HT> __global__ void paged_sparse_mqa_bf16_kernel(PagedSparseMqaKernelArgs args) {
-    const PagedSparseMqaAddressArgs& opt = args.opt;
+template <bool FP4, int HT>
+__device__ __forceinline__ uint32_t sparse_mqa_bf16_tiles(
+    const PagedSparseMqaAddressArgs& opt, unsigned row, int first, int last) {
+    const auto& a = opt.base;
+    const auto& m = a.mapping;
+    constexpr int Payload = FP4 ? 64 : 128;
+    const int lane = threadIdx.x & 63, pos = lane & 15, gl = lane >> 4, wave = threadIdx.x / 64;
+    static_assert(kPagedSparseMqaReuseTiles <= 32);
+    uint32_t pending = 0;
+    SparseMqaBf16x4 q[HT][8];
+    float weights[HT][4];
+    bool qnormal = true;
+#pragma unroll
+    for (int h = 0; h < HT; ++h) {
+        const int head = h * 16 + pos;
+        const unsigned packed = head < a.heads ? a.scales[int64_t(row) * a.sf_row + head * a.sf_head] : 0x7f7f7f7fu;
+        const unsigned qe = (packed >> (gl * 8)) & 255;
+        qnormal &= qe >= 96 && qe <= 160;
+        SparseMqaUint4 lo{0, 0, 0, 0}, hi{0, 0, 0, 0};
+        if (head < a.heads) {
+            const uint8_t* qp = a.q + int64_t(row) * a.q_row + head * a.q_head + gl * (FP4 ? 16 : 32);
+            lo = sparse_mqa_load16(qp);
+            if constexpr (!FP4)
+                hi = sparse_mqa_load16(qp + 16);
+        }
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const unsigned word = FP4 ? lo[s / 2] >> ((s & 1) * 16) : s < 4 ? lo[s] : hi[s - 4];
+            q[h][s] = sparse_mqa_scaled_bf16<FP4>(word, qe);
+            // FP8 Q unpacking also hoists exponent/sign intermediates.
+            // Keep each completed fragment ahead of the next expansion.
+            if constexpr (!FP4)
+                asm volatile("" : "+v"(lo), "+v"(hi) : "v"(q[h][s]));
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int wh = h * 16 + j * 4 + gl;
+            weights[h][j] = wh < a.heads ? a.weights[int64_t(row) * a.weight_row + wh * a.weight_head] : 0.f;
+        }
+    }
+    qnormal = __all(qnormal);
+#pragma unroll 1
+    for (int tile = first; tile < last; ++tile) {
+        const int t = tile * kPagedSparseMqaTileTokens + wave * 16 + pos;
+        int64_t page = 0;
+        int offset = 0;
+        const bool live = sparse_mqa_group_address(opt, row, t, page, offset);
+        if (!__any(live)) {
+            if (gl == 0 && t < m.capacity * m.block)
+                a.out[int64_t(row) * a.out_row + t] = -INFINITY;
+            continue;
+        }
+        if (!live) {
+            page = 0;
+            offset = 0;
+        }
+        uint32_t ks = 0x7f7f7f7fu;
+        if (live)
+            __builtin_memcpy(&ks, a.kv + page * a.kv_stride + int64_t(m.page) * Payload + int64_t(offset) * 4, 4);
+        const unsigned ke = (ks >> (gl * 8)) & 255;
+        const bool normal = qnormal && __all(ke >= 96 && ke <= 160);
+        if (!normal) {
+            pending |= 1u << (tile - first);
+            continue;
+        }
+        SparseMqaUint4 lo{0, 0, 0, 0}, hi{0, 0, 0, 0};
+        if (live) {
+            const uint8_t* kp = a.kv + page * a.kv_stride + int64_t(offset) * Payload + gl * (FP4 ? 16 : 32);
+            lo = sparse_mqa_load16(kp);
+            if constexpr (!FP4)
+                hi = sparse_mqa_load16(kp + 16);
+        }
+        SparseMqaFloat4 dots[HT];
+#pragma unroll
+        for (int h = 0; h < HT; ++h)
+            dots[h] = SparseMqaFloat4{0, 0, 0, 0};
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            // Tie the next packed operand to the previous MMAC result.
+            // This emits no instruction, but prevents hoisting all eight
+            // nibble expansions ahead of their consumers (observed in ISA).
+            if constexpr (HT == 1) {
+                if constexpr (FP4)
+                    asm volatile("" : "+v"(lo) : "v"(dots[0][0]));
+                else
+                    asm volatile("" : "+v"(lo), "+v"(hi) : "v"(dots[0][0]));
+            } else {
+                if constexpr (FP4)
+                    asm volatile("" : "+v"(lo) : "v"(dots[0][0]), "v"(dots[1][0]));
+                else
+                    asm volatile("" : "+v"(lo), "+v"(hi) : "v"(dots[0][0]), "v"(dots[1][0]));
+            }
+            const unsigned word = FP4 ? lo[s / 2] >> ((s & 1) * 16) : s < 4 ? lo[s] : hi[s - 4];
+            const SparseMqaBf16x4 k = sparse_mqa_scaled_bf16<FP4>(word, ke);
+#pragma unroll
+            for (int h = 0; h < HT; ++h)
+                dots[h] = sparse_mqa_bf16_mmac(k, q[h][s], dots[h]);
+        }
+        float sum = 0.f;
+#pragma unroll
+        for (int h = 0; h < HT; ++h) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (h * 16 + j * 4 + gl < a.heads) {
+                    const float v = dots[h][j];
+                    sum += (isnan(v) ? v : fmaxf(v, 0.f)) * weights[h][j];
+                }
+            }
+        }
+        sum += __shfl_xor(sum, 16, 64);
+        sum += __shfl_xor(sum, 32, 64);
+        if (gl == 0 && t < m.capacity * m.block)
+            a.out[int64_t(row) * a.out_row + t] = live ? sum : -INFINITY;
+    }
+    return pending;
+}
+
+template <bool FP4, int HT> __global__ void paged_sparse_mqa_bf16_kernel(PagedSparseMqaAddressArgs opt) {
     const PagedSparseMqaArgs& a = opt.base;
     const PagedSparseMqaMapping& m = a.mapping;
-    constexpr int Payload = FP4 ? 64 : 128;
     const int lane = threadIdx.x & 63, pos = lane & 15, gl = lane >> 4, wave = threadIdx.x / 64;
     const auto* header = a.metadata + int64_t(m.rows) * m.capacity;
     const auto* tasks = header + 4 + m.rows;
@@ -212,140 +327,10 @@ template <bool FP4, int HT> __global__ void paged_sparse_mqa_bf16_kernel(PagedSp
         const uint64_t entry = tasks[task];
         const unsigned row = unsigned(entry);
         const int first = (entry >> 32) & 65535, last = entry >> 48;
-        SparseMqaBf16x4 q[HT][8];
-        float weights[HT][4];
-        bool qnormal = true;
-#pragma unroll
-        for (int h = 0; h < HT; ++h) {
-            const int head = h * 16 + pos;
-            const unsigned packed = head < a.heads ? a.scales[int64_t(row) * a.sf_row + head * a.sf_head] : 0x7f7f7f7fu;
-            const unsigned qe = (packed >> (gl * 8)) & 255;
-            qnormal &= qe >= 96 && qe <= 160;
-            SparseMqaUint4 lo{0, 0, 0, 0}, hi{0, 0, 0, 0};
-            if (head < a.heads) {
-                const uint8_t* qp = a.q + int64_t(row) * a.q_row + head * a.q_head + gl * (FP4 ? 16 : 32);
-                lo = sparse_mqa_load16(qp);
-                if constexpr (!FP4)
-                    hi = sparse_mqa_load16(qp + 16);
-            }
-#pragma unroll
-            for (int s = 0; s < 8; ++s) {
-                const unsigned word = FP4 ? lo[s / 2] >> ((s & 1) * 16) : s < 4 ? lo[s] : hi[s - 4];
-                q[h][s] = sparse_mqa_scaled_bf16<FP4>(word, qe);
-                // FP8's Q decode also hoists exponent/sign intermediates.
-                // Keep each completed fragment ahead of the next expansion.
-                if constexpr (!FP4)
-                    asm volatile("" : "+v"(lo), "+v"(hi) : "v"(q[h][s]));
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int wh = h * 16 + j * 4 + gl;
-                weights[h][j] = wh < a.heads ? a.weights[int64_t(row) * a.weight_row + wh * a.weight_head] : 0.f;
-            }
-        }
-        qnormal = __all(qnormal);
-#pragma unroll 1
-        for (int tile = first; tile < last; ++tile) {
-            const int t = tile * kPagedSparseMqaTileTokens + wave * 16 + pos;
-            int64_t page = 0;
-            int offset = 0;
-            const bool live = sparse_mqa_group_address(opt, row, t, page, offset);
-            const uint64_t flag = (uint64_t(row) * a.tiles_per_row + tile) * 4 + wave;
-            {
-                if (!__any(live)) {
-                    if (lane == 0)
-                        args.exceptional[flag] = 0;
-                    if (gl == 0 && t < m.capacity * m.block)
-                        a.out[int64_t(row) * a.out_row + t] = -INFINITY;
-                    continue;
-                }
-            }
-            if (!live) {
-                page = 0;
-                offset = 0;
-            }
-            uint32_t ks = 0x7f7f7f7fu;
-            if (live)
-                __builtin_memcpy(&ks, a.kv + page * a.kv_stride + int64_t(m.page) * Payload + int64_t(offset) * 4, 4);
-            const unsigned ke = (ks >> (gl * 8)) & 255;
-            const bool normal = qnormal && __all(ke >= 96 && ke <= 160);
-            if (lane == 0)
-                args.exceptional[flag] = !normal;
-            if (!normal)
-                continue;
-            SparseMqaUint4 lo{0, 0, 0, 0}, hi{0, 0, 0, 0};
-            if (live) {
-                const uint8_t* kp = a.kv + page * a.kv_stride + int64_t(offset) * Payload + gl * (FP4 ? 16 : 32);
-                lo = sparse_mqa_load16(kp);
-                if constexpr (!FP4)
-                    hi = sparse_mqa_load16(kp + 16);
-            }
-            SparseMqaFloat4 dots[HT];
-#pragma unroll
-            for (int h = 0; h < HT; ++h)
-                dots[h] = SparseMqaFloat4{0, 0, 0, 0};
-#pragma unroll
-            for (int s = 0; s < 8; ++s) {
-                // Tie the next packed operand to the previous MMAC result.
-                // This emits no instruction, but prevents hoisting all eight
-                // nibble expansions ahead of their consumers (observed in ISA).
-                if constexpr (HT == 1) {
-                    if constexpr (FP4)
-                        asm volatile("" : "+v"(lo) : "v"(dots[0][0]));
-                    else
-                        asm volatile("" : "+v"(lo), "+v"(hi) : "v"(dots[0][0]));
-                } else {
-                    if constexpr (FP4)
-                        asm volatile("" : "+v"(lo) : "v"(dots[0][0]), "v"(dots[1][0]));
-                    else
-                        asm volatile("" : "+v"(lo), "+v"(hi) : "v"(dots[0][0]), "v"(dots[1][0]));
-                }
-                const unsigned word = FP4 ? lo[s / 2] >> ((s & 1) * 16) : s < 4 ? lo[s] : hi[s - 4];
-                const SparseMqaBf16x4 k = sparse_mqa_scaled_bf16<FP4>(word, ke);
-#pragma unroll
-                for (int h = 0; h < HT; ++h)
-                    dots[h] = sparse_mqa_bf16_mmac(k, q[h][s], dots[h]);
-            }
-            float sum = 0.f;
-#pragma unroll
-            for (int h = 0; h < HT; ++h) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    if (h * 16 + j * 4 + gl < a.heads) {
-                        const float v = dots[h][j];
-                        sum += (isnan(v) ? v : fmaxf(v, 0.f)) * weights[h][j];
-                    }
-                }
-            }
-            sum += __shfl_xor(sum, 16, 64);
-            sum += __shfl_xor(sum, 32, 64);
-            if (gl == 0 && t < m.capacity * m.block)
-                a.out[int64_t(row) * a.out_row + t] = live ? sum : -INFINITY;
-        }
-    }
-}
-
-template <bool FP4, int HT> __global__ void paged_sparse_mqa_bf16_exception_kernel(PagedSparseMqaKernelArgs args) {
-    const PagedSparseMqaAddressArgs& opt = args.opt;
-    const PagedSparseMqaArgs& a = opt.base;
-    const PagedSparseMqaMapping& m = a.mapping;
-    const int lane = threadIdx.x & 63, pos = lane & 15, gl = lane >> 4, wave = threadIdx.x / 64;
-    const auto* header = a.metadata + int64_t(m.rows) * m.capacity;
-    const auto* tasks = header + 4 + m.rows;
-    for (uint64_t work = blockIdx.x; work < uint64_t(header[0]); work += gridDim.x) {
-        const uint64_t entry = tasks[work];
-        const unsigned row = unsigned(entry);
-        const int first = (entry >> 32) & 65535, last = entry >> 48;
-        // One coalesced flag read replaces 16 per-tile address / predicate
-        // iterations on the common all-normal path. No host-side readback.
-        const bool exceptional =
-            lane < (last - first) * 4 && args.exceptional[(uint64_t(row) * a.tiles_per_row + first) * 4 + lane];
-        if (!__any(exceptional))
-            continue;
-        for (int tile = first; tile < last; ++tile) {
-            const uint64_t task = uint64_t(row) * a.tiles_per_row + tile;
-            if (!args.exceptional[task * 4 + wave])
-                continue;
+        uint32_t pending = sparse_mqa_bf16_tiles<FP4, HT>(opt, row, first, last);
+        while (pending) {
+            const int tile = first + __ffs(pending) - 1;
+            pending &= pending - 1;
             const int t = tile * kPagedSparseMqaTileTokens + wave * 16 + pos;
             int64_t page = 0;
             int offset = 0;
@@ -374,17 +359,17 @@ template <bool FP4, int HT> __global__ void paged_sparse_mqa_bf16_exception_kern
                     asm volatile("" : "+v"(kp), "+v"(ks), "+v"(qs[0]), "+v"(qs[1]) : "v"(dots[0]), "v"(dots[1]));
                 const unsigned ke = (ks >> (g * 8)) & 255;
                 const SparseMqaBf16x4 ka =
-                    live ? sparse_mqa_decode_bf16<FP4>(kp, g * 32 + gl * 4) : SparseMqaBf16x4{0, 0, 0, 0};
+                    live ? sparse_mqa_unpack_bf16<FP4>(kp, g * 32 + gl * 4) : SparseMqaBf16x4{0, 0, 0, 0};
                 const SparseMqaBf16x4 kb =
-                    live ? sparse_mqa_decode_bf16<FP4>(kp, g * 32 + 16 + gl * 4) : SparseMqaBf16x4{0, 0, 0, 0};
+                    live ? sparse_mqa_unpack_bf16<FP4>(kp, g * 32 + 16 + gl * 4) : SparseMqaBf16x4{0, 0, 0, 0};
 #pragma unroll
                 for (int h = 0; h < HT; ++h) {
                     const int head = h * 16 + pos;
                     const uint8_t* qp = a.q + int64_t(row) * a.q_row + min(head, a.heads - 1) * a.q_head;
                     asm volatile("" : "+v"(qp) : "v"(dots[h]));
                     const SparseMqaBf16x4 qa =
-                        head < a.heads ? sparse_mqa_decode_bf16<FP4>(qp, g * 32 + gl * 4) : SparseMqaBf16x4{0, 0, 0, 0};
-                    const SparseMqaBf16x4 qb = head < a.heads ? sparse_mqa_decode_bf16<FP4>(qp, g * 32 + 16 + gl * 4)
+                        head < a.heads ? sparse_mqa_unpack_bf16<FP4>(qp, g * 32 + gl * 4) : SparseMqaBf16x4{0, 0, 0, 0};
+                    const SparseMqaBf16x4 qb = head < a.heads ? sparse_mqa_unpack_bf16<FP4>(qp, g * 32 + 16 + gl * 4)
                                                               : SparseMqaBf16x4{0, 0, 0, 0};
                     const SparseMqaFloat4 raw =
                         sparse_mqa_bf16_mmac(kb, qb, sparse_mqa_bf16_mmac(ka, qa, SparseMqaFloat4{0, 0, 0, 0}));
