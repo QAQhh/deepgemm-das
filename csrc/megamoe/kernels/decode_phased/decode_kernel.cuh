@@ -380,23 +380,35 @@ void mega_moe_fp8_kernel_decode_phased(
         const uint32_t total = __shfl(prefix, kWarpSize - 1, kWarpSize);
         const uint32_t padded_count = ceil_div_u32(count, rows) * rows;
         const uint32_t pool_start = phase_inclusive_sum(padded_count) - padded_count;
-        for (uint32_t index = block + wave * kBlocks; index < total; index += kBlocks * Waves) {
+        // One quant unit is kQuantLanes lanes.  A 64-lane wave carries one unit
+        // for Step5 (ih % 512 == 0) and two for V4.1 (ih % 512 != 0), so the
+        // loop must stride by units, not waves.  Gating on `wave` here would
+        // drop the pool rows assigned to waves 1/2/3 once total > kBlocks.
+        constexpr uint32_t kQuantRowsPerWave = kWarpSize / kQuantLanes;
+        const uint32_t quant_half = lane / kQuantLanes;
+        auto resolve_row = [&](uint32_t index) {
             const uint64_t selected = __ballot(lane < experts_per_rank && count != 0 &&
                 index >= token_start && index < token_start + count);
             const uint32_t expert = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
-            const uint32_t output_row = __shfl(pool_start, expert, kWarpSize) +
-                                       index - __shfl(token_start, expert, kWarpSize);
-            if constexpr (kQuantLanes == kWarpSize) {
-                decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride, kWarpSize>(
-                    slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(output_row),
-                    slices.l2_token_buffer.get_data_buffer<uint8_t>(output_row),
-                    slices.decode_l2_sf_buffer.get_data_buffer<float>(output_row), 1, 0);
-            } else if ((threadIdx.x / kWarpSize) == 0) {
-                decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride, 32>(
-                    slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(output_row),
-                    slices.l2_token_buffer.get_data_buffer<uint8_t>(output_row),
-                    slices.decode_l2_sf_buffer.get_data_buffer<float>(output_row), 1, 0);
+            return __shfl(pool_start, expert, kWarpSize) + index -
+                   __shfl(token_start, expert, kWarpSize);
+        };
+        for (uint32_t base = (block + wave * kBlocks) * kQuantRowsPerWave;
+             base < total; base += kBlocks * Waves * kQuantRowsPerWave) {
+            uint32_t my_row = 0;
+            bool active = false;
+            #pragma unroll
+            for (uint32_t h = 0; h < kQuantRowsPerWave; ++h) {
+                const uint32_t index = base + h;
+                if (index >= total) break;             // wave-uniform
+                const uint32_t resolved = resolve_row(index);   // wave-wide ballot
+                if (h == quant_half) { my_row = resolved; active = true; }
             }
+            if (!active) continue;                     // 32-lane half granularity
+            decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride, kQuantLanes>(
+                slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(my_row),
+                slices.l2_token_buffer.get_data_buffer<uint8_t>(my_row),
+                slices.decode_l2_sf_buffer.get_data_buffer<float>(my_row), 1, 0);
         }
     }
     phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
