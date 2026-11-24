@@ -178,6 +178,11 @@ void mega_moe_fp8_kernel_decode_phased(
     // The decode path owns a dedicated single-scale L2 activation buffer, so
     // the group-wise l2_sf_layout used by the unified kernels is untouched.
     constexpr uint32_t kSfStride = 1;
+    // Step5 ih=1536 is a multiple of kWarpSize*8; V4.1 ih=2304 is only a
+    // multiple of 32*8.  Use the narrower 32-lane half for the latter.
+    constexpr uint32_t kQuantLanes =
+        (intermediate % (kWarpSize * 8u) == 0) ? kWarpSize : 32u;
+    static_assert(intermediate % (kQuantLanes * 8u) == 0);
     static_assert(kBlocks % CTAsPerCU == 0 && kBlocks <= 65535);
     constexpr uint32_t g1_columns = kSchedule == DecodeG1Schedule::Narrow ? 128 : 256;
     constexpr uint32_t g2_columns = 256;
@@ -377,10 +382,17 @@ void mega_moe_fp8_kernel_decode_phased(
             const uint32_t expert = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
             const uint32_t output_row = __shfl(pool_start, expert, kWarpSize) +
                                        index - __shfl(token_start, expert, kWarpSize);
-            decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride>(
-                slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(output_row),
-                slices.l2_token_buffer.get_data_buffer<uint8_t>(output_row),
-                slices.decode_l2_sf_buffer.get_data_buffer<float>(output_row), 1, 0);
+            if constexpr (kQuantLanes == kWarpSize) {
+                decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride, kWarpSize>(
+                    slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(output_row),
+                    slices.l2_token_buffer.get_data_buffer<uint8_t>(output_row),
+                    slices.decode_l2_sf_buffer.get_data_buffer<float>(output_row), 1, 0);
+            } else if ((threadIdx.x / kWarpSize) == 0) {
+                decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride, 32>(
+                    slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(output_row),
+                    slices.l2_token_buffer.get_data_buffer<uint8_t>(output_row),
+                    slices.decode_l2_sf_buffer.get_data_buffer<float>(output_row), 1, 0);
+            }
         }
     }
     phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
