@@ -1054,6 +1054,59 @@ static void fp8_mega_moe_launch(
                 : "",
                 cfg_bn, n_disp_sms, num_sms,
                 cfg_lb, cfg_math, cfg_smem);
+
+        // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
+        // One line per launch: how many routed rows this rank SENDS to every
+        // rank, self included.  A row is one (token, topk) slot, so two slots of
+        // the same token pointing at two experts of one rank count twice -- the
+        // same row count dispatch/pull actually moves.
+        //
+        // The rows a rank RECEIVES are the column sum over all senders (its own
+        // traffic included), so the eight per-rank lines reconstruct the exact
+        // receive counts for ANY routing distribution without any cross-rank
+        // exchange: op_test/mega_moe_recv_stats.py does the sum.  Counting
+        // "slots that land on my own experts" instead would only be correct
+        // while routing happens to be balanced.
+        if (std::getenv("DG_MEGA_CFG_RECV_STATS") &&
+            std::atoi(std::getenv("DG_MEGA_CFG_RECV_STATS")) != 0) {
+            auto* ipc_base = static_cast<uint8_t*>(sym_buffer.data_ptr());
+            auto stats_slices = slice_sym_buffers(
+                get_workspace_base(ipc_base, static_cast<uint32_t>(num_ranks)),
+                static_cast<uint8_t*>(local_buffer.data_ptr()),
+                static_cast<uint32_t>(num_ranks),
+                static_cast<uint32_t>(num_experts),
+                static_cast<uint32_t>(num_max_tokens_per_rank),
+                static_cast<uint32_t>(num_topk),
+                static_cast<uint32_t>(hidden),
+                static_cast<uint32_t>(intermediate_hidden),
+                static_cast<uint32_t>(num_sms), use_ring_buffer);
+            auto topk_view = torch::from_blob(
+                stats_slices.input_topk_idx_buffer.base, {num_tokens, num_topk},
+                torch::TensorOptions().dtype(torch::kInt64).device(y.device()));
+            const auto epr64 = static_cast<int64_t>(num_experts_per_rank);
+            const auto nr64 = static_cast<int64_t>(num_ranks);
+            const auto valid = topk_view >= 0;                        // -1 = empty slot
+            const auto dst = torch::floor_divide(topk_view, epr64).flatten();
+            const auto dst_valid = dst.masked_select(valid.flatten());
+            // Per-destination row count (one small reduction), then one D2H.
+            auto hist = torch::zeros({nr64}, topk_view.options())
+                            .index_add_(0, dst_valid, torch::ones_like(dst_valid));
+            const auto host = hist.to(torch::kCPU);
+            const auto* hv = host.data_ptr<int64_t>();
+            std::string send_to;
+            char one[32];
+            int64_t send_rows = 0;
+            for (int r = 0; r < num_ranks; ++r) {
+                send_rows += hv[r];
+                snprintf(one, sizeof(one), r == 0 ? "%lld" : ",%lld",
+                         static_cast<long long>(hv[r]));
+                send_to += one;
+            }
+            fprintf(cfg_out, "[cfg] rank=%d send_rows=%lld send_to=[%s]\n",
+                    rank_idx, static_cast<long long>(send_rows),
+                    send_to.c_str());
+        }
+
         if (cfg_out != stderr) fflush(cfg_out);
     }
 
