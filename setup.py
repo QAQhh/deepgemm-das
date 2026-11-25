@@ -869,6 +869,10 @@ def _get_megamoe_extension():
     if os.environ.get('DG_MEGA_BUILD_INT8', '0') != '1' or \
             os.environ.get('DG_MEGA_SKIP_INT8', '0') == '1':
         mega_nvcc.append('-DDG_MEGA_SKIP_INT8=1')
+    if os.environ.get('DG_MEGA_BUILD_DECODE', '1') == '0' or \
+            os.environ.get('DG_MEGA_SKIP_DECODE', '0') == '1':
+        mega_nvcc.append('-DDG_MEGA_SKIP_DECODE=1')
+        print('[setup] MegaMoE decode phased kernel skipped')
     if os.environ.get('DG_MEGA_W12P_DBG', '0') == '1':
         for flags in (mega_cxx, mega_nvcc):
             flags.append('-DDG_MEGA_W12P_DBG=1')

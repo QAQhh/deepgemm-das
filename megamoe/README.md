@@ -1,6 +1,6 @@
 # megamoe
 
-HCU gfx938 上的 MegaMoE（FP8 W8A8）实现：把 dispatch → grouped GEMM → SiLU/quant → grouped GEMM → combine 融合成单个 kernel，LL / HT 共用一套 split-block 主体。对称内存支持**节点内 HIP IPC** 与**超节点 HIP fabric** 两条传输路径，运行时切换。
+HCU gfx938 上的 MegaMoE（FP8 W8A8）实现：把 dispatch → grouped GEMM → SiLU/quant → grouped GEMM → combine 融合成单个 kernel，LL / HT 共用一套 split-block 主体；另提供 **decode phased** 小 token 专用后端（仅 PD 分离 D 端开启，见 §5）。对称内存支持**节点内 HIP IPC** 与**超节点 HIP fabric** 两条传输路径，运行时切换。
 
 fabric 依赖 DTK 26.10+ 才提供的 `<hip/hip_hsa_ext.h>`，构建时用 `__has_include` 探测：头文件存在则 fabric 编入 `_C`，不存在则整段跳过，MegaMoE 退化为仅 HIP IPC。旧 DTK（如 26.04）因此仍可正常出包。
 
@@ -26,7 +26,11 @@ DeepGEMM/
 │       ├── gemm_device.cuh          # LL MFMA FP8 GEMM 设备函数
 │       ├── gemm_device_ht.cuh       # HT GEMM 设备函数（Marlin w6 / LDS）
 │       ├── activation_device.cuh    # SwiGLU + per-token channel-wise FP8 量化
-│       └── warp_reduce.cuh          # 64-lane warp 归约原语（DeepEP utils.cuh 等价实现）
+│       ├── warp_reduce.cuh          # 64-lane warp 归约原语（DeepEP utils.cuh 等价实现）
+│       └── decode_phased/           # decode 专用小 token 后端（PD 分离 D 端，见 §5）
+│           ├── decode_tile.cuh      # pair32 tile / GEMM / SwiGLU / epilogue
+│           ├── decode_quant.cuh     # 独立 phase 的整行 FP8 量化
+│           └── decode_kernel.cuh    # 源驱动 dispatch + 相位屏障 + 分阶段融合 kernel
 ├── deepgemm/mega/
 │   ├── __init__.py                   # 对外导出 9 个符号
 │   └── mega_moe.py                   # SymmBuffer、权重变换、fp8_mega_moe
@@ -49,6 +53,7 @@ DeepGEMM/
 | Python API | `deepgemm/mega/mega_moe.py` | `SymmBuffer` 分配缓冲 / 交换句柄 / 安装 peer 指针；权重变换；`fp8_mega_moe` |
 | Host launcher | `csrc/megamoe/mega_moe.cu` | 计算 buffer 尺寸、IPC/fabric 分配、按 `expected_tokens_per_expert` 选 LL/HT 分档、launch |
 | Device kernel | `kernels/mega_moe_kernel_unified.cuh` | dispatch-pull → L1 SwiGLU/quant → L2 → combine-reduce，跨 rank system-scope 同步 |
+| Decode kernel | `kernels/decode_phased/decode_kernel.cuh` | 小 token 专用：源驱动 dispatch + 全 grid 相位屏障 + pair32 权重 + packed scatter + fused completion（仅 PD 分离 D 端） |
 | 测试 | `op_test/test_mega_moe_fp8.py` | DeepEP 参考路径 vs 融合 kernel，精度 + 耗时 |
 
 `deepgemm/mega/__init__.py` 导出：`SymmBuffer`、`get_symm_buffer_for_mega_moe`、`transform_weights_for_mega_moe`、`transform_fp8_weights_for_mega_moe`、`transform_int8_weights_for_mega_moe`、`interleave_gate_up_weights`、`interleave_gate_up_scales`、`fp8_mega_moe`、`mega_moe_preprocess`。
@@ -96,6 +101,7 @@ PYTORCH_ROCM_ARCH=gfx938 python3 setup.py build_ext --inplace
 | `DG_MEGA_BUILD_HT=0` / `DG_MEGA_SKIP_HT=1` | 编译 HT | 跳过 high-throughput 实例 |
 | `DG_MEGA_BUILD_INT8=1` | `0`（默认跳过） | 编译 INT8 实例 |
 | `DG_MEGA_SKIP_INT8=1` | — | 强制跳过 INT8 |
+| `DG_MEGA_BUILD_DECODE=0` / `DG_MEGA_SKIP_DECODE=1` | 编译 decode | 跳过 decode phased 实例（§5） |
 | `DG_MEGA_PROF` / `DG_MEGA_PROF_BUILD` | `0` | per-block 阶段耗时 profiling |
 | `DG_MEGA_HANG_PRINT` 等诊断宏 | `0` | 另有 `DG_MEGA_GW_NORESCALE`、`DG_MEGA_L1_NOQUANT`、`DG_MEGA_GW_SWAPMG`、`DG_MEGA_GWDUMP`、`DG_MEGA_HT_MG`、`DG_MEGA_HT_MG2`、`DG_MEGA_DUMP_SILU`、`DG_MEGA_W12P_DBG` |
 | `MAX_JOBS` / `AICC` / `HIPCC` / `ROCM_HOME` | 自动 | 工具链与并行度 |
@@ -160,9 +166,9 @@ PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_fp8.py 4 
   | `normal` | 强制 normal / HT ref |
 
   日志 `[REF-FW] DG_REF_MODE=ll -> low_latency` 可确认实际选择。
-- **fused kernel** 由 C++ host launcher 按 `expected_tokens_per_expert` 自动分档（`mega_moe.cu:580-631`）：`<=12` → LL BM16、`<=24` → LL BM32、`<=56` → HT BM64、`>56` → HT BM128；覆盖阈值 `DG_MEGA_HT_EXPECTED` 默认 **13.0**，Python 侧没有阈值。
+- **fused kernel** 由 C++ host launcher 按 `expected_tokens_per_expert` 自动分档（`mega_moe.cu:580-631`）：`<=12` → LL BM16、`<=24` → LL BM32、`<=56` → HT BM64、`>56` → HT BM128；覆盖阈值 `DG_MEGA_HT_EXPECTED` 默认 **13.0**，Python 侧没有阈值。若 `DG_MEGA_DECODE_PHASED=1` 且命中 §5 的 shape，则 **decode phased 优先于该分档**（权重已按 pair32 打包，不能再进 HT）。
 
-因此 `32` token 走 LL、`4096` token 走 HT。
+因此默认路径下 `32` token 走 LL、`4096` token 走 HT；D 端开启 decode 后两者都由 phased kernel 处理。
 
 ### 3.4 环境变量（按读取方分类）
 
@@ -205,8 +211,11 @@ PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_fp8.py 4 
 | `DG_MEGA_PEER_MEMORY` | 选择 IPC / fabric（见 4.2） |
 | `MEGAMOE_HCU_PEER_MEMORY` | 上者的兼容别名 |
 | `DG_MEGA_CFG_ALLGATHER` / `DG_MEGA_TOPK_STATS` | token 总数 all-gather / topk 统计 |
+| `DG_MEGA_DECODE_PHASED` | `1`（默认）选择 decode phased 后端，`0` 强制原 unified LL/HT + w6（见 §5） |
+| `DG_MEGA_DECODE_MAX_CAP` | 容量告警阈值（默认 64），**只告警不切换后端**；建议按 §5 实测设置 |
+| `DG_MEGA_DECODE_VARIANT` | `phased` 复现 Step5 基线调度；默认值为实测最优调度，仅作 A/B |
 
-C++ host launcher 另有一批**运行时**调优开关（`DG_MEGA_HT_EXPECTED`、`DG_MEGA_HT_BM*`、`DG_MEGA_LL_LB`、`DG_MEGA_PROF` 等，见 `mega_moe.cu:577-910`），与构建期 `DG_MEGA_BUILD_*` 是两套东西。
+C++ host launcher 另有一批**运行时**调优开关（`DG_MEGA_HT_EXPECTED`、`DG_MEGA_HT_BM*`、`DG_MEGA_LL_LB`、`DG_MEGA_PROF` 等，见 `mega_moe.cu:577-910`），与构建期 `DG_MEGA_BUILD_*` 是两套东西。Decode 后端与 buffer/权重打包读取同一组 env + shape 判定，详见 §5。
 
 ### 3.5 输出与判定
 
@@ -393,6 +402,74 @@ ssh node1 'docker exec -d -e DG_MEGA_NODE_RANK=1 your_docker bash /root/yuwenjun
 | 多机 NCCL 卡在 init | 两机 `MASTER_ADDR` / `MASTER_PORT` 不一致、端口被占、或 launcher 没同时起 |
 | 显存 OOM / 挤崩他人服务 | `hy-smi` 显示 VRAM 被静态预留，等空闲再跑（见 4.1） |
 
+## 5. Decode phased 后端（PD 分离 D 端专用）
+
+### 5.1 定位与限制
+
+decode phased 是 **LL 家族在小 token decode 场景的替代实现**：源驱动 dispatch、全 grid 相位屏障、
+3 CTA/CU、pair32 权重布局、独立量化 phase、packed scatter 与 fused completion。
+它**只替代 LL**，不替代 HT；大 token 请继续走原有 unified LL/HT 自动分档。
+
+> **仅支持 PD 分离部署中单独部署的 D 实例，在 D 端进程启动时开启。**
+> **PD 混合模式暂不支持**：同一实例同时承载 prefill 与 decode（或同一批请求 token 数跨越
+> LL/HT 交叉点）时不要开启，请保持 `DG_MEGA_DECODE_PHASED=0` 走 unified LL/HT + w6 权重。
+
+原因：后端由进程级环境变量决定，权重打包（`pair32` 7D vs `w6` 6D）和 `SymmBuffer` 尾部字段
+在启动时一次性确定，运行期不能按请求切换。所有 rank 必须设置**相同** env 并使用同一份权重；
+否则 launcher 会直接 `TORCH_CHECK` 报错，不会静默产出错误结果。
+
+当前编译实例只覆盖：**FP8、8 rank、topk=8、hidden=4096、intermediate_hidden=1536、
+每 rank 44 专家（总 352 专家）、非 INT8、非 ring**。其它 shape 即使 env 打开也会自动走原
+unified 路径，权重仍是 w6。
+
+### 5.2 开启方式（仅 D 实例）
+
+```bash
+# D 实例：所有 rank 在进程启动前设置，P 实例保持默认即可
+export DG_MEGA_DECODE_PHASED=1          # 默认即为 1；0 强制原 unified LL/HT + w6
+export DG_MEGA_DECODE_MAX_CAP=64        # 仅告警阈值，建议按 §5.4 实测设置
+export DG_MEGA_DISABLE_RING=1           # decode 要求非 ring pool
+
+# A/B 用：复现 Step5 原始调度；默认调度已是最优，不要在生产设置
+# export DG_MEGA_DECODE_VARIANT=phased
+```
+
+公开 API 不变：`SymmBuffer` / `get_symm_buffer_for_mega_moe` /
+`transform_weights_for_mega_moe` / `fp8_mega_moe` 都没有新增后端参数。
+命中 decode 判定时，Python 侧自动改用 pair32 权重打包并在 local buffer 尾部追加
+`decode_route_buffer` 与 `decode_l1_activation_buffer`；未命中时分配量与原来逐字节相同，
+HT 部署不受影响。
+
+如果要在同一个 D 实例上切回 unified，必须设 `DG_MEGA_DECODE_PHASED=0` **并重新调用**
+`transform_weights_for_mega_moe` 生成 w6 权重；仅改 env 而不换权重会被 launcher 拒绝。
+
+### 5.3 环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `DG_MEGA_DECODE_PHASED` | `1` | `0` 关闭 decode，回到 unified LL/HT + w6；`1` 在命中实例时使用 phased kernel |
+| `DG_MEGA_DECODE_MAX_CAP` | `64` | 容量告警阈值：超过时每个 rank 打一条 `[megamoe][WARNING]`，**不切换后端** |
+| `DG_MEGA_DECODE_VARIANT` | 默认（最优） | `phased` 为 Step5 基线调度，仅用于 A/B |
+| `DG_MEGA_BUILD_DECODE` | `1` | 编译期开关；`0` / `DG_MEGA_SKIP_DECODE=1` 不编入 decode 实例 |
+
+`DG_MEGA_DECODE_MAX_CAP` 不参与后端选择：权重和 buffer 是按 env+shape 决定的，若运行期因容量
+自动回退到 unified，就会用 pair32 权重喂 w6 kernel，属于静默错结果。因此容量超限只告警。
+
+### 5.4 实测性能与容量建议
+
+s5（8 rank × 64CU，step5 shape，2 轮，取每 rank median 的中位数）：
+
+| tok/rank | decode phased | unified | 更快方 |
+|---|---|---|---|
+| 1 / 8 / 16 / 32 / 64 | 0.18 / 0.42 / 0.52 / 0.53 / 0.59 ms | 0.24 / 0.50 / 0.61 / 0.62 / 0.66 ms（LL） | decode 快 11–25% |
+| 98 | 0.766–0.777 ms | 0.677–0.684 ms（HT） | unified HT 快 13–15% |
+| 128 / 8192 | 0.87 / 39.6 ms | 0.68 / 13.0 ms（HT） | unified HT |
+
+交叉点约 **70 token/rank**（与 unified 自身的 LL→HT 阈值一致）。98 已明显越过交叉点，
+所以 `DG_MEGA_DECODE_MAX_CAP=98` 仍然偏大，默认值已设为 **64**；
+生产上若单 rank token 长期超过 70，直接 `DG_MEGA_DECODE_PHASED=0` 并换回 w6 权重。
+完整数据与日志见 `megamoe/perf_history.md`、`megamoe/decode_phased_migration_plan.md` §11。
+
 ## 附：查证索引
 
 | 想查什么 | 位置 |
@@ -401,5 +478,7 @@ ssh node1 'docker exec -d -e DG_MEGA_NODE_RANK=1 your_docker bash /root/yuwenjun
 | fabric build config / buffer API | `csrc/megamoe/mega_moe.cu:1635-1653`、`:229-309`、`:1700-1711` |
 | LL/HT 分档与运行时开关 | `csrc/megamoe/mega_moe.cu:577-631` |
 | peer memory 选择与校验 | `deepgemm/mega/mega_moe.py:79-140` |
+| Decode phased 判定 / 告警 | `deepgemm/mega/mega_moe.py:110-193`、`csrc/megamoe/mega_moe.cu:720-781` |
+| Decode phased 实现 | `csrc/megamoe/kernels/decode_phased/`、`megamoe/decode_phased_migration_plan.md` |
 | 测试脚本默认值 / 环境变量 | `op_test/test_mega_moe_fp8.py:30-115` |
 | 多机启动 / shape 覆盖 | `op_test/test_mega_moe_fp8.py:1730-1780` |

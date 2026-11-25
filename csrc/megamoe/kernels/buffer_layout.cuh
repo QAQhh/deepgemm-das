@@ -90,6 +90,24 @@ struct BufferSlices {
     Buffer l2_sf_buffer;
     Buffer l2_output_buffer;       // Per-block BF16 scratch for HT L2 GEMM output: [kNumSMs, kHTL2ScratchBlockM, hidden]
     Buffer combine_token_buffer;
+    // ---- decode-only fields ------------------------------------------------
+    // Zero-sized (data_layout.num_bytes == 0, num_max_tokens == 0) unless the
+    // symmetric buffer was created with decode = true.  They are appended at
+    // the very END of the local region, so every offset used by the unified
+    // LL/HT kernels is byte-identical for both settings; only the total local
+    // size grows when decode = true.
+    //
+    // decode_route_buffer: [0,64) source token count per rank (uint32),
+    //   [64,128) peer pointer deltas (int64), [128,..) route table
+    //   ([num_ranks][num_max_tokens][num_topk] u64 descriptors).
+    Buffer decode_route_buffer;
+    // decode_l1_activation_buffer: BF16 SwiGLU output handoff between the L1
+    // GEMM epilogue and the standalone full-row quantization phase.
+    Buffer decode_l1_activation_buffer;
+    // decode_l2_sf_buffer: one FP32 scale per L2 activation row (the decode
+    // quantization emits a single full-row scale; the group-wise l2_sf_buffer
+    // stays untouched for the unified paths).
+    Buffer decode_l2_sf_buffer;
 };
 
 // Size of the IPC (P2P) portion: workspace + input areas + combine area
@@ -128,15 +146,47 @@ uint64_t get_ipc_buffer_total_bytes(
     return align_u64(offset, 16);
 }
 
+// ---- decode-only region sizing ---------------------------------------------
+// Both the sizing function and the slicer below must stay in lockstep; they
+// share these two helpers so the flag can only ever change the TOTAL size,
+// never the offset of any buffer used by the unified LL/HT kernels.
+__host__ __device__ static inline
+uint64_t get_decode_route_bytes(
+    const uint32_t num_ranks, const uint32_t num_max_tokens_per_rank,
+    const uint32_t num_topk, const bool decode_enabled) {
+    if (!decode_enabled) return 0;
+    // [0,64) counts, [64,128) peer deltas, [128,..) route table.
+    return align_u64(128 + static_cast<uint64_t>(num_ranks) *
+                               num_max_tokens_per_rank * num_topk * sizeof(uint64_t), 16);
+}
+
+__host__ __device__ static inline
+uint64_t get_decode_l1_activation_bytes(
+    const uint32_t num_max_pool_tokens, const uint32_t intermediate_hidden,
+    const bool decode_enabled) {
+    if (!decode_enabled) return 0;
+    return align_u64(static_cast<uint64_t>(num_max_pool_tokens) *
+                     intermediate_hidden * sizeof(uint16_t), 16);
+}
+
+__host__ __device__ static inline
+uint64_t get_decode_l2_sf_bytes(
+    const uint32_t num_max_pool_tokens, const bool decode_enabled) {
+    if (!decode_enabled) return 0;
+    return align_u64(static_cast<uint64_t>(num_max_pool_tokens) * sizeof(float), 16);
+}
+
 // Size of the local (non-P2P) portion: L1/L2 GEMM staging areas
 // num_sms: runtime CU count (64 or 72) — L2 output scratch has one slot per block.
+// decode_enabled: append the decode-only fields (0 bytes when false).
 __host__ __device__ static inline
 uint64_t get_local_buffer_total_bytes(
     const uint32_t num_ranks, const uint32_t num_experts,
     const uint32_t num_max_tokens_per_rank, const uint32_t num_topk,
     const uint32_t hidden, const uint32_t intermediate_hidden,
     const uint32_t num_sms = kNumSMs,
-    const bool l1_ring_enabled = true) {
+    const bool l1_ring_enabled = true,
+    const bool decode_enabled = false) {
 
     HCUMegaMoeWorkspace<> workspace(nullptr, nullptr, num_ranks, num_experts,
                                    num_max_tokens_per_rank, num_topk, num_sms,
@@ -179,6 +229,11 @@ uint64_t get_local_buffer_total_bytes(
     Buffer l2_output_buffer(l2_output_layout, 1, num_sms, nullptr);
     offset += l2_output_buffer.get_num_bytes();
 
+    // Decode-only tail (see BufferSlices): zero bytes unless decode_enabled.
+    offset += get_decode_route_bytes(num_ranks, num_max_tokens_per_rank, num_topk, decode_enabled);
+    offset += get_decode_l1_activation_bytes(num_max_pool_tokens, intermediate_hidden, decode_enabled);
+    offset += get_decode_l2_sf_bytes(num_max_pool_tokens, decode_enabled);
+
     return align_u64(offset, 16);
 }
 
@@ -189,14 +244,15 @@ uint64_t get_sym_buffer_total_bytes(
     const uint32_t num_max_tokens_per_rank, const uint32_t num_topk,
     const uint32_t hidden, const uint32_t intermediate_hidden,
     const uint32_t num_sms = kNumSMs,
-    const bool l1_ring_enabled = true) {
+    const bool l1_ring_enabled = true,
+    const bool decode_enabled = false) {
     return get_ipc_buffer_total_bytes(num_ranks, num_experts,
                                        num_max_tokens_per_rank, num_topk,
                                        hidden, intermediate_hidden)
          + get_local_buffer_total_bytes(num_ranks, num_experts,
                                          num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_sms,
-                                         l1_ring_enabled);
+                                         l1_ring_enabled, decode_enabled);
 }
 
 // Slice the buffers into sub-buffers.
@@ -213,7 +269,8 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
                                const uint32_t hidden,
                                const uint32_t intermediate_hidden,
                                const uint32_t num_sms = kNumSMs,
-                               const bool l1_ring_enabled = true) {
+                               const bool l1_ring_enabled = true,
+                               const bool decode_enabled = false) {
     HCUMegaMoeWorkspace<> workspace(ipc_workspace_base, local_base, num_ranks, num_experts,
                                    num_max_tokens_per_rank, num_topk, num_sms,
                                    l1_ring_enabled);
@@ -266,6 +323,28 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
     lcl_ptr = static_cast<uint8_t*>(l2_sf_buffer.get_end_ptr());
 
     Buffer l2_output_buffer(l2_output_layout, 1, num_sms, lcl_ptr);
+    lcl_ptr = static_cast<uint8_t*>(l2_output_buffer.get_end_ptr());
+
+    // Decode-only tail.  Zero-sized buffers when decode_enabled == false, so
+    // their base pointers are simply the end of the region.
+    const DataLayout decode_route_layout(
+        static_cast<uint32_t>(get_decode_route_bytes(
+            num_ranks, num_max_tokens_per_rank, num_topk, true)), false);
+    Buffer decode_route_buffer(decode_route_layout,
+                               decode_enabled ? 1u : 0u,
+                               decode_enabled ? 1u : 0u, lcl_ptr);
+    lcl_ptr = static_cast<uint8_t*>(decode_route_buffer.get_end_ptr());
+
+    const DataLayout decode_activation_layout(
+        static_cast<uint32_t>(intermediate_hidden * sizeof(uint16_t)), false);
+    Buffer decode_l1_activation_buffer(
+        decode_activation_layout, decode_enabled ? 1u : 0u,
+        decode_enabled ? num_max_pool_tokens : 0u, lcl_ptr);
+    lcl_ptr = static_cast<uint8_t*>(decode_l1_activation_buffer.get_end_ptr());
+
+    const DataLayout decode_l2_sf_layout(sizeof(float), false);
+    Buffer decode_l2_sf_buffer(decode_l2_sf_layout, decode_enabled ? 1u : 0u,
+                               decode_enabled ? num_max_pool_tokens : 0u, lcl_ptr);
 
     return {
         input_token_buffer, input_sf_buffer,
@@ -273,7 +352,10 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
         l1_token_buffer, l1_sf_buffer,
         l2_token_buffer, l2_sf_buffer,
         l2_output_buffer,
-        combine_token_buffer
+        combine_token_buffer,
+        decode_route_buffer,
+        decode_l1_activation_buffer,
+        decode_l2_sf_buffer
     };
 }
 
