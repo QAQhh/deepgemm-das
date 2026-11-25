@@ -721,16 +721,17 @@ static void fp8_mega_moe_launch(
     // Structure-level alternative to the unified LL path for very small token
     // counts: 3 CTAs/CU, whole-grid phase barriers, source-driven dispatch and
     // the 7D pair32 weight gather.  It is a PREFERENCE, not a replacement:
-    // any mismatch falls back to the unified path, and the caller can force
-    // that with DG_MEGA_DECODE_PHASED=0.
-    //   DG_MEGA_DECODE_PHASED    0 disables it (old unified LL/HT flow)
+    // any mismatch falls back to the unified path.  It is off by default; a
+    // D-only instance opts in with DG_MEGA_DECODE_PHASED=1.
+    //   DG_MEGA_DECODE_PHASED    1 enables it; default 0 = unified LL/HT flow
+    //                            (a D-only instance opts in explicitly)
     //   DG_MEGA_DECODE_MAX_CAP   advisory capacity bound (64)
     //   DG_MEGA_DECODE_VARIANT   "phased" = Step5 baseline, default = the
     //                            best measured Step5 schedule
     //                            (packed-row scatter + fused completion)
+    const char* decode_env = std::getenv("DG_MEGA_DECODE_PHASED");
     const bool decode_env_on =
-        !std::getenv("DG_MEGA_DECODE_PHASED") ||
-        std::atoi(std::getenv("DG_MEGA_DECODE_PHASED")) != 0;
+        decode_env != nullptr && std::atoi(decode_env) != 0;
     // Advisory capacity bound only: the buffer tail and the pair32 weights are
     // already sized/packed from the same env+shape decision, so switching the
     // backend here on capacity alone would desynchronise them.  Exceeding it

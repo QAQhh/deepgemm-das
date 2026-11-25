@@ -121,9 +121,9 @@ def _require_fabric_support() -> None:
 # shape, and the buffer, the weight packing and the C++ launcher all read the
 # SAME predicate so they can never disagree.
 #
-#   DG_MEGA_DECODE_PHASED=0    force the original unified LL/HT flow (w6 pack)
 #   DG_MEGA_DECODE_PHASED=1    use the decode phased kernel where it is compiled
-#                              (default; also selects the pair32 weight pack)
+#                              (default: 0/off; also selects the pair32 pack)
+#   DG_MEGA_DECODE_PHASED=0    force the original unified LL/HT flow (w6 pack)
 #   DG_MEGA_DECODE_MAX_CAP     advisory capacity bound (default 64).  Larger
 #                              num_max_tokens_per_rank only prints a warning --
 #                              it does NOT silently switch backends, because the
@@ -143,9 +143,15 @@ _DECODE_PHASED_WARNED = set()
 
 
 def decode_phased_build_enabled() -> bool:
-    """True unless DG_MEGA_DECODE_PHASED=0 (compile flag not considered)."""
+    """True only when DG_MEGA_DECODE_PHASED is explicitly set to 1.
+
+    The decode backend is off by default: a normal P/D-mixed instance must not
+    accidentally pick the pair32 weight pack.  A D-only instance opts in by
+    exporting DG_MEGA_DECODE_PHASED=1 before creating the SymmBuffer and packing
+    weights.
+    """
     value = os.environ.get("DG_MEGA_DECODE_PHASED")
-    return value is None or value.strip().lower() not in ("0", "false", "off", "no")
+    return value is not None and value.strip() == "1"
 
 
 def decode_phased_max_cap() -> int:
@@ -195,9 +201,9 @@ def _warn_decode_capacity(num_max_tokens_per_rank: int) -> None:
         f"num_max_tokens_per_rank={num_max_tokens_per_rank} exceeds "
         f"DG_MEGA_DECODE_MAX_CAP={max_cap}: the decode phased kernel is tuned "
         f"for small token counts, so throughput may be lower than the unified "
-        f"path at this capacity (set DG_MEGA_DECODE_PHASED=0 to use the "
-        f"unified LL/HT flow, or raise DG_MEGA_DECODE_MAX_CAP to silence "
-        f"this warning).",
+        f"path at this capacity (unset DG_MEGA_DECODE_PHASED or set it to 0 "
+        f"to use the unified LL/HT flow, or raise DG_MEGA_DECODE_MAX_CAP to "
+        f"silence this warning).",
         flush=True,
     )
 
@@ -688,9 +694,9 @@ def transform_weights_for_mega_moe(
     Signature and return convention are unchanged.  Which BYTE LAYOUT is
     produced is decided by the environment, so the caller stays unaware:
 
-      DG_MEGA_DECODE_PHASED=1 (default) and this model shape has a compiled
-        decode instance  -> 7D pair32 [E, K/64, N/32, 2, 4, 16, 16] with the
-        gate/up halves SEPARATED (what the decode phased tile consumes).
+      DG_MEGA_DECODE_PHASED=1 (explicitly enabled) and this model shape has a
+        compiled decode instance -> 7D pair32 [E, K/64, N/32, 2, 4, 16, 16]
+        with the gate/up halves SEPARATED (what the decode phased tile consumes).
       otherwise          -> Marlin w6 [E, K/64, N/16, 4, 16, 16] with gate/up
         interleaved at granularity 8 (what the unified LL/HT kernels consume).
 
