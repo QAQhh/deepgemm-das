@@ -134,28 +134,29 @@ struct PhaseGemmTile {
     uint32_t column;
 };
 
-template <uint32_t kNumExpertsPerRank, uint32_t Columns, uint32_t Width>
+template <uint32_t kNumExpertsPerRank, uint32_t Columns, uint32_t Width, uint32_t Rows>
 __device__ __forceinline__ PhaseGemmTile phase_gemm_tile(
     uint32_t index, uint32_t count, uint32_t group_start, uint32_t tile_start) {
     const uint32_t lane = threadIdx.x % kWarpSize;
-    const uint32_t groups = ceil_div_u32(count, 16);
+    const uint32_t groups = ceil_div_u32(count, Rows);
     constexpr uint32_t tile_columns = Width / Columns;
     const uint64_t selected = __ballot(lane < kNumExpertsPerRank && index >= tile_start &&
                                       index < tile_start + groups * tile_columns);
     const uint32_t expert = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
     const uint32_t expert_count = __shfl(count, expert, kWarpSize);
-    const uint32_t expert_groups = ceil_div_u32(expert_count, 16);
+    const uint32_t expert_groups = ceil_div_u32(expert_count, Rows);
     const uint32_t local = index - __shfl(tile_start, expert, kWarpSize);
     const uint32_t column = local / expert_groups;
     const uint32_t m = local - column * expert_groups;
-    return {expert, (__shfl(group_start, expert, kWarpSize) + m) * 16,
-            constexpr_min(16u, expert_count - m * 16), column * Columns};
+    return {expert, (__shfl(group_start, expert, kWarpSize) + m) * Rows,
+            constexpr_min(Rows, expert_count - m * Rows), column * Columns};
 }
 
 // One persistent kernel with whole-grid phase boundaries.  Every CTA runs
 // dispatch, G1+SwiGLU, FP8 quantization, G2+scatter, and the combine.
 template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kNumExpertsPerRank, uint32_t kNumRanks, uint32_t kBlocks,
+          uint32_t kBlockM,
           DecodeG1Schedule kSchedule = DecodeG1Schedule::Narrow,
           bool kPackScatterRows = true, bool kFuseCompletion = true>
 __global__ __launch_bounds__(4 * kWarpSize, 3)
@@ -172,8 +173,9 @@ void mega_moe_fp8_kernel_decode_phased(
     constexpr uint32_t experts_per_rank = kNumExpertsPerRank;
     constexpr uint32_t ranks = kNumRanks;
     constexpr uint32_t topk = kNumTopk;
-    constexpr uint32_t rows = 16;
+    constexpr uint32_t rows = kBlockM;
     constexpr uint32_t Waves = 4;
+    static_assert(rows == 16 || rows == 32);
     constexpr uint32_t CTAsPerCU = 3;
     // The decode path owns a dedicated single-scale L2 activation buffer, so
     // the group-wise l2_sf_layout used by the unified kernels is untouched.
@@ -336,7 +338,7 @@ void mega_moe_fp8_kernel_decode_phased(
         auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column) {
             constexpr uint32_t columns = decltype(columns_tag)::value;
             decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
-                                false, false, false>(
+                                false, false, false, kSfStride, rows>(
                     reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(tile.pool_row)),
                     slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row),
                     l1_weights + static_cast<uint64_t>(tile.expert) * 2 * intermediate * hidden,
@@ -352,13 +354,13 @@ void mega_moe_fp8_kernel_decode_phased(
         const uint32_t wide_tasks = kSchedule == DecodeG1Schedule::WideWithNarrowTail && remaining <= kBlocks / 2
             ? total - remaining : total;
         for (uint32_t index = block; index < wide_tasks; index += kBlocks) {
-            const auto gemm_tile = phase_gemm_tile<experts_per_rank, g1_columns, 2 * intermediate>(
+            const auto gemm_tile = phase_gemm_tile<experts_per_rank, g1_columns, 2 * intermediate, rows>(
                 index, count, group_start, start);
             run_tile(std::integral_constant<uint32_t, g1_columns>{}, gemm_tile, gemm_tile.column);
         }
         if constexpr (kSchedule == DecodeG1Schedule::WideWithNarrowTail) {
             if (block < 2 * (total - wide_tasks)) {
-                const auto gemm_tile = phase_gemm_tile<experts_per_rank, g1_columns, 2 * intermediate>(
+                const auto gemm_tile = phase_gemm_tile<experts_per_rank, g1_columns, 2 * intermediate, rows>(
                     wide_tasks + block / 2, count, group_start, start);
                 constexpr uint32_t tail_columns = g1_columns / 2;
                 run_tile(std::integral_constant<uint32_t, tail_columns>{}, gemm_tile,
@@ -425,12 +427,12 @@ void mega_moe_fp8_kernel_decode_phased(
         const uint32_t total = __shfl(prefix, kWarpSize - 1, kWarpSize);
         uint64_t compute_ticks = 0, scatter_ticks = 0;
         for (uint32_t index = block; index < total; index += kBlocks) {
-            const auto gemm_tile = phase_gemm_tile<experts_per_rank, g2_columns, hidden>(
+            const auto gemm_tile = phase_gemm_tile<experts_per_rank, g2_columns, hidden, rows>(
                 index, count, group_start, start);
             const uint64_t compute_begin = phase_profile_clock(profile);
             constexpr uint32_t math_waves = g2_columns / 32 < Waves ? g2_columns / 32 : Waves;
             decode_pair32::tile<hidden, intermediate, g2_columns, false, false, math_waves,
-                                false, false, false, kSfStride>(
+                                false, false, false, kSfStride, rows>(
                 reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
                 slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
                 l2_weights + static_cast<uint64_t>(gemm_tile.expert) * hidden * intermediate,

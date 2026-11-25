@@ -600,10 +600,10 @@ static void fp8_mega_moe_launch(
     const size_t expert_count_bytes = static_cast<size_t>(num_experts) * sizeof(uint32_t);
     const size_t expert_count_aligned = ((expert_count_bytes + 255) / 256) * 256;
 
-    // Decode phased backend: 8 KB dynamic smem.  The 16x128 A staging buffer
-    // (2 stages) and the 16x256 BF16 scatter tile share the same region -- the
+    // Decode phased backend: 8 KB (BM16) or 16 KB (BM32) dynamic smem.  The
+    // A staging buffer and the BF16 scatter tile share the same region -- the
     // scatter reads it only after the tile's last LDS barrier.
-    constexpr size_t smem_bytes_decode = 16 * 256 * sizeof(hip_bfloat16);
+    constexpr size_t smem_bytes_decode_16 = 16 * 256 * sizeof(hip_bfloat16);
 
     // Scatter address fast path is permanently enabled (LDS peer_delta[]):
     // verified no regression and 2~3% win across 1~4096 tokens.
@@ -732,6 +732,21 @@ static void fp8_mega_moe_launch(
     const char* decode_env = std::getenv("DG_MEGA_DECODE_PHASED");
     const bool decode_env_on =
         decode_env != nullptr && std::atoi(decode_env) != 0;
+    // BM32 wins clearly at 96/128 and is neutral at 64; keep BM16 at the
+    // low-token end where the extra 16 rows only add staging/register pressure.
+    // Shape thresholds from the nmz-21 sweep:
+    //   step5:      64 (T32 BM16 wins by ~0.7%)
+    //   V4.1 k6/k3: 96 (T32/T64 within noise; K3 below 32 was not swept,
+    //                   so keep it on BM16 rather than extrapolating)
+    // DG_MEGA_DECODE_BM=16/32 remains an explicit override for A/B.
+    const char* decode_bm_env = std::getenv("DG_MEGA_DECODE_BM");
+    const uint32_t decode_bm32_min_tokens =
+        (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) ? 64u : 96u;
+    const bool decode_bm32 = decode_bm_env != nullptr
+        ? std::atoi(decode_bm_env) != 16
+        : static_cast<uint32_t>(num_max_tokens_per_rank) >= decode_bm32_min_tokens;
+    const size_t smem_bytes_decode =
+        decode_bm32 ? 32 * 256 * sizeof(hip_bfloat16) : smem_bytes_decode_16;
     // Advisory capacity bound only: the buffer tail and the pair32 weights are
     // already sized/packed from the same env+shape decision, so switching the
     // backend here on capacity alone would desynchronise them.  Exceeding it
@@ -1144,8 +1159,8 @@ static void fp8_mega_moe_launch(
     size_t cfg_smem;
 #if !defined(DG_MEGA_SKIP_HT) && !defined(DG_MEGA_SKIP_LL)
     if (use_decode_phased) {
-        // 16-row tiles, 256-wide G2, 256 threads (4 waves), 8 KB smem.
-        cfg_bm = 16; cfg_bn = 256; cfg_lb = 256;
+        // 16/32-row tiles, 256-wide G2, 256 threads (4 waves).
+        cfg_bm = decode_bm32 ? 32 : 16; cfg_bn = 256; cfg_lb = 256;
         cfg_math = 4; cfg_smem = smem_bytes_decode;
     } else if (use_ht) {
         cfg_bm = block_m_ht; cfg_bn = block_n_ht; cfg_lb = ht_lb;
@@ -1163,7 +1178,7 @@ static void fp8_mega_moe_launch(
     cfg_smem = smem_bytes_ht;
 #else
     if (use_decode_phased) {
-        cfg_bm = 16; cfg_bn = 256; cfg_lb = 256;
+        cfg_bm = decode_bm32 ? 32 : 16; cfg_bn = 256; cfg_lb = 256;
         cfg_math = 4; cfg_smem = smem_bytes_decode;
     } else {
         cfg_bm = block_m_tile; cfg_bn = 256; cfg_lb = ll_lb;
@@ -1687,36 +1702,46 @@ static void fp8_mega_moe_launch(
     // topk6/topk3).  Adding another model means adding one `if constexpr` arm below
     // plus a matching row in DG_MEGA_DISPATCH_TABLE.
 #if !defined(DG_MEGA_SKIP_DECODE)
-    #define DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, SCHED_, PACKED_, FUSED_) \
+    #define DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, SCHED_, PACKED_, FUSED_) \
         do { \
             constexpr uint32_t decode_blocks = 3u * static_cast<uint32_t>(NUM_SMS); \
             static_assert(decode_blocks % 3u == 0 && decode_blocks <= 65535u, \
                           "decode grid must be a multiple of 3 CTAs/CU"); \
+            constexpr size_t decode_smem = \
+                static_cast<size_t>(BM_) * 256 * sizeof(hip_bfloat16); \
             auto decode_kernel = mega_moe_fp8_kernel_decode_phased< \
-                TOPK_, H_, IH_, EPR_, NR_, decode_blocks, SCHED_, PACKED_, FUSED_>; \
+                TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_>; \
             int decode_resident = 0; \
             TORCH_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor( \
-                            &decode_resident, decode_kernel, 256, smem_bytes_decode) == hipSuccess \
+                            &decode_resident, decode_kernel, 256, decode_smem) == hipSuccess \
                         && decode_resident >= 3, \
                         "decode phased kernel needs three resident CTAs per CU (got ", \
                         decode_resident, ")"); \
             uint64_t* decode_prof = mega_moe_prof_ptr(decode_blocks, y.options()); \
             hipLaunchKernelGGL(decode_kernel, dim3(decode_blocks), dim3(256), \
-                               smem_bytes_decode, stream, \
+                               decode_smem, stream, \
                                DG_MEGA_LAUNCH_ARGS, decode_prof); \
         } while (0)
     // Default variant == the best measured Step5 schedule (packed-row scatter +
     // fused completion).  DG_MEGA_DECODE_VARIANT=phased reproduces the plain
     // Step5 baseline for same-run A/B.
-    #define DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \
+    #define DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_) \
         do { \
             const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT"); \
             if (decode_variant != nullptr && std::strcmp(decode_variant, "phased") == 0) { \
-                DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, \
+                DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, \
                     DecodeG1Schedule::Narrow, false, false); \
             } else { \
-                DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, \
+                DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, \
                     DecodeG1Schedule::Narrow, true, true); \
+            } \
+        } while (0)
+    #define DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \
+        do { \
+            if (decode_bm32) { \
+                DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, 32); \
+            } else { \
+                DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, 16); \
             } \
         } while (0)
     #define LAUNCH_MEGA_MOE_DECODE(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \

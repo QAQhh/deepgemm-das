@@ -38,9 +38,7 @@ using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
 using F32x4 = float __attribute__((ext_vector_type(4)));
 using Bf16x8 = uint16_t __attribute__((ext_vector_type(8)));
 
-constexpr int kRows = 16;
 constexpr int kStepK = 128;
-constexpr int kActivationBytes = kRows * kStepK;
 
 union Fragment {
     I8x8 halves[2];
@@ -73,7 +71,7 @@ __device__ __forceinline__ U32x4 resource(const void* base, uint32_t bytes) {
 
 // Async DMA of one 16-byte A panel into LDS with a bank-confusing layout.
 // Waves whose 8-row group is entirely outside valid_rows issue nothing.
-template <int K>
+template <int K, int Rows>
 __device__ __forceinline__ void stage_activation(
     int8_t* shared, const U32x4& input, int stage, int wave, int lane, int valid_rows) {
     if (wave * 8 >= valid_rows) return;
@@ -81,7 +79,8 @@ __device__ __forceinline__ void stage_activation(
     const int row_group = lane >> 3;
     const int panel = ((lane & 7) ^ row_group) * 16;
     const int offset = (wave * 8 + row_group) * K + stage * kStepK + panel;
-    auto* lds = shared + (stage % 2) * kActivationBytes + wave * 1024;
+    constexpr int activation_bytes = Rows * kStepK;
+    auto* lds = shared + (stage % 2) * activation_bytes + wave * 1024;
     __builtin_amdgcn_raw_buffer_load_lds(input,
         (__attribute__((address_space(3))) int*)lds, 16, offset, 0, 0, 0);
 }
@@ -179,18 +178,23 @@ __device__ __forceinline__ uint16_t decode_swiglu_bits(
 //   ScaleStride   : stride (in floats) between consecutive rows of a_scale
 template <int N, int K, int Columns, bool GateUp, bool PeerStore = false, int Waves = 16,
           bool WaveLocalA = false, bool SplitK = false, bool NativeStep5 = false,
-          int ScaleStride = 1>
+          int ScaleStride = 1, int Rows = 16>
 __device__ __forceinline__ void tile(
     const char* matrix_a, const float* a_scale, const char* matrix_b, const float* b_scale,
     int column_base, int valid_rows, hip_bfloat16* scratch, uint16_t* activation,
     hip_bfloat16* const* peer_rows, float clamp, bool fast_math) {
     static_assert(Columns == 128 || Columns == 256 || Columns == 512 || Columns == 1024);
     static_assert(Waves == 4 || Waves == 8 || Waves == 16);
+    static_assert(Rows == 16 || Rows == 32);
+    static_assert(Rows == 16 || !WaveLocalA, "32-row tile only supports staged LDS A");
+    static_assert(Rows == 16 || !SplitK, "32-row tile does not support SplitK");
     static_assert(K % (2 * kStepK) == 0);
     static_assert(!SplitK || (GateUp && !WaveLocalA && Columns <= 512 && Waves == 8 &&
                               K % (4 * kStepK) == 0));
     constexpr int partitions = SplitK ? 2 : 1;
     constexpr int stages = K / (partitions * kStepK);
+    constexpr int activation_bytes = Rows * kStepK;
+    constexpr int row_halves = Rows / 16;
     constexpr int waves_per_partition = Waves / partitions;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWarpSize);
     const int lane = threadIdx.x % kWarpSize;
@@ -210,13 +214,15 @@ __device__ __forceinline__ void tile(
             (col / (Columns / 2)) * (N / 2) : column_base + col;
     };
 
-    auto* shared = reinterpret_cast<int8_t*>(scratch) + partition * 2 * kActivationBytes;
+    auto* shared = reinterpret_cast<int8_t*>(scratch) + partition * 2 * activation_bytes;
     const auto lhs = resource(matrix_a, valid_rows * K);
     const auto rhs = resource(matrix_b, N * K);
     const uint32_t lds = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shared));
     const uint32_t a_first = lds + row * kStepK + (panel ^ (row & 7)) * 16;
     const uint32_t a_second = lds + row * kStepK + ((panel + 4) ^ (row & 7)) * 16;
-    F32x4 acc[bands][2]{};
+    const uint32_t a_first_hi = lds + (row + 16) * kStepK + (panel ^ (row & 7)) * 16;
+    const uint32_t a_second_hi = lds + (row + 16) * kStepK + ((panel + 4) ^ (row & 7)) * 16;
+    F32x4 acc[bands][row_halves][2]{};
     WeightPacket weights[2][bands];
     if constexpr (WaveLocalA) {
         if (math_wave) {
@@ -244,8 +250,8 @@ __device__ __forceinline__ void tile(
                 __builtin_amdgcn_sched_barrier(0);
                 #pragma unroll
                 for (int band = 0; band < bands; ++band) {
-                    accumulate(acc[band], a[slot][0], weights[slot][band], 0);
-                    accumulate(acc[band], a[slot][1], weights[slot][band], 1);
+                    accumulate(acc[band][0], a[slot][0], weights[slot][band], 0);
+                    accumulate(acc[band][0], a[slot][1], weights[slot][band], 1);
                 }
                 wait_global();
             };
@@ -256,7 +262,7 @@ __device__ __forceinline__ void tile(
             }
         }
     } else {
-        stage_activation<K>(shared, lhs, first_stage, local_wave, lane, valid_rows);
+        stage_activation<K, Rows>(shared, lhs, first_stage, local_wave, lane, valid_rows);
         if (math_wave) {
             #pragma unroll
             for (int band = 0; band < bands; ++band) {
@@ -270,16 +276,21 @@ __device__ __forceinline__ void tile(
         auto execute_stage = [&](auto slot_tag, int stage) {
             constexpr int slot = decltype(slot_tag)::value;
             if (stage + 1 < last_stage)
-                stage_activation<K>(shared, lhs, stage + 1, local_wave, lane, valid_rows);
+                stage_activation<K, Rows>(shared, lhs, stage + 1, local_wave, lane, valid_rows);
             if (math_wave) {
-                Fragment first, second;
-                read_activations<slot * kActivationBytes>(a_first, a_second, first, second);
+                Fragment first[row_halves], second[row_halves];
+                read_activations<slot * activation_bytes>(a_first, a_second, first[0], second[0]);
+                if constexpr (row_halves == 2)
+                    read_activations<slot * activation_bytes>(a_first_hi, a_second_hi, first[1], second[1]);
                 #pragma unroll
-                for (int band = 0; band < bands; ++band)
-                    accumulate(acc[band], first, weights[slot][band], 0);
-                #pragma unroll
-                for (int band = 0; band < bands; ++band)
-                    accumulate(acc[band], second, weights[slot][band], 1);
+                for (int rh = 0; rh < row_halves; ++rh) {
+                    #pragma unroll
+                    for (int band = 0; band < bands; ++band)
+                        accumulate(acc[band][rh], first[rh], weights[slot][band], 0);
+                    #pragma unroll
+                    for (int band = 0; band < bands; ++band)
+                        accumulate(acc[band][rh], second[rh], weights[slot][band], 1);
+                }
             }
             wait_global();
             if (math_wave && stage + 2 < last_stage) {
@@ -305,8 +316,8 @@ __device__ __forceinline__ void tile(
         if (partition == 1 && valid) {
             #pragma unroll
             for (int band = 0; band < bands; ++band) {
-                partial[band * 2] = acc[band][0];
-                partial[band * 2 + 1] = acc[band][1];
+                partial[band * 2] = acc[band][0][0];
+                partial[band * 2 + 1] = acc[band][0][1];
             }
         }
         __syncthreads();
@@ -314,68 +325,88 @@ __device__ __forceinline__ void tile(
         if (valid) {
             #pragma unroll
             for (int band = 0; band < bands; ++band) {
-                acc[band][0] += partial[band * 2];
-                acc[band][1] += partial[band * 2 + 1];
+                acc[band][0][0] += partial[band * 2];
+                acc[band][0][1] += partial[band * 2 + 1];
             }
         }
     }
-    auto epilogue = [&](int band) {
+    auto epilogue = [&](int band, int rh) {
         Bf16x8 result{};
-        const float scale = a_scale[row * ScaleStride];
+        const float scale = a_scale[(row + rh * 16) * ScaleStride];
         const float* ws = b_scale + weight_column(band) + panel * 8;
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            result[2 * c] = bf16_bits(acc[band][0][c] * scale * ws[2 * c]);
-            result[2 * c + 1] = bf16_bits(acc[band][1][c] * scale * ws[2 * c + 1]);
+            result[2 * c] = bf16_bits(acc[band][rh][0][c] * scale * ws[2 * c]);
+            result[2 * c + 1] = bf16_bits(acc[band][rh][1][c] * scale * ws[2 * c + 1]);
         }
         return result;
     };
     auto* out = reinterpret_cast<uint16_t*>(scratch);
-    auto write_activation = [&](int col, const Bf16x8& gate, const Bf16x8& up) {
+    auto valid_row = [&](int rh) {
+        return math_wave && row + rh * 16 < valid_rows;
+    };
+    auto write_activation = [&](int rh, int col, const Bf16x8& gate, const Bf16x8& up) {
         Bf16x8 values;
         #pragma unroll
         for (int c = 0; c < 8; ++c)
             values[c] = decode_swiglu_bits<NativeStep5>(gate[c], up[c], clamp, fast_math);
-        *reinterpret_cast<Bf16x8*>(activation + row * (N / 2) + column_base / 2 + col) = values;
+        const int output_row = row + rh * 16;
+        *reinterpret_cast<Bf16x8*>(activation + output_row * (N / 2) + column_base / 2 + col) = values;
     };
     if constexpr (GateUp && Columns >= 2 * band_columns) {
-        if (valid) {
-            #pragma unroll
-            for (int band = 0; band < bands / 2; ++band) {
-                write_activation(band * band_columns + raw_warp_col + panel * 8,
-                                 epilogue(band), epilogue(band + bands / 2));
+        #pragma unroll
+        for (int rh = 0; rh < row_halves; ++rh) {
+            if (valid_row(rh)) {
+                #pragma unroll
+                for (int band = 0; band < bands / 2; ++band) {
+                    write_activation(rh, band * band_columns + raw_warp_col + panel * 8,
+                                     epilogue(band, rh), epilogue(band + bands / 2, rh));
+                }
             }
         }
     } else if constexpr (GateUp) {
         constexpr int half = Columns / 2;
-        Bf16x8 gate[bands]{};
+        Bf16x8 gate[row_halves][bands]{};
         #pragma unroll
-        for (int band = 0; band < bands; ++band) {
-            const int col = band * band_columns + raw_warp_col + panel * 8;
-            if (valid) {
-                const auto result = epilogue(band);
-                if (col < half)
-                    gate[band] = result;
-                else
-                    *reinterpret_cast<Bf16x8*>(out + row * half + col - half) = result;
+        for (int rh = 0; rh < row_halves; ++rh) {
+            const int output_row = row + rh * 16;
+            #pragma unroll
+            for (int band = 0; band < bands; ++band) {
+                const int col = band * band_columns + raw_warp_col + panel * 8;
+                if (valid_row(rh)) {
+                    const auto result = epilogue(band, rh);
+                    if (col < half)
+                        gate[rh][band] = result;
+                    else
+                        *reinterpret_cast<Bf16x8*>(out + output_row * half + col - half) = result;
+                }
             }
         }
         __syncthreads();
         #pragma unroll
-        for (int band = 0; band < bands; ++band) {
-            const int col = band * band_columns + raw_warp_col + panel * 8;
-            if (valid && col < half) {
-                const auto up = *reinterpret_cast<const Bf16x8*>(out + row * half + col);
-                write_activation(col, gate[band], up);
+        for (int rh = 0; rh < row_halves; ++rh) {
+            const int output_row = row + rh * 16;
+            #pragma unroll
+            for (int band = 0; band < bands; ++band) {
+                const int col = band * band_columns + raw_warp_col + panel * 8;
+                if (valid_row(rh) && col < half) {
+                    const auto up = *reinterpret_cast<const Bf16x8*>(out + output_row * half + col);
+                    write_activation(rh, col, gate[rh][band], up);
+                }
             }
         }
-    } else if (valid) {
-        auto* target = PeerStore ? reinterpret_cast<uint16_t*>(peer_rows[row]) + column_base
-                                 : out + row * Columns;
+    } else {
         #pragma unroll
-        for (int band = 0; band < bands; ++band) {
-            *reinterpret_cast<Bf16x8*>(target + band * band_columns + raw_warp_col + panel * 8)
-                = epilogue(band);
+        for (int rh = 0; rh < row_halves; ++rh) {
+            if (!valid_row(rh)) continue;
+            const int output_row = row + rh * 16;
+            auto* target = PeerStore ? reinterpret_cast<uint16_t*>(peer_rows[output_row]) + column_base
+                                     : out + output_row * Columns;
+            #pragma unroll
+            for (int band = 0; band < bands; ++band) {
+                *reinterpret_cast<Bf16x8*>(target + band * band_columns + raw_warp_col + panel * 8)
+                    = epilogue(band, rh);
+            }
         }
     }
 }
