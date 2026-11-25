@@ -1945,8 +1945,21 @@ static int64_t get_hang_record_ptr() {
     return static_cast<int64_t>(reinterpret_cast<uintptr_t>(p));
 }
 
+// W4A8 bindings live in their own translation unit (mega_moe_w4a8.cu) so the
+// two kernel trees never see each other's headers. Registered from here
+// because an extension can only have one PYBIND11_MODULE.
+#if DG_MEGA_MEGAMOE_W4A8
+namespace deep_gemm::mega::w4a8 {
+void register_w4a8_bindings(pybind11::module& m);
+}
+#endif
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     using namespace deep_gemm::mega::hcu;
+
+#if DG_MEGA_MEGAMOE_W4A8
+    deep_gemm::mega::w4a8::register_w4a8_bindings(m);
+#endif
 
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,

@@ -16,9 +16,8 @@
 #include <cstdint>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
+#include <hip/hip_bfloat16.h>
 #include <hip/hip_fp8.h>
-#include "params.h"
-#include "warp_reduce.cuh"
 
 namespace deep_gemm::mega::hcu {
 
