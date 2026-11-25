@@ -352,6 +352,43 @@ def _uneven_all_gather(tensor, group=None):
         [gathered[i].narrow(0, 0, all_sizes[i]) for i in range(world_size)], dim=0)
 
 
+def trace_stage(tag, rank_idx, fn, *args, **kwargs):
+    """DG_TRACE_DIR: capture one stage with torch.profiler, rank 0 exports.
+
+    Every rank runs the same number of fn() calls (DeepEP collectives inside the
+    reference path would deadlock otherwise); only rank 0 keeps the trace.
+    Default off, so the timing path is untouched.
+    """
+    from contextlib import nullcontext
+    trace_dir = os.environ.get("DG_TRACE_DIR", "").strip()
+    if not trace_dir:
+        return
+    iters = int(os.environ.get("DG_TRACE_ITERS", "3"))
+    capture = int(rank_idx) == int(os.environ.get("DG_TRACE_RANK", "0"))
+    dist.barrier()
+    fn(*args, **kwargs)
+    torch.cuda.synchronize()
+    dist.barrier()
+    ctx = (torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.CUDA],
+        record_shapes=True) if capture else nullcontext())
+    with ctx as prof:
+        with torch.profiler.record_function(tag):
+            for _ in range(iters):
+                fn(*args, **kwargs)
+        torch.cuda.synchronize()
+    dist.barrier()
+    if not capture:
+        return
+    os.makedirs(trace_dir, exist_ok=True)
+    path = os.path.join(trace_dir, f"w8a8_{tag.lower()}_rank{rank_idx}.json")
+    prof.export_chrome_trace(path)
+    table = prof.key_averages().table(
+        sort_by="cuda_time_total", row_limit=15, max_name_column_width=80)
+    print(f"[rank {rank_idx}] [trace {tag}] -> {path}\n{table}", flush=True)
+
+
 def bench_gpu(fn, *args, warmup=BENCH_WARMUP, iters=BENCH_ITERS,
               barrier_fn=None, use_graph=False, **kwargs):
     for _ in range(warmup):
@@ -1220,6 +1257,18 @@ def test(
     torch.cuda.empty_cache()
     topk_idx = topk_idx.to(torch.int64)
     topk_weights = topk_weights.to(torch.float32)
+    # DG_BALANCED_TOPK=1: deterministic round-robin over global experts, same
+    # recipe as W4A8_BALANCED_TOPK=1 (W4A8 test). Every expert receives exactly
+    # num_ranks*tokens_local*num_topk/num_experts items and the
+    # (src_rank -> dst_rank) all2all matrix is exactly uniform. The RNG calls
+    # above are kept so x/weights stay bit-identical to the random-routing run.
+    if os.environ.get("DG_BALANCED_TOPK", "0") == "1":
+        _route = (rank_idx * tokens_local * num_topk
+                  + torch.arange(tokens_local * num_topk,
+                                 device=topk_idx.device, dtype=torch.int64))
+        topk_idx = (_route.view(tokens_local, num_topk) % num_experts).contiguous()
+        topk_weights = torch.full((tokens_local, num_topk), 1.0 / num_topk,
+                                  device=topk_idx.device, dtype=torch.float32)
     # DG_HOT_RANK="<r1,r2,...>": force ALL tokens' topk onto the listed ranks'
     # experts by REGENERATING topk_idx directly (not masking scores to -1e30).
     # This produces a true single-rank hot-expert load imbalance (every rank
@@ -1433,6 +1482,13 @@ def test(
             use_graph=BENCH_REF_CUDAGRAPH_NORMAL,
         )
 
+        trace_stage("GOLDEN_HT", rank_idx, run_ref_ht_framework,
+                    num_ranks, num_experts, tokens_local,
+                    x_ref, topk_idx, topk_weights,
+                    l1_weights_ref, l1_weights_sf_ref, l2_weights_ref, l2_weights_sf,
+                    async_mode, normal_buffer, rank_idx,
+                    hidden, intermediate_hidden, print_recv_counts)
+
         normal_buffer.destroy()
         torch.cuda.empty_cache()
         dist.barrier()
@@ -1526,6 +1582,8 @@ def test(
         use_graph=BENCH_FUSED_CUDAGRAPH,
     )
     y = out
+
+    trace_stage("FUSED", rank_idx, run_fused, *fused_args)
 
     # NV-style kineto kernel-only timing (mega kernel + preprocess separately)
     t_kernel = None

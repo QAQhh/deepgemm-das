@@ -485,9 +485,24 @@ COMMON_HIP_FLAGS = [
     '-DUSE_ROCM=1',
 ]
 
+# Some DTK 26.10 aicc builds default to code object v6 while older HCU runtimes
+# only load v4/v5 -- a kernel built without this flag then fails to launch with
+# "no kernel image is available for execution on the device" (hipGetLastError
+# is the only symptom; the stream stays empty).
+# v5 is loadable by both old and new runtimes, so it is the default, but the
+# version is not hard-coded: DG_HIP_CODE_OBJECT_VERSION=6 (or any version the
+# toolchain accepts) overrides it, and 0/empty drops the flag entirely.
+# -mcode-object-version is a device-compile flag, so it goes only into the
+# nvcc/hipcc flag lists, never into the host cxx list.
+_HIP_CODE_OBJECT_VERSION = os.environ.get('DG_HIP_CODE_OBJECT_VERSION', '5').strip()
+HIP_CODE_OBJECT_FLAGS = (
+    [] if _HIP_CODE_OBJECT_VERSION in ('', '0')
+    else ['-mcode-object-version=%s' % _HIP_CODE_OBJECT_VERSION]
+)
+
 COMMON_HIPCC_FLAGS = [
     '-DCUDA_HAS_FP16=1',
-]
+] + HIP_CODE_OBJECT_FLAGS
 
 def is_ninja_available():
     try:
@@ -836,10 +851,16 @@ def _get_megamoe_extension():
       DG_MEGA_HANG_PRINT=1                           hang-site diagnostics
       DG_MEGA_GW_NORESCALE=1 / DG_MEGA_L1_NOQUANT=1  wrong-result experiments
       DG_MEGA_W16_REGOPT=<mask>                      W16 register-pressure test
+      DG_MEGA_BUILD_W4A8=0                           skip the W4A8 fused kernel
+                                                   (V4.1 5120/2304, BM=64)
+      DG_BUILD_ONLY_MEGAMOE=1                        build only deepgemm.mega._C
+      DG_W4A8_PRODUCTION_OPT=0                       baseline W4A8 profile
+      DG_W4A8_WATCHDOG=1                             enable device watchdog
+      DG_W4A8_{L1,L2,RUNTIME,SCHED}_OPT               explicit build overrides
     """
     mega_cxx = ['-O3', '-w']
     mega_nvcc = ['-O3', '-w', '-ffast-math', '-mllvm', '-support-768-vgprs=true',
-                 '-DHIP_ENABLE_WARP_SYNC_BUILTINS']
+                 '-DHIP_ENABLE_WARP_SYNC_BUILTINS'] + HIP_CODE_OBJECT_FLAGS
     if torch_version_over110():
         mega_nvcc.append('-DTORCH_VERSION_OVER_110')
     if os.environ.get('SAVE_TEMPS', '1') == '1':
@@ -890,10 +911,35 @@ def _get_megamoe_extension():
             mega_nvcc.append(f'-D{flag}=1')
             print(f'[setup] MegaMoE diagnostic flag {flag}=1')
 
+    # W4A8 lives in its own translation unit (kernels/w4a8/) so the W8A8
+    # kernel tree is not touched. DG_MEGA_BUILD_W4A8=0 drops it from the build.
+    mega_sources = [os.path.join('csrc', 'megamoe', 'mega_moe.cu')]
+    if os.environ.get('DG_MEGA_BUILD_W4A8', '1') != '0':
+        # Validated BM64 production profile. -1 selects L2 by template shape:
+        # V4.1 NG1=20, NG3=35; other L2 shapes keep the baseline.
+        defaults = {'DG_W4A8_L1_OPT': 1, 'DG_W4A8_L2_OPT': -1,
+                    'DG_W4A8_RUNTIME_OPT': 17, 'DG_W4A8_SCHED_OPT': 1,
+                    'DG_W4A8_WATCHDOG': 0}
+        if os.environ.get('DG_W4A8_PRODUCTION_OPT', '1') == '0':
+            defaults.update({name: 0 for name in defaults})
+        for name, default in defaults.items():
+            value = int(os.environ.get(name, str(default)))
+            if name == 'DG_W4A8_WATCHDOG' and value not in (0, 1):
+                raise ValueError('DG_W4A8_WATCHDOG must be 0 or 1')
+            for flags in (mega_cxx, mega_nvcc):
+                flags.append(f'-D{name}={value}')
+            print(f'[setup] {name}={value}')
+        mega_sources.append(os.path.join('csrc', 'megamoe', 'mega_moe_w4a8.cu'))
+        for flags in (mega_cxx, mega_nvcc):
+            flags.append('-DDG_MEGA_MEGAMOE_W4A8=1')
+        print('[setup] MegaMoE W4A8 fused kernel (V4.1 BM=64) compiled in')
+    else:
+        print('[setup] MegaMoE W4A8 fused kernel skipped')
+
     root = os.path.dirname(os.path.abspath(__file__))
     return CUDAExtension(
         name='deepgemm.mega._C',
-        sources=[os.path.join('csrc', 'megamoe', 'mega_moe.cu')],
+        sources=mega_sources,
         include_dirs=[
             os.path.join(root, 'csrc', 'megamoe'),
             os.path.join(root, 'csrc', 'megamoe', 'kernels'),
@@ -902,6 +948,12 @@ def _get_megamoe_extension():
     )
 
 def get_extensions():
+    # Build the official MegaMoE extension without rebuilding deepgemm.op.
+    if os.environ.get('DG_BUILD_ONLY_MEGAMOE', '0') == '1':
+        targets = _resolve_rocm_archs()
+        if not any(arch in targets for arch in ('gfx936', 'gfx938')):
+            raise RuntimeError('DG_BUILD_ONLY_MEGAMOE requires gfx936 or gfx938')
+        return [_get_megamoe_extension()]
     extensions = []
     include_dirs = []
     library_dirs = []
@@ -968,10 +1020,11 @@ def get_extensions():
     ext_ops._dg_source_archs = dict(specs['archs_by_source'])
     extensions.append(ext_ops)
 
-    # MegaMoE kernels are gfx938-only: skip the deepgemm.mega._C extension
-    # entirely on other archs (deepgemm.mega still imports, but SymmBuffer
-    # creation raises a not-supported error).
-    if "gfx938" in target_archs:
+    # MegaMoE kernels are gfx938-only upstream: skip the deepgemm.mega._C
+    # extension entirely on other archs (deepgemm.mega still imports, but
+    # SymmBuffer creation raises a not-supported error).
+    # BMZ-w4a8: also build for gfx936 (BW200, 80 CU) — the new dev box.
+    if "gfx938" in target_archs or "gfx936" in target_archs:
         extensions.append(_get_megamoe_extension())
     else:
         print(

@@ -26,20 +26,25 @@ except ImportError:
     _MEGA_EXT_AVAILABLE = False
 
 
+# W4A8 BM64 shares one compiled kernel across runtime grid/dispatch counts.
+# The host defaults to 3 x device CU and checks scratch capacity and residency.
+_MEGA_SUPPORTED_ARCHS = ("gfx938", "gfx936")
+
+
 def _mega_arch_supported() -> bool:
     if not _is_hip_backend() or not torch.cuda.is_available():
         return False
     arch = getattr(
         torch.cuda.get_device_properties(torch.cuda.current_device()),
         "gcnArchName", "") or ""
-    return arch.split(":")[0].strip() == "gfx938"
+    return arch.split(":")[0].strip() in _MEGA_SUPPORTED_ARCHS
 
 
 def _require_mega_support() -> None:
     if not _MEGA_EXT_AVAILABLE or not _mega_arch_supported():
         raise RuntimeError(
             "deepgemm.mega (MegaMoE) is not supported on this platform: "
-            "the fused kernels are only built for HCU gfx938."
+            "the fused kernels are only built for HCU gfx938 / gfx936."
         )
 
 
@@ -233,6 +238,7 @@ class SymmBuffer:
         activation: str = "swiglu",
         cuda_graph_max_tokens_per_rank: Optional[int] = None,
         peer_memory_mode: Optional[str] = None,
+        mode: str = "w8a8",
     ):
         _require_mega_support()
         if not _is_hip_backend():
@@ -241,7 +247,25 @@ class SymmBuffer:
         if peer_memory_mode == _PEER_MEMORY_FABRIC:
             _require_fabric_support()
         use_fabric = peer_memory_mode == _PEER_MEMORY_FABRIC
+        if mode not in ("w8a8", "w4a8"):
+            raise ValueError(f"mode must be 'w8a8' or 'w4a8', got {mode!r}")
+        if mode == "w4a8":
+            if not hasattr(_C, "get_symm_buffer_size_for_w4a8_mega_moe"):
+                raise RuntimeError(
+                    "W4A8 MegaMoE is not in this build. Rebuild without "
+                    "DG_MEGA_BUILD_W4A8=0."
+                )
+            supported = (hidden, intermediate_hidden) in ((5120, 2304), (6144, 2048))
+            if not supported:
+                raise ValueError(
+                    "W4A8 MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
+                    "and (hidden=6144, intermediate_hidden=2048), got "
+                    f"{hidden}/{intermediate_hidden}"
+                )
 
+        self.mode = mode
+        # Framework-side W4A8 entry points read ``quant_mode`` on the buffer.
+        self.quant_mode = "w4a8" if mode == "w4a8" else "fp8"
         self.group = group
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -272,19 +296,30 @@ class SymmBuffer:
             _warn_decode_capacity(num_max_tokens_per_rank)
 
         # 1. Compute buffer sizes
-        #    ipc_bytes: fine-grained (no L2 cache) for P2P regions
+        #    ipc_bytes: uncached for P2P regions
         #    local_bytes: regular hipMalloc (with L2 cache) for GEMM staging
-        ipc_bytes, local_bytes, slice_fn = _C.get_symm_buffer_size_for_mega_moe(
-            group.size(),
-            num_experts,
-            num_max_tokens_per_rank,
-            num_topk,
-            hidden,
-            intermediate_hidden,
-            use_fp8_dispatch,
-            activation,
-            self.decode,
-        )
+        if mode == "w4a8":
+            ipc_bytes, local_bytes, slice_fn = \
+                _C.get_symm_buffer_size_for_w4a8_mega_moe(
+                    group.size(),
+                    num_experts,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                )
+        else:
+            ipc_bytes, local_bytes, slice_fn = _C.get_symm_buffer_size_for_mega_moe(
+                group.size(),
+                num_experts,
+                num_max_tokens_per_rank,
+                num_topk,
+                hidden,
+                intermediate_hidden,
+                use_fp8_dispatch,
+                activation,
+                self.decode,
+            )
 
         print(f"[rank {group.rank()}] SymmBuffer {peer_memory_mode}: "
               f"{ipc_bytes / 1024 / 1024:.2f} MB "
@@ -347,7 +382,8 @@ class SymmBuffer:
         self.local_buffer.zero_()
         _C.set_mega_moe_peer_ptrs(self.buffer, buffer_ptrs, signal_ptrs)
         torch.cuda.synchronize()
-        self.group.barrier()
+        # self.group.barrier()
+        dist.barrier(group=self.group)
 
         # 6. Slice input buffers (from both IPC and local buffers)
         slices = slice_fn(self.buffer, self.local_buffer)
@@ -361,6 +397,17 @@ class SymmBuffer:
             self.l2_acts,
             self.l2_acts_sf,
         ) = slices[:8]
+        # W4A8 additionally exposes the L1 topk-weight scratch and the two
+        # non-P2P staging areas its layout carries (BF16 L1 output for the
+        # BM<64 split path, and the per-token L2 output anchor).
+        if mode == "w4a8":
+            (self.l1_topk_weights,
+             self.l1_output,
+             self.l2_output) = slices[8:11]
+        else:
+            self.l1_topk_weights = None
+            self.l1_output = None
+            self.l2_output = None
 
     def destroy(self):
         if self.handle is not None:
@@ -410,13 +457,30 @@ def get_symm_buffer_for_mega_moe(
     use_fp8_dispatch: bool = True,
     activation: str = "swiglu",
     peer_memory_mode: Optional[str] = None,
+    quant_mode: Optional[str] = None,
     **kwargs,
 ) -> SymmBuffer:
     """Allocate a SymmBuffer for MegaMoE.
 
     peer_memory_mode: None (read DG_MEGA_PEER_MEMORY), "ipc" for same-node
     HIP IPC, or "rpc"/"fabric" for supernode HIP fabric buffers.
+
+    ``quant_mode`` is the framework-facing alias of the native ``mode``
+    argument.  W4A8 capacity is rounded up to 64 so the symmetric layout and
+    the pooled-row upper bound stay aligned with the 64-row expert segments.
     """
+    if quant_mode is not None:
+        if quant_mode not in ("w4a8", "fp8", "w8a8"):
+            raise ValueError(f"unsupported quant_mode={quant_mode!r}")
+        mapped = "w4a8" if quant_mode == "w4a8" else "w8a8"
+        if "mode" in kwargs and kwargs["mode"] != mapped:
+            raise ValueError(
+                f"quant_mode={quant_mode!r} conflicts with mode={kwargs['mode']!r}"
+            )
+        kwargs["mode"] = mapped
+    mode = kwargs.get("mode", "w8a8")
+    if mode == "w4a8":
+        num_max_tokens_per_rank = ((int(num_max_tokens_per_rank) + 63) // 64) * 64
     return SymmBuffer(
         group,
         num_experts,
@@ -534,9 +598,86 @@ def interleave_gate_up_scales(
     return interleave_gate_up_weights(l1_scales.unsqueeze(-1)).squeeze(-1)
 
 
+def tile256_gate_up(x: torch.Tensor) -> torch.Tensor:
+    """Rearrange separated gate|up into per-tile [gate 256 | up 256].
+
+    Axis 1 of the input is [0, IH) gate and [IH, N) up. Each 512-wide tile of
+    the result is gate then the paired up columns. All W4A8 BM paths support
+    this layout; L2 down weights do not use it.
+
+    Works for 2D [E, N] (e.g. per-channel scales) and 3D [E, N, K].
+    """
+    e, n = x.shape[:2]
+    if n % 512 != 0:
+        raise ValueError(f"N={n} must be a multiple of 512")
+    ih = n // 2
+    if ih % 256 != 0:
+        raise ValueError(f"IH={ih} must be a multiple of 256")
+    tiles = n // 512
+    tail = x.shape[2:]
+    gate = x[:, :ih].reshape(e, tiles, 256, *tail)
+    up = x[:, ih:].reshape(e, tiles, 256, *tail)
+    return torch.cat([gate, up], dim=2).reshape(e, n, *tail).contiguous()
+
+
+def _transform_w4a8_weights_for_mega_moe(
+    l1_weights,
+    l2_weights,
+    tile256: bool,
+) -> Tuple:
+    """W4A8 twin of transform_weights_for_mega_moe.
+
+    Input is the quantized u4 weight ``[E, N, K]`` (int8/uint8, one 4-bit value
+    per byte, 0..15) plus its per-channel scale, i.e. the same
+    ``(weight, scale)`` contract as the W8A8 entry. Output is the HIPC N32
+    packed ``[E, N, K/2]`` int8 tensor the kernel indexes directly.
+
+    ``tile256`` (V4.1 default True) reorders L1 gate/up into per-512-column
+    [gate 256 | up 256] tiles and applies the same reorder to the L1 scale.
+    BM16/32/64 launches share this layout by default. ``tile256=False`` pairs
+    with W4A8_BM=16/32 and W4A8_L1_LAYOUT=plain (or a plain reference kernel).
+    L2 never needs the reorder.
+    """
+    from deepgemm.group_gemm_weight_pack import (
+        pack_w4a8_moe_hipc_weight,
+        pack_w4a8_weight_k_contiguous,
+    )
+
+    l1_sf = l2_sf = None
+    if isinstance(l1_weights, tuple):
+        l1_weights, l1_sf = l1_weights
+    if isinstance(l2_weights, tuple):
+        l2_weights, l2_sf = l2_weights
+
+    def _pack(w: torch.Tensor) -> torch.Tensor:
+        if w.dtype not in (torch.int8, torch.uint8):
+            raise TypeError(
+                "W4A8 weights must be quantized u4 as int8/uint8, got "
+                f"{w.dtype}. Quantize before calling transform_weights_for_mega_moe."
+            )
+        if w.dim() != 3:
+            raise ValueError(f"W4A8 weight must be [E, N, K], got {tuple(w.shape)}")
+        packed_k = pack_w4a8_weight_k_contiguous(w.contiguous())
+        # The HIPC N32 shuffle rewrites storage in place.
+        return pack_w4a8_moe_hipc_weight(packed_k.clone())
+
+    if tile256:
+        if l1_sf is not None:
+            l1_sf = tile256_gate_up(l1_sf)
+        l1_weights = tile256_gate_up(l1_weights)
+    l1_packed = _pack(l1_weights)
+    l2_packed = _pack(l2_weights)
+
+    if l1_sf is None and l2_sf is None:
+        return l1_packed, l2_packed
+    return (l1_packed, l1_sf), (l2_packed, l2_sf)
+
+
 def transform_weights_for_mega_moe(
     l1_weights,
     l2_weights,
+    mode: str = "w8a8",
+    tile256: bool = True,
 ) -> Tuple:
     """Transform quantized weights into the MegaMoE kernel layout.
 
@@ -555,10 +696,18 @@ def transform_weights_for_mega_moe(
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
       l2_weights: [E, hidden, ih] FP8/INT8, bare or ``(weight, scale)`` tuple.
 
+    ``mode="w4a8"`` switches to the W4A8 pack (u4 -> HIPC N32, no Marlin w6)
+    and returns the same ``((w, sf), (w, sf))`` shape.
+
     Returns:
       ``((l1_w, l1_sf), (l2_w, l2_sf))`` for tuple inputs, or
       ``(l1_w, l2_w)`` for bare-tensor inputs.
     """
+    if mode == "w4a8":
+        return _transform_w4a8_weights_for_mega_moe(l1_weights, l2_weights, tile256)
+    if mode != "w8a8":
+        raise ValueError(f"mode must be 'w8a8' or 'w4a8', got {mode!r}")
+
     l1_sf = l2_sf = None
     if isinstance(l1_weights, tuple):
         l1_weights, l1_sf = l1_weights
@@ -650,12 +799,136 @@ if _MEGA_TOPK_STATS_DIR:
     _atexit.register(_flush_topk_stats_at_exit)
 
 
+_W4A8_SF_DIV16_CACHE: dict = {}
+_W4A8_SF_DIV16_KEYS: list = []
+
+
+def _w4a8_sf_div16(sf: torch.Tensor) -> torch.Tensor:
+    """``sf / 16`` built once per weight tensor.
+
+    The W4A8 kernel stores with DIV_ACC16=false, so it consumes /16 scales. The
+    host used to rebuild those two tensors (2 elementwise kernels + 2
+    allocations) on every launch; the weights only change at init, so cache them
+    here instead. Keyed on the storage pointer + version counter so an in-place
+    update of the caller's tensor still refreshes the copy. The cache holds a
+    few entries (l1 and l2 scales are requested alternately, so a single slot
+    would thrash and never hit).
+    """
+    key = (sf.data_ptr(), sf._version, tuple(sf.shape), sf.dtype)
+    cached = _W4A8_SF_DIV16_CACHE.get(key)
+    if cached is not None:
+        if os.environ.get("DG_SF_DIV16_LOG") == "1":
+            print(f"[sf_div16] HIT  ptr={key[0]:#x} ver={key[1]}", flush=True)
+        return cached
+    div = (sf / 16.0).contiguous()
+    _W4A8_SF_DIV16_CACHE[key] = div
+    _W4A8_SF_DIV16_KEYS.append(key)
+    while len(_W4A8_SF_DIV16_KEYS) > 4:
+        _W4A8_SF_DIV16_CACHE.pop(_W4A8_SF_DIV16_KEYS.pop(0), None)
+    if os.environ.get("DG_SF_DIV16_LOG") == "1":
+        print(f"[sf_div16] MISS ptr={key[0]:#x} ver={key[1]}", flush=True)
+    return div
+
+
+def _w4a8_sf_div16_pair(l1_sf: torch.Tensor, l2_sf: torch.Tensor):
+    """(l1/16, l2/16) for the launcher, or (None, None) to make it divide.
+
+    DG_SF_DIV16_OFF=1 keeps the old behaviour (host divides on every launch) so
+    the two paths can be A/B'd without rebuilding.
+    """
+    if os.environ.get("DG_SF_DIV16_OFF") == "1":
+        return None, None
+    return _w4a8_sf_div16(l1_sf), _w4a8_sf_div16(l2_sf)
+
+
+def _w4a8_mega_moe(
+    y: torch.Tensor,
+    l1_weights,
+    l2_weights,
+    sym_buffer: "SymmBuffer",
+    activation_clamp: float,
+    fast_math: bool,
+    is_int8: bool,
+    l1_weights_sf: Optional[torch.Tensor],
+    l2_weights_sf: Optional[torch.Tensor],
+    num_experts: Optional[int],
+    num_topk: Optional[int],
+):
+    """W4A8 arm of fp8_mega_moe with a small-token BM heuristic.
+
+    The host defaults to grid = 3 x device CU (up to 240 CTAs), overridable
+    with W4A8_GRID. W4A8_NDISP sets the runtime dispatch CTA count (default 48).
+    E/P split is also runtime; L1 quant groups remain specialized, L2 tail is
+    48, and spin diagnostics are disabled.
+
+    H=5120/IH=2304/topk=6 with 8 ranks and 384 experts selects BM16 for
+    actual local T<=96 (including zero); otherwise BM64. Buffer capacity
+    does not affect this choice. W4A8_BM=16/32/64 overrides the heuristic;
+    16/32 support this H/IH/topk with grid=64/dispatch=2 and per-token scales.
+    Grid, NGROUP and pre-pull overrides apply only to BM64. W4A8_L1_LAYOUT
+    defaults to tile256 (all BMs); plain is also supported for BM16/32 and
+    requires weights AND scales from transform_weights_for_mega_moe(tile256=False).
+    The selector must match the supplied packing; launch does not repack.
+    """
+    if not hasattr(_C, "w4a8_mega_moe"):
+        raise RuntimeError(
+            "W4A8 MegaMoE is not in this build. Rebuild without "
+            "DG_MEGA_BUILD_W4A8=0."
+        )
+    if getattr(sym_buffer, "mode", "w8a8") != "w4a8":
+        raise RuntimeError(
+            "W4A8 launch needs a SymmBuffer created with mode='w4a8' "
+            "(its local layout carries the per-CTA L2 tile and L1 park areas)."
+        )
+    if is_int8:
+        raise ValueError(
+            "mode='w4a8' consumes packed u4 weights; do not also pass is_int8=True"
+        )
+
+    if isinstance(l1_weights, tuple):
+        l1_weights, l1_weights_sf = l1_weights
+    if isinstance(l2_weights, tuple):
+        l2_weights, l2_weights_sf = l2_weights
+    if num_experts is None:
+        num_experts = sym_buffer.num_experts
+    if num_topk is None:
+        num_topk = sym_buffer.num_topk
+    if l1_weights_sf is None or l2_weights_sf is None:
+        raise ValueError(
+            "weight scales required: pass (w, sf) tuples or *_sf kwargs"
+        )
+    if l1_weights.dim() != 3 or l2_weights.dim() != 3:
+        raise ValueError(
+            "W4A8 weights must be the [E, N, K/2] HIPC N32 tensors returned by "
+            "transform_weights_for_mega_moe(mode='w4a8')"
+        )
+
+    _C.w4a8_mega_moe(
+        y,
+        l1_weights,
+        l2_weights,
+        l1_weights_sf,
+        l2_weights_sf,
+        sym_buffer.buffer,
+        sym_buffer.local_buffer,
+        sym_buffer.handle.buffer_ptrs,
+        sym_buffer.handle.signal_ptrs,
+        sym_buffer.group.rank(),
+        sym_buffer.num_max_tokens_per_rank,
+        num_experts,
+        num_topk,
+        activation_clamp,
+        fast_math,
+        *_w4a8_sf_div16_pair(l1_weights_sf, l2_weights_sf),
+    )
+
+
 def fp8_mega_moe(
     y: torch.Tensor,                    # [num_tokens, hidden] BF16 output
     l1_weights,                         # (w6, sf) tuple or bare w6 tensor
     l2_weights,                         # (w6, sf) tuple or bare w6 tensor
     sym_buffer: SymmBuffer,
-    activation_clamp: float = float("inf"),
+    activation_clamp: float = 10.0,
     fast_math: bool = True,
     is_int8: bool = False,
     l1_weights_sf: Optional[torch.Tensor] = None,
@@ -663,6 +936,7 @@ def fp8_mega_moe(
     num_experts: Optional[int] = None,
     num_topk: Optional[int] = None,
     tokens_all_ranks: int = -1,
+    mode: str = "w8a8",
 ):
     """Launch fused FP8/INT8 MegaMoE (unified LL/HT entry).
 
@@ -692,7 +966,8 @@ def fp8_mega_moe(
       l2_weights:      down projection -- same convention as l1_weights
       sym_buffer:      SymmBuffer (HIP IPC symmetric buffer); num_experts
                        and num_topk are taken from it unless overridden
-      activation_clamp: clamp value for SwiGLU (inf = no clamp)
+      activation_clamp: SwiGLU input clamp (default 10.0; inf = no clamp).
+                       Gate is upper-clamped; up is clamped symmetrically.
       fast_math:       use fast math (expf, fast_rcp)
       is_int8:         if True, use W8A8-INT8 (int8 MMA + int8 quant);
                        if False, use W8A8-FP8 (fp8 MMA + fp8 quant)
@@ -702,7 +977,24 @@ def fp8_mega_moe(
       num_experts:     total experts across all ranks
                        (default: sym_buffer.num_experts)
       num_topk:        top-k value (default: sym_buffer.num_topk)
+      mode:            "w8a8" (default) or "w4a8". The W4A8 path consumes the
+                       HIPC N32 packed weights from
+                       ``transform_weights_for_mega_moe(mode="w4a8")`` and
+                       requires a SymmBuffer built with ``mode="w4a8"``.
+                       The W4A8 BM=64 fused kernel uses the same BF16 gate/up
+                       rounding, input clamp and ``fast_math`` selection as
+                       the W8A8 SwiGLU helper.
     """
+    if mode == "w4a8":
+        _w4a8_mega_moe(
+            y, l1_weights, l2_weights, sym_buffer,
+            activation_clamp, fast_math,
+            is_int8, l1_weights_sf, l2_weights_sf, num_experts, num_topk,
+        )
+        return
+    if mode != "w8a8":
+        raise ValueError(f"mode must be 'w8a8' or 'w4a8', got {mode!r}")
+
     if isinstance(l1_weights, tuple):
         l1_weights, l1_weights_sf = l1_weights
     if isinstance(l2_weights, tuple):
@@ -771,6 +1063,7 @@ def mega_moe_preprocess(
     sym_buffer: "SymmBuffer",
     num_tokens: int,
     is_int8: bool = False,
+    mode: str = "w8a8",
 ):
     """Fused bf16 -> FP8/INT8 channelwise quantization + topk copy into sym buffer.
 
@@ -789,7 +1082,37 @@ def mega_moe_preprocess(
       num_tokens:   number of tokens to process
       is_int8:      if True, quantize to signed INT8 (W8A8-INT8);
                     if False, quantize to FP8 E4M3 (W8A8-FP8)
+      mode:         "w8a8" (default) or "w4a8". The W4A8 path uses its own
+                    kernel: scale = max(amax, 1e-4) / 127 with nearbyintf
+                    rounding, which differs from the W8A8 is_int8 constants
+                    (1e-6 / rintf) -- do not substitute one for the other.
     """
+    if mode == "w4a8":
+        if not hasattr(_C, "mega_moe_preprocess_int8"):
+            raise RuntimeError(
+                "W4A8 MegaMoE is not in this build. Rebuild without "
+                "DG_MEGA_BUILD_W4A8=0."
+            )
+        if getattr(sym_buffer, "mode", "w8a8") != "w4a8":
+            raise RuntimeError(
+                "mega_moe_preprocess(mode='w4a8') needs a SymmBuffer created "
+                "with mode='w4a8'; writing INT8 activations into the W8A8 "
+                "buffer would silently feed FP8-scaled data to the kernel."
+            )
+        _C.mega_moe_preprocess_int8(
+            x_bf16,
+            topk_idx,
+            topk_weights,
+            sym_buffer.x,
+            sym_buffer.x_sf,
+            sym_buffer.topk_idx,
+            sym_buffer.topk_weights,
+            int(num_tokens),
+        )
+        return
+    if mode != "w8a8":
+        raise ValueError(f"mode must be 'w8a8' or 'w4a8', got {mode!r}")
+
     rows = int(num_tokens)
     _C.mega_moe_preprocess(
         x_bf16,
