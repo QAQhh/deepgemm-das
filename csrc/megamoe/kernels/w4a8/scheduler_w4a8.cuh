@@ -75,6 +75,11 @@ struct MegaMoEScheduler {
     // expert (i * 64 + lane_id)'s count.
     uint32_t* smem_expert_counts;  // [kWarpSize * kExpertsPerLaneCap] in shared memory
 #if DG_W4A8_SCHED_OPT
+    // Prefix tables are only valid for the four-wave BM64 kernel. BM16/32
+    // use eight waves and separate L1/L2 schedulers, so keep their original
+    // count-based walks for both initialization and every lookup.
+    static constexpr bool kUsePrefixScheduler =
+        BLOCK_M == 64 && kExpertsPerLaneCap == 1 && kPullRecvCounts;
     uint32_t* smem_m_prefix = nullptr;
 
     __device__ uint32_t prefix_value(uint32_t i) const {
@@ -165,7 +170,7 @@ struct MegaMoEScheduler {
 
     __device__ uint32_t get_pool_block_offset(const uint32_t expert_idx) {
 #if DG_W4A8_SCHED_OPT
-        if constexpr (kExpertsPerLaneCap==1 && kPullRecvCounts)
+        if constexpr (kUsePrefixScheduler)
             return prefix_value(expert_idx);
 #endif
         uint32_t num_blocks = 0;
@@ -322,7 +327,7 @@ struct MegaMoEScheduler {
         }
         syncwarp();
 #if DG_W4A8_SCHED_OPT
-        if constexpr (kExpertsPerLaneCap==1 && kPullRecvCounts) {
+        if constexpr (kUsePrefixScheduler) {
             // BM64 has four waves. Each wave owns its own 65-entry table;
             // build it once after the existing recv-count acquire completes.
             __shared__ uint32_t m_prefix[4][65];
@@ -470,7 +475,7 @@ struct MegaMoEScheduler {
     // All lanes of the calling wave must enter. KA-W4A8-FULL-PREEMPT
     __device__ uint32_t l1_preempt_tile_count() {
 #if DG_W4A8_SCHED_OPT
-        if constexpr (kExpertsPerLaneCap==1 && kPullRecvCounts)
+        if constexpr (kUsePrefixScheduler)
             return prefix_value(get_num_experts_per_rank())*kNumL1TileNs;
 #endif
         uint32_t total = 0;
@@ -488,7 +493,7 @@ struct MegaMoEScheduler {
     __device__ bool claim_l1_preempt_tile(uint32_t ticket,
                                           uint32_t& expert, uint32_t& m, uint32_t& n) {
 #if DG_W4A8_SCHED_OPT
-        if constexpr (kExpertsPerLaneCap==1 && kPullRecvCounts)
+        if constexpr (kUsePrefixScheduler)
             return claim_prefix(ticket,0,kNumL1TileNs,expert,m,n);
 #endif
         uint32_t left = ticket;
@@ -514,7 +519,7 @@ struct MegaMoEScheduler {
     // wave must enter. KA-W4A8-L2-PREEMPT
     __device__ uint32_t l2_preempt_tile_count(uint32_t preempt_from) {
 #if DG_W4A8_SCHED_OPT
-        if constexpr (kExpertsPerLaneCap==1 && kPullRecvCounts)
+        if constexpr (kUsePrefixScheduler)
             return (prefix_value(get_num_experts_per_rank())-prefix_value(preempt_from))*kNumL2BlockNs;
 #endif
         uint32_t total = 0;
@@ -532,7 +537,7 @@ struct MegaMoEScheduler {
     __device__ bool claim_l2_preempt_tile(uint32_t ticket, uint32_t preempt_from,
                                           uint32_t& expert, uint32_t& m, uint32_t& n) {
 #if DG_W4A8_SCHED_OPT
-        if constexpr (kExpertsPerLaneCap==1 && kPullRecvCounts)
+        if constexpr (kUsePrefixScheduler)
             return claim_prefix(ticket,preempt_from,kNumL2BlockNs,expert,m,n);
 #endif
         uint32_t left = ticket;
