@@ -721,17 +721,40 @@ static void fp8_mega_moe_launch(
     // Structure-level alternative to the unified LL path for very small token
     // counts: 3 CTAs/CU, whole-grid phase barriers, source-driven dispatch and
     // the 7D pair32 weight gather.  It is a PREFERENCE, not a replacement:
-    // any mismatch falls back to the unified path.  It is off by default; a
-    // D-only instance opts in with DG_MEGA_DECODE_PHASED=1.
-    //   DG_MEGA_DECODE_PHASED    1 enables it; default 0 = unified LL/HT flow
-    //                            (a D-only instance opts in explicitly)
-    //   DG_MEGA_DECODE_MAX_CAP   advisory capacity bound (64)
-    //   DG_MEGA_DECODE_VARIANT   "phased" = Step5 baseline, default = the
-    //                            best measured Step5 schedule
-    //                            (packed-row scatter + fused completion)
-    const char* decode_env = std::getenv("DG_MEGA_DECODE_PHASED");
+    // any mismatch falls back to the unified path.
+    //
+    // Initial ON/OFF state:
+    //   MEGAMOE_W8A8_DECODE_OPT_ENABLE=1  force ON
+    //   MEGAMOE_W8A8_DECODE_OPT_ENABLE=0  force OFF
+    //   unset/empty              auto: ON when num_max_tokens_per_rank is
+    //                            <= MEGAMOE_W8A8_DECODE_OPT_THRESHOLD (256)
+    // After that the usual shape/topology/weight checks decide whether the
+    // compiled decode instance can actually run.
+    //   MEGAMOE_W8A8_DECODE_OPT_THRESHOLD  auto-enable capacity threshold (256)
+    //   DG_MEGA_DECODE_MAX_CAP           advisory warning bound (256)
+    //   DG_MEGA_DECODE_VARIANT           "phased" = Step5 baseline, default =
+    //                                    the best measured Step5 schedule
+    //                                    (packed-row scatter + fused completion)
+    const char* decode_env = std::getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE");
+    const bool decode_env_set =
+        decode_env != nullptr && decode_env[0] != '\0';
     const bool decode_env_on =
-        decode_env != nullptr && std::atoi(decode_env) != 0;
+        decode_env_set && std::atoi(decode_env) != 0;
+    const char* decode_threshold_env =
+        std::getenv("MEGAMOE_W8A8_DECODE_OPT_THRESHOLD");
+    int64_t decode_threshold = 256;
+    if (decode_threshold_env != nullptr) {
+        char* end = nullptr;
+        const long long parsed =
+            std::strtoll(decode_threshold_env, &end, 10);
+        if (end != decode_threshold_env && *end == '\0' && parsed >= 0) {
+            decode_threshold = static_cast<int64_t>(parsed);
+        }
+    }
+    const bool decode_auto_on =
+        !decode_env_set &&
+        static_cast<int64_t>(num_max_tokens_per_rank) <= decode_threshold;
+    const bool decode_requested = decode_env_on || decode_auto_on;
     // BM32 wins clearly at 96/128 and is neutral at 64; keep BM16 at the
     // low-token end where the extra 16 rows only add staging/register pressure.
     // Shape thresholds from the nmz-21 sweep:
@@ -748,11 +771,11 @@ static void fp8_mega_moe_launch(
     const size_t smem_bytes_decode =
         decode_bm32 ? 32 * 256 * sizeof(hip_bfloat16) : smem_bytes_decode_16;
     // Advisory capacity bound only: the buffer tail and the pair32 weights are
-    // already sized/packed from the same env+shape decision, so switching the
-    // backend here on capacity alone would desynchronise them.  Exceeding it
-    // prints a warning once per rank instead (see below).
+    // already sized/packed from the same env/capacity+shape decision, so
+    // switching the backend here on capacity alone would desynchronise them.
+    // Exceeding it prints a warning once per rank instead (see below).
     const int64_t decode_max_cap = std::getenv("DG_MEGA_DECODE_MAX_CAP")
-        ? std::atoll(std::getenv("DG_MEGA_DECODE_MAX_CAP")) : 64;
+        ? std::atoll(std::getenv("DG_MEGA_DECODE_MAX_CAP")) : 256;
     // Decode-capable shapes.  Keep this list in sync with Python
     // _DECODE_PHASED_SHAPES and LAUNCH_MEGA_MOE_DECODE below.  Expert/rank
     // counts are NOT fixed here: exact topologies take <EPR,NR> decode
@@ -762,7 +785,7 @@ static void fp8_mega_moe_launch(
         (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) ||
         (num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304) ||
         (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304);
-    bool use_decode_phased = decode_env_on && !is_int8 &&
+    bool use_decode_phased = decode_requested && !is_int8 &&
         num_ranks > 0 && num_experts_per_rank > 0 &&
         num_ranks <= kWarpSize && num_experts_per_rank <= kWarpSize &&
         decode_shape_ok && pair32_weights && decode_buffer;
@@ -783,11 +806,11 @@ static void fp8_mega_moe_launch(
         if (!cap_warned) {
             cap_warned = true;
             fprintf(stderr,
-                "[megamoe][WARNING] DG_MEGA_DECODE_PHASED is enabled but "
+                "[megamoe][WARNING] MEGAMOE_W8A8_DECODE_OPT_ENABLE is enabled but "
                 "num_max_tokens_per_rank=%d exceeds DG_MEGA_DECODE_MAX_CAP=%lld; "
                 "the decode phased kernel is tuned for small token counts, "
                 "expect lower throughput at this capacity "
-                "(DG_MEGA_DECODE_PHASED=0 switches to the unified LL/HT flow).\n",
+                "(MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 switches to the unified LL/HT flow).\n",
                 num_max_tokens_per_rank, static_cast<long long>(decode_max_cap));
             fflush(stderr);
         }
@@ -797,12 +820,11 @@ static void fp8_mega_moe_launch(
     if (pair32_weights && !use_decode_phased) {
         TORCH_CHECK(false,
             "pair32 (7D) MegaMoE weights require the decode phased kernel, which "
-            "is not active: DG_MEGA_DECODE_PHASED=0, num_ranks!=8, topk!=8, "
-            "hidden/ih/epr is not a decode instance (8/4096/1536/44, "
-            "6/5120/2304/48,52 or 3/5120/2304/16,20), is_int8=1, "
-            "the L1 ring buffer is "
-            "enabled, or the SymmBuffer was created without the decode tail. "
-            "Set DG_MEGA_DECODE_PHASED=0 and re-pack the weights ("
+            "is not active: MEGAMOE_W8A8_DECODE_OPT_ENABLE=0, capacity is above "
+            "MEGAMOE_W8A8_DECODE_OPT_THRESHOLD in auto mode, the shape/topology "
+            "is not decode-capable, is_int8=1, the L1 ring buffer is enabled, "
+            "or the SymmBuffer was created without the decode tail. "
+            "Set MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 and re-pack the weights ("
             "transform_weights_for_mega_moe then emits the w6 layout) to use "
             "the unified path instead.");
     }

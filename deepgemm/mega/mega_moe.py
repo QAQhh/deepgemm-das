@@ -113,7 +113,7 @@ def _require_fabric_support() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Decode (phased) backend selection -- ENV-DRIVEN ONLY.
+# Decode (phased) backend selection.
 #
 # The public API (SymmBuffer / get_symm_buffer_for_mega_moe /
 # transform_weights_for_mega_moe / fp8_mega_moe) is unchanged: nobody passes a
@@ -121,13 +121,19 @@ def _require_fabric_support() -> None:
 # shape, and the buffer, the weight packing and the C++ launcher all read the
 # SAME predicate so they can never disagree.
 #
-#   DG_MEGA_DECODE_PHASED=1    use the decode phased kernel where it is compiled
-#                              (default: 0/off; also selects the pair32 pack)
-#   DG_MEGA_DECODE_PHASED=0    force the original unified LL/HT flow (w6 pack)
-#   DG_MEGA_DECODE_MAX_CAP     advisory capacity bound (default 64).  Larger
-#                              num_max_tokens_per_rank only prints a warning --
-#                              it does NOT silently switch backends, because the
-#                              weights were already packed for the selected one.
+#   MEGAMOE_W8A8_DECODE_OPT_ENABLE=1    force the decode phased kernel where compiled
+#                              (also selects the pair32 weight pack)
+#   MEGAMOE_W8A8_DECODE_OPT_ENABLE=0    force the original unified LL/HT flow (w6 pack)
+#   MEGAMOE_W8A8_DECODE_OPT_ENABLE unset
+#                              auto: enable when num_max_tokens_per_rank is
+#                              <= MEGAMOE_W8A8_DECODE_OPT_THRESHOLD (default 256),
+#                              then apply the usual shape/topology checks
+#   MEGAMOE_W8A8_DECODE_OPT_THRESHOLD
+#                              auto-enable capacity threshold (default 256)
+#   DG_MEGA_DECODE_MAX_CAP     advisory warning bound (default 256).  Larger
+#                              capacities only print a warning -- they do NOT
+#                              silently switch backends, because the weights
+#                              were already packed for the selected one.
 #   DG_MEGA_DECODE_VARIANT     "phased" reproduces the Step5 baseline schedule
 # ---------------------------------------------------------------------------
 # Compiled decode shapes: (num_topk, hidden, intermediate_hidden).  Exact
@@ -139,26 +145,71 @@ _DECODE_PHASED_SHAPES = frozenset({
     (6, 5120, 2304),   # V4.1 topk6 decode
     (3, 5120, 2304),   # dspark-mark topk3 decode
 })
+_DECODE_PHASED_DEFAULT_THRESHOLD = 256
+_DECODE_PHASED_DEFAULT_MAX_CAP = 256
 _DECODE_PHASED_WARNED = set()
+# Capacity hint for APIs that run before a SymmBuffer exists (notably the
+# weight packer).  SymmBuffer also refreshes it, so late callers stay in sync.
+_DECODE_PHASED_MAX_TOKENS_HINT: Optional[int] = None
 
 
-def decode_phased_build_enabled() -> bool:
-    """True only when DG_MEGA_DECODE_PHASED is explicitly set to 1.
+def set_megamoe_w8a8_decode_opt_max_tokens(num_max_tokens_per_rank: Optional[int]) -> None:
+    """Record the per-rank capacity for the env-unset auto-enable decision.
 
-    The decode backend is off by default: a normal P/D-mixed instance must not
-    accidentally pick the pair32 weight pack.  A D-only instance opts in by
-    exporting DG_MEGA_DECODE_PHASED=1 before creating the SymmBuffer and packing
-    weights.
+    This does not change any kernel/weight decision by itself; it only gives
+    ``transform_weights_for_mega_moe`` (which has no capacity argument) the
+    same number that the SymmBuffer/launcher will use.
     """
-    value = os.environ.get("DG_MEGA_DECODE_PHASED")
-    return value is not None and value.strip() == "1"
+    global _DECODE_PHASED_MAX_TOKENS_HINT
+    _DECODE_PHASED_MAX_TOKENS_HINT = (
+        None if num_max_tokens_per_rank is None
+        else max(0, int(num_max_tokens_per_rank))
+    )
+
+
+def decode_phased_threshold() -> int:
+    """Capacity at/below which an unset MEGAMOE_W8A8_DECODE_OPT_ENABLE auto-enables."""
+    try:
+        threshold = int(os.environ.get(
+            "MEGAMOE_W8A8_DECODE_OPT_THRESHOLD",
+            str(_DECODE_PHASED_DEFAULT_THRESHOLD),
+        ))
+    except ValueError:
+        return _DECODE_PHASED_DEFAULT_THRESHOLD
+    return max(0, threshold)
+
+
+def decode_phased_build_enabled(
+    num_max_tokens_per_rank: Optional[int] = None,
+) -> bool:
+    """Resolve the decode backend's initial ON/OFF state.
+
+    - ``MEGAMOE_W8A8_DECODE_OPT_ENABLE=1`` -> ON regardless of capacity.
+    - ``MEGAMOE_W8A8_DECODE_OPT_ENABLE=0`` -> OFF regardless of capacity.
+    - unset/empty -> ON when ``num_max_tokens_per_rank`` is at/below the
+      threshold (default 256), otherwise OFF.
+
+    ``num_max_tokens_per_rank=None`` uses the process-wide hint recorded by
+    ``set_megamoe_w8a8_decode_opt_max_tokens`` / ``SymmBuffer``.  If no hint has been set
+    yet (for example weight packing happens before model runtime setup), the
+    documented default capacity 256 is used.
+    """
+    value = os.environ.get("MEGAMOE_W8A8_DECODE_OPT_ENABLE")
+    if value is not None and value.strip() != "":
+        return value.strip() == "1"
+    if num_max_tokens_per_rank is None:
+        num_max_tokens_per_rank = _DECODE_PHASED_MAX_TOKENS_HINT
+    if num_max_tokens_per_rank is None:
+        num_max_tokens_per_rank = _DECODE_PHASED_DEFAULT_THRESHOLD
+    return int(num_max_tokens_per_rank) <= decode_phased_threshold()
 
 
 def decode_phased_max_cap() -> int:
     try:
-        return int(os.environ.get("DG_MEGA_DECODE_MAX_CAP", "64"))
+        return int(os.environ.get(
+            "DG_MEGA_DECODE_MAX_CAP", str(_DECODE_PHASED_DEFAULT_MAX_CAP)))
     except ValueError:
-        return 64
+        return _DECODE_PHASED_DEFAULT_MAX_CAP
 
 
 def decode_enabled_for_config(
@@ -172,12 +223,11 @@ def decode_enabled_for_config(
     """Single source of truth for "does this config use the decode backend?".
 
     Mirrors the runtime predicate in mega_moe.cu (`use_decode_phased`); keep
-    both in sync.  Note that the capacity bound is NOT part of the decision --
-    it only produces a warning (see _warn_decode_capacity) -- because the
-    weight packing cannot see the capacity and must stay consistent with the
-    kernel that will actually run.
+    both in sync.  The initial ON/OFF state comes from the env/capacity
+    threshold, then the shape/topology checks below decide whether a compiled
+    decode instance is actually available.
     """
-    if not decode_phased_build_enabled():
+    if not decode_phased_build_enabled(num_max_tokens_per_rank):
         return False
     if num_ranks <= 0 or num_experts % num_ranks != 0:
         return False
@@ -200,13 +250,13 @@ def _warn_decode_capacity(num_max_tokens_per_rank: int) -> None:
         return
     _DECODE_PHASED_WARNED.add(key)
     print(
-        f"[megamoe][WARNING] DG_MEGA_DECODE_PHASED is enabled but "
+        f"[megamoe][WARNING] MEGAMOE_W8A8_DECODE_OPT_ENABLE is enabled but "
         f"num_max_tokens_per_rank={num_max_tokens_per_rank} exceeds "
         f"DG_MEGA_DECODE_MAX_CAP={max_cap}: the decode phased kernel is tuned "
         f"for small token counts, so throughput may be lower than the unified "
-        f"path at this capacity (unset DG_MEGA_DECODE_PHASED or set it to 0 "
-        f"to use the unified LL/HT flow, or raise DG_MEGA_DECODE_MAX_CAP to "
-        f"silence this warning).",
+        f"path at this capacity (set MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 to use the "
+        f"unified LL/HT flow, lower MEGAMOE_W8A8_DECODE_OPT_THRESHOLD, or raise "
+        f"DG_MEGA_DECODE_MAX_CAP to silence this warning).",
         flush=True,
     )
 
@@ -288,18 +338,21 @@ class SymmBuffer:
         self.num_topk = num_topk
         self.hidden = hidden
         self.intermediate_hidden = intermediate_hidden
+        # Keep the weight packer (which has no capacity argument) aligned with
+        # this buffer before it makes its own pair32/w6 decision.
+        set_megamoe_w8a8_decode_opt_max_tokens(num_max_tokens_per_rank)
         self.cuda_graph_max_tokens_per_rank = int(
             cuda_graph_max_tokens_per_rank
             if cuda_graph_max_tokens_per_rank is not None
             else num_max_tokens_per_rank
         )
 
-        # Decode backend flag: env-driven only (no API parameter).  decode=True
-        # appends the decode-only fields (route table + BF16 L1 activation
-        # handoff + single-scale L2 SF) at the tail of the local buffer;
-        # decode=False allocates exactly what the unified LL/HT flow needs.
-        # The capacity bound is advisory: exceeding it only warns, so the
-        # buffer, the weight pack and the launcher can never disagree.
+        # Decode backend flag: env + capacity threshold (no API parameter).
+        # decode=True appends the decode-only fields (route table + BF16 L1
+        # activation handoff + single-scale L2 SF) at the tail of the local
+        # buffer; decode=False allocates exactly what the unified LL/HT flow
+        # needs.  DG_MEGA_DECODE_MAX_CAP is only an advisory warning bound; it
+        # does not switch backends after the weights have been packed.
         self.decode = decode_enabled_for_config(
             num_experts=num_experts,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
@@ -698,15 +751,21 @@ def transform_weights_for_mega_moe(
     """Transform quantized weights into the MegaMoE kernel layout.
 
     Signature and return convention are unchanged.  Which BYTE LAYOUT is
-    produced is decided by the environment, so the caller stays unaware:
+    produced is decided by the same env/capacity+shape predicate as the
+    SymmBuffer, so the caller stays unaware:
 
-      DG_MEGA_DECODE_PHASED=1 (explicitly enabled) and this model shape has a
-        compiled decode instance -> 7D pair32 [E, K/64, N/32, 2, 4, 16, 16]
-        with the gate/up halves SEPARATED (what the decode phased tile consumes).
+      decode selected (explicit MEGAMOE_W8A8_DECODE_OPT_ENABLE=1, or auto when the
+        recorded capacity is <= threshold) and this model shape has a compiled
+        decode instance -> 7D pair32 [E, K/64, N/32, 2, 4, 16, 16] with the
+        gate/up halves SEPARATED (what the decode phased tile consumes).
       otherwise          -> Marlin w6 [E, K/64, N/16, 4, 16, 16] with gate/up
         interleaved at granularity 8 (what the unified LL/HT kernels consume).
 
     INT8 always takes the w6 path (the decode backend is FP8-only).
+
+    The capacity hint comes from ``set_megamoe_w8a8_decode_opt_max_tokens`` (or a
+    SymmBuffer that was created first).  If neither has happened, the default
+    capacity is 256, matching MEGAMOE_W8A8_DECODE_OPT_THRESHOLD.
 
     Args:
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
@@ -1021,25 +1080,27 @@ def fp8_mega_moe(
         num_topk = sym_buffer.num_topk
     assert l1_weights_sf is not None and l2_weights_sf is not None, \
         "weight scales required: pass (w, sf) tuples or *_sf kwargs"
-    # The decode backend consumes the 7D pair32 packing (selected by
-    # DG_MEGA_DECODE_PHASED inside transform_weights_for_mega_moe), the
+    # The decode backend consumes the 7D pair32 packing (selected by the same
+    # capacity/env+shape predicate inside transform_weights_for_mega_moe), the
     # unified flow the Marlin w6 packing.  A mismatch means the buffer and the
-    # weight pack saw different env/shape state -- catch it here instead of
-    # launching on garbage.
+    # weight pack saw different env/capacity/shape state -- catch it here
+    # instead of launching on garbage.
     decode_buffer = bool(getattr(sym_buffer, "decode", False))
     pair32_weights = (l1_weights.dim() == 7 and l2_weights.dim() == 7)
     if pair32_weights and not decode_buffer:
         raise RuntimeError(
             "pair32 (7D) MegaMoE weights were packed for the decode phased "
             "kernel, but this SymmBuffer has no decode tail. Make sure "
-            "DG_MEGA_DECODE_PHASED and the model shape / topk / expert count "
-            "match between SymmBuffer creation and weight packing (the buffer "
-            "decides from decode_enabled_for_config, the packer from the "
-            "weight shape), or re-pack with DG_MEGA_DECODE_PHASED=0 for the "
-            "unified LL/HT path.")
-    if (not pair32_weights) and decode_buffer and decode_phased_build_enabled():
+            "MEGAMOE_W8A8_DECODE_OPT_ENABLE / MEGAMOE_W8A8_DECODE_OPT_THRESHOLD, "
+            "num_max_tokens_per_rank and the model shape / topk / expert count "
+            "match between SymmBuffer creation and weight packing, or re-pack "
+            "with MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 for the unified LL/HT path.")
+    if (not pair32_weights) and decode_buffer:
         print("[megamoe] decode SymmBuffer with w6 (6D) weights: falling back "
-              "to the unified LL path.", flush=True)
+              "to the unified LL path.  If the weights were packed before the "
+              "SymmBuffer existed, call set_megamoe_w8a8_decode_opt_max_tokens() with "
+              "the same capacity beforehand (or create the SymmBuffer first).",
+              flush=True)
     if tokens_all_ranks < 0 and _MEGA_CFG_ALLGATHER:
         tokens_all_ranks = _gather_tokens_all_ranks(
             sym_buffer, y.size(0))
