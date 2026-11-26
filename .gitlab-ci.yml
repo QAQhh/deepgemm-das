@@ -220,6 +220,7 @@ test:deepgemm-bw:torch2.13:
 # Publish wheels for the configured Python, DTK, and Torch versions.
 publish:
   extends: .wheel-build
+  image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_IMAGE_VERSION}-rockylinux8.6-py${PY_VERSION}"
   stage: publish
   tags:
     - nmz
@@ -229,10 +230,13 @@ publish:
     matrix:
       # Default combination: DTK 26.10 + Python 3.12, Torch 2.11 / 2.13.
       - DTK_VERSION: "26.10"
+        DTK_IMAGE_VERSION: "26.10"
         PY_VERSION: *python_version
         TORCH_VERSION: [*torch_211, *torch_213]
       # Legacy combination: DTK 26.04 + Python 3.10, Torch 2.11 only.
+      # The image is pinned to the 26.04.1 patch build.
       - DTK_VERSION: "26.04"
+        DTK_IMAGE_VERSION: "26.04.1"
         PY_VERSION: "3.10"
         TORCH_VERSION: *torch_211
   before_script:
