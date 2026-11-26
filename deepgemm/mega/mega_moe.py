@@ -130,14 +130,14 @@ def _require_fabric_support() -> None:
 #                              weights were already packed for the selected one.
 #   DG_MEGA_DECODE_VARIANT     "phased" reproduces the Step5 baseline schedule
 # ---------------------------------------------------------------------------
-# Compiled decode instances: (num_topk, hidden, intermediate_hidden,
-# experts_per_rank, num_ranks).  Mirrors LAUNCH_MEGA_MOE_DECODE in mega_moe.cu.
-_DECODE_PHASED_INSTANCES = frozenset({
-    (8, 4096, 1536, 44, 8),   # step5 decode: 352 experts / 8 ranks
-    (6, 5120, 2304, 48, 8),   # V4.1 decode: 384 experts / 8 ranks
-    (6, 5120, 2304, 52, 8),   # V4.1 EPLB: 416 experts / 8 ranks
-    (3, 5120, 2304, 16, 8),   # dspark-mark decode: 128 experts / 8 ranks
-    (3, 5120, 2304, 20, 8),   # dspark-mark EPLB: 160 experts / 8 ranks
+# Compiled decode shapes: (num_topk, hidden, intermediate_hidden).  Exact
+# (experts_per_rank, num_ranks) topologies use specialized decode kernels;
+# every other compatible topology takes the generic <0,0> decode instance with
+# runtime topology.  This mirrors LAUNCH_MEGA_MOE_DECODE in mega_moe.cu.
+_DECODE_PHASED_SHAPES = frozenset({
+    (8, 4096, 1536),   # step5 decode
+    (6, 5120, 2304),   # V4.1 topk6 decode
+    (3, 5120, 2304),   # dspark-mark topk3 decode
 })
 _DECODE_PHASED_WARNED = set()
 
@@ -182,9 +182,12 @@ def decode_enabled_for_config(
     if num_ranks <= 0 or num_experts % num_ranks != 0:
         return False
     experts_per_rank = num_experts // num_ranks
-    key = (int(num_topk), int(hidden), int(intermediate_hidden),
-           int(experts_per_rank), int(num_ranks))
-    return key in _DECODE_PHASED_INSTANCES
+    # The decode kernel still indexes experts/ranks through one 64-lane warp,
+    # so generic and specialized topologies share this bound.
+    if not (0 < num_ranks <= 64 and 0 < experts_per_rank <= 64):
+        return False
+    key = (int(num_topk), int(hidden), int(intermediate_hidden))
+    return key in _DECODE_PHASED_SHAPES
 
 
 def _warn_decode_capacity(num_max_tokens_per_rank: int) -> None:
@@ -212,17 +215,20 @@ def _weight_shape_is_decode_capable(l1_weights, l2_weights) -> bool:
     """Shape-only verdict for the weight packer (it cannot see topk/ranks/cap).
 
     Derives (experts_per_rank, hidden, intermediate_hidden) from the weight
-    tensors and checks the compiled decode instance set.
+    tensors and checks the decode shape family.  Any topology in the family is
+    acceptable because the launcher falls back to the generic <0,0> decode
+    kernel when it does not match a specialized <experts_per_rank, ranks>.
     """
     if l1_weights.dim() < 3 or l2_weights.dim() < 3:
         return False
     experts_per_rank = int(l1_weights.size(0))
+    if experts_per_rank <= 0 or experts_per_rank > 64:
+        return False
     hidden = int(l1_weights.numel()) // experts_per_rank // (2 * int(l2_weights.size(-1)))
     intermediate_hidden = int(l2_weights.size(-1))
-    return any(
-        epr == experts_per_rank and h == hidden and ih == intermediate_hidden
-        for (_topk, h, ih, epr, _ranks) in _DECODE_PHASED_INSTANCES
-    )
+    return (hidden, intermediate_hidden) in {
+        (h, ih) for (_topk, h, ih) in _DECODE_PHASED_SHAPES
+    }
 
 
 class SymmBuffer:

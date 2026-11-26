@@ -754,16 +754,18 @@ static void fp8_mega_moe_launch(
     const int64_t decode_max_cap = std::getenv("DG_MEGA_DECODE_MAX_CAP")
         ? std::atoll(std::getenv("DG_MEGA_DECODE_MAX_CAP")) : 64;
     // Decode-capable shapes.  Keep this list in sync with Python
-    // _DECODE_PHASED_INSTANCES and LAUNCH_MEGA_MOE_DECODE below.
+    // _DECODE_PHASED_SHAPES and LAUNCH_MEGA_MOE_DECODE below.  Expert/rank
+    // counts are NOT fixed here: exact topologies take <EPR,NR> decode
+    // instances, every other compatible topology takes the generic <0,0>
+    // decode instance with runtime topology.
     const bool decode_shape_ok =
-        (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536 &&
-         num_experts_per_rank == 44) ||
-        (num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304 &&
-         (num_experts_per_rank == 48 || num_experts_per_rank == 52)) ||
-        (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304 &&
-         (num_experts_per_rank == 16 || num_experts_per_rank == 20));
+        (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) ||
+        (num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304) ||
+        (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304);
     bool use_decode_phased = decode_env_on && !is_int8 &&
-        num_ranks == 8 && decode_shape_ok && pair32_weights && decode_buffer;
+        num_ranks > 0 && num_experts_per_rank > 0 &&
+        num_ranks <= kWarpSize && num_experts_per_rank <= kWarpSize &&
+        decode_shape_ok && pair32_weights && decode_buffer;
     if (use_decode_phased && use_ring_buffer) {
         // The phased pool addressing assumes a full (non-ring) L1 staging area.
         use_decode_phased = false;
@@ -1754,6 +1756,12 @@ static void fp8_mega_moe_launch(
                 DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_); \
             } else if constexpr ((TOPK_) == 3 && (H_) == 5120 && (IH_) == 2304 && \
                                  ((EPR_) == 16 || (EPR_) == 20) && (NR_) == 8) { \
+                DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_); \
+            } else if constexpr (((TOPK_) == 8 && (H_) == 4096 && (IH_) == 1536) || \
+                                 ((TOPK_) == 6 && (H_) == 5120 && (IH_) == 2304) || \
+                                 ((TOPK_) == 3 && (H_) == 5120 && (IH_) == 2304)) { \
+                /* Generic <0,0> decode fallback: runtime experts-per-rank and \
+                   rank count, mirroring the unified topology fallback. */ \
                 DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_); \
             } else { \
                 TORCH_CHECK(false, "no decode phased instance for " \

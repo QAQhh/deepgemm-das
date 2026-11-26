@@ -16,8 +16,10 @@
 //     ordinal counters and performs the cross-rank handshake).
 //
 // Preconditions enforced by the host launcher:
-//   * FP8 weights only, ranks == kNumRanks, topk == kNumTopk,
-//     hidden/ih/epr == the instantiated shape;
+//   * FP8 weights only, topk == kNumTopk, hidden/ih == the instantiated shape;
+//   * exact <experts_per_rank, ranks> use specialized decode instances; other
+//     compatible topologies use the generic <0,0> instance and read topology
+//     from launch arguments;
 //   * num_max_tokens_per_rank <= DG_MEGA_DECODE_MAX_CAP (default 64);
 //   * the L1 ring buffer is OFF (pool_row addressing assumes a full pool);
 //   * the symmetric buffer was created with decode = true and the L1
@@ -46,11 +48,10 @@ struct PhaseSourceToken {
     uint32_t token;
 };
 
-template <uint32_t kNumRanks>
 __device__ __forceinline__ PhaseSourceToken phase_source_token(
-    uint32_t index, uint32_t rank_start, uint32_t rank_count) {
+    uint32_t index, uint32_t rank_start, uint32_t rank_count, uint32_t num_ranks) {
     const uint32_t lane = threadIdx.x % kWarpSize;
-    const uint64_t selected = __ballot(lane < kNumRanks && rank_count != 0 &&
+    const uint64_t selected = __ballot(lane < num_ranks && rank_count != 0 &&
                                       index >= rank_start && index < rank_start + rank_count);
     const uint32_t rank = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
     const uint32_t token = __builtin_amdgcn_readfirstlane(index - __shfl(rank_start, rank, kWarpSize));
@@ -93,10 +94,11 @@ __device__ __forceinline__ void phase_profile_value(
 // releases the local epoch once combine is safe.  Safe here (unlike the
 // unified path's send_count) because expert_recv_count_sum lives in the
 // rank-local workspace: no peer ever reads it.
-template <uint32_t kBlocks, uint32_t kNumExpertsPerRank, uint32_t kNumRanks, typename Workspace>
+template <uint32_t kBlocks, typename Workspace>
 __device__ __forceinline__ void phase_complete_ranks(
     uint32_t* counter, Workspace& workspace, int** signal_buffers,
-    uint32_t rank, uint64_t* profile) {
+    uint32_t rank, uint32_t experts_per_rank, uint32_t num_ranks,
+    uint64_t* profile) {
     __shared__ uint32_t arrival;
     __syncthreads();
     __threadfence();
@@ -106,11 +108,11 @@ __device__ __forceinline__ void phase_complete_ranks(
     phase_profile_stamp(profile, 16);
     if ((arrival & 0xffffu) == kBlocks - 1u) {
         phase_profile_value(profile, 18, 1);
-        if (threadIdx.x < kNumExpertsPerRank)
+        if (threadIdx.x < experts_per_rank)
             *workspace.get_expert_recv_count_sum_ptr(threadIdx.x) = 0;
         __syncthreads();
         phase_profile_stamp(profile, 14);
-        rank_barrier(signal_buffers, rank, kNumRanks, 3);
+        rank_barrier(signal_buffers, rank, num_ranks, 3);
         phase_profile_stamp(profile, 15);
         // Only the first wave polls the rank signals. Join all waves before the
         // leader publishes completion to the remaining local CTAs.
@@ -134,13 +136,13 @@ struct PhaseGemmTile {
     uint32_t column;
 };
 
-template <uint32_t kNumExpertsPerRank, uint32_t Columns, uint32_t Width, uint32_t Rows>
 __device__ __forceinline__ PhaseGemmTile phase_gemm_tile(
-    uint32_t index, uint32_t count, uint32_t group_start, uint32_t tile_start) {
+    uint32_t index, uint32_t count, uint32_t group_start, uint32_t tile_start,
+    uint32_t experts_per_rank, uint32_t Columns, uint32_t Width, uint32_t Rows) {
     const uint32_t lane = threadIdx.x % kWarpSize;
     const uint32_t groups = ceil_div_u32(count, Rows);
-    constexpr uint32_t tile_columns = Width / Columns;
-    const uint64_t selected = __ballot(lane < kNumExpertsPerRank && index >= tile_start &&
+    const uint32_t tile_columns = Width / Columns;
+    const uint64_t selected = __ballot(lane < experts_per_rank && index >= tile_start &&
                                       index < tile_start + groups * tile_columns);
     const uint32_t expert = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
     const uint32_t expert_count = __shfl(count, expert, kWarpSize);
@@ -170,8 +172,13 @@ void mega_moe_fp8_kernel_decode_phased(
 #if defined(__gfx938__)
     constexpr uint32_t hidden = kHidden;
     constexpr uint32_t intermediate = kIntermediateHidden;
-    constexpr uint32_t experts_per_rank = kNumExpertsPerRank;
-    constexpr uint32_t ranks = kNumRanks;
+    // Topology: 0 = runtime fallback, mirroring the unified kernel.  The
+    // generic <0,0> decode instance reads experts-per-rank/rank count from
+    // the launch arguments; specialized instances keep constant folding.
+    const uint32_t experts_per_rank = (kNumExpertsPerRank != 0)
+        ? kNumExpertsPerRank : static_cast<uint32_t>(num_experts_per_rank);
+    const uint32_t ranks = (kNumRanks != 0)
+        ? kNumRanks : static_cast<uint32_t>(num_ranks);
     constexpr uint32_t topk = kNumTopk;
     constexpr uint32_t rows = kBlockM;
     constexpr uint32_t Waves = 4;
@@ -195,12 +202,12 @@ void mega_moe_fp8_kernel_decode_phased(
     const uint32_t lane = threadIdx.x % kWarpSize;
     const uint32_t wave = threadIdx.x / kWarpSize;
     const uint32_t block = blockIdx.x;
-    using Workspace = HCUMegaMoeWorkspace<experts_per_rank, ranks>;
+    using Workspace = HCUMegaMoeWorkspace<kNumExpertsPerRank, kNumRanks>;
     auto* ipc_workspace = get_workspace_base(sym_buffer, ranks);
     __shared__ __align__(16) uint8_t workspace_storage[sizeof(Workspace)];
     __shared__ __align__(16) uint8_t slices_storage[sizeof(BufferSlices)];
-    __shared__ uint32_t source_counts[ranks];
-    __shared__ int64_t peer_delta[ranks];
+    __shared__ uint32_t source_counts[kWarpSize];
+    __shared__ int64_t peer_delta[kWarpSize];
     // Same declaration form as the unified kernel's dynamic shared buffer
     // (function-local extern: resolves to this kernel's dynamic smem base).
     extern __shared__ __align__(1024) uint8_t smem_buffer[];
@@ -218,11 +225,16 @@ void mega_moe_fp8_kernel_decode_phased(
     auto map_peer = [&](void* pointer, uint32_t rank) {
         return static_cast<uint8_t*>(pointer) + peer_delta[rank];
     };
-    // Dedicated decode-only scratch: [0,64) source token counts, [64,128)
-    // peer pointer deltas, [128,..) the route table.
+    // Dedicated decode-only scratch.  For <=8 ranks the offsets are the
+    // historical [0,64) counts / [64,128) deltas / [128,..) routes; generic
+    // rank counts size the count/delta regions from the runtime rank count.
+    const uint64_t route_count_bytes = ranks <= 8
+        ? 64u : align_u64(static_cast<uint64_t>(ranks) * sizeof(uint32_t), 16);
     auto* source_count_cache = slices.decode_route_buffer.get_data_buffer<uint32_t>(0);
-    auto* peer_delta_cache = reinterpret_cast<int64_t*>(source_count_cache + 16);
-    auto* routes = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(source_count_cache) + 128);
+    auto* peer_delta_cache = reinterpret_cast<int64_t*>(
+        reinterpret_cast<uint8_t*>(source_count_cache) + route_count_bytes);
+    auto* routes = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(peer_delta_cache) +
+                                              align_u64(static_cast<uint64_t>(ranks) * sizeof(int64_t), 16));
     phase_profile_stamp(profile, 0);
     if (block == 0) {
         if (threadIdx.x < experts_per_rank)
@@ -254,7 +266,7 @@ void mega_moe_fp8_kernel_decode_phased(
     // token's local expert and ordinal, so no per-source expert histograms,
     // arrival counters or ready queues are produced.
     for (uint32_t index = block + wave * kBlocks; index < total_source_tokens; index += kBlocks * Waves) {
-        const auto source = phase_source_token<ranks>(index, source_start, source_count);
+        const auto source = phase_source_token(index, source_start, source_count, ranks);
         const uint64_t route_base =
             (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
         if (lane < topk) {
@@ -283,7 +295,7 @@ void mega_moe_fp8_kernel_decode_phased(
         const uint32_t pool_start = phase_inclusive_sum(padded_count) - padded_count;
         using Vector = int32_t __attribute__((vector_size(16)));
         for (uint32_t index = block + wave * kBlocks; index < total_source_tokens; index += kBlocks * Waves) {
-            const auto source = phase_source_token<ranks>(index, source_start, source_count);
+            const auto source = phase_source_token(index, source_start, source_count, ranks);
             const uint64_t route_base =
                 (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
             const uint64_t destination_route = lane < topk ? routes[route_base + lane] : UINT64_MAX;
@@ -354,14 +366,14 @@ void mega_moe_fp8_kernel_decode_phased(
         const uint32_t wide_tasks = kSchedule == DecodeG1Schedule::WideWithNarrowTail && remaining <= kBlocks / 2
             ? total - remaining : total;
         for (uint32_t index = block; index < wide_tasks; index += kBlocks) {
-            const auto gemm_tile = phase_gemm_tile<experts_per_rank, g1_columns, 2 * intermediate, rows>(
-                index, count, group_start, start);
+            const auto gemm_tile = phase_gemm_tile(index, count, group_start, start,
+                experts_per_rank, g1_columns, 2 * intermediate, rows);
             run_tile(std::integral_constant<uint32_t, g1_columns>{}, gemm_tile, gemm_tile.column);
         }
         if constexpr (kSchedule == DecodeG1Schedule::WideWithNarrowTail) {
             if (block < 2 * (total - wide_tasks)) {
-                const auto gemm_tile = phase_gemm_tile<experts_per_rank, g1_columns, 2 * intermediate, rows>(
-                    wide_tasks + block / 2, count, group_start, start);
+                const auto gemm_tile = phase_gemm_tile(wide_tasks + block / 2, count, group_start, start,
+                                                       experts_per_rank, g1_columns, 2 * intermediate, rows);
                 constexpr uint32_t tail_columns = g1_columns / 2;
                 run_tile(std::integral_constant<uint32_t, tail_columns>{}, gemm_tile,
                          gemm_tile.column + block % 2 * tail_columns);
@@ -427,8 +439,8 @@ void mega_moe_fp8_kernel_decode_phased(
         const uint32_t total = __shfl(prefix, kWarpSize - 1, kWarpSize);
         uint64_t compute_ticks = 0, scatter_ticks = 0;
         for (uint32_t index = block; index < total; index += kBlocks) {
-            const auto gemm_tile = phase_gemm_tile<experts_per_rank, g2_columns, hidden, rows>(
-                index, count, group_start, start);
+            const auto gemm_tile = phase_gemm_tile(index, count, group_start, start,
+                experts_per_rank, g2_columns, hidden, rows);
             const uint64_t compute_begin = phase_profile_clock(profile);
             constexpr uint32_t math_waves = g2_columns / 32 < Waves ? g2_columns / 32 : Waves;
             decode_pair32::tile<hidden, intermediate, g2_columns, false, false, math_waves,
@@ -466,8 +478,9 @@ void mega_moe_fp8_kernel_decode_phased(
     __threadfence_system();
     phase_profile_stamp(profile, 13);
     if constexpr (kFuseCompletion) {
-        phase_complete_ranks<kBlocks, experts_per_rank, ranks>(
-            workspace.template get_grid_sync_count_ptr<0>(), workspace, signal_buffers, rank_idx, profile);
+        phase_complete_ranks<kBlocks>(
+            workspace.template get_grid_sync_count_ptr<0>(), workspace, signal_buffers,
+            rank_idx, experts_per_rank, ranks, profile);
         phase_profile_stamp(profile, 5);
     } else {
         phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
