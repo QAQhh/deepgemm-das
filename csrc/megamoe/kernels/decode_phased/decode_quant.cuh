@@ -30,16 +30,16 @@ __device__ __forceinline__ float decode_quant_clamp(float value, float limit) {
 // Waves  : rows processed in parallel per call
 // QuantMode: 0 -> 448/amax, 1 -> rcpf(scale), 2 -> 1/scale, 3 -> amax/448
 template <uint32_t Width, uint32_t Waves = 16, uint32_t QuantMode = 0,
-          uint32_t ScaleStride = 1>
+          uint32_t ScaleStride = 1, uint32_t Lanes = kWarpSize>
 __device__ __forceinline__ void quantize_decode_l1_rows(
     const uint16_t* activation, uint8_t* output, float* scales, uint32_t valid_rows,
     uint32_t first_row = UINT32_MAX) {
     using Packed = uint32_t __attribute__((vector_size(16)));
     constexpr uint32_t columns_per_lane = 8;
-    constexpr uint32_t vectors_per_lane = Width / (kWarpSize * columns_per_lane);
-    static_assert(Width % (kWarpSize * columns_per_lane) == 0);
-    const uint32_t lane = threadIdx.x % kWarpSize;
-    const uint32_t initial_row = first_row == UINT32_MAX ? threadIdx.x / kWarpSize : first_row;
+    constexpr uint32_t vectors_per_lane = Width / (Lanes * columns_per_lane);
+    static_assert(Width % (Lanes * columns_per_lane) == 0);
+    const uint32_t lane = threadIdx.x % Lanes;
+    const uint32_t initial_row = first_row == UINT32_MAX ? threadIdx.x / Lanes : first_row;
     for (uint32_t row = initial_row; row < valid_rows; row += Waves) {
         auto* values = reinterpret_cast<const Packed*>(activation + row * Width);
         auto* quantized = reinterpret_cast<uint2*>(output + row * Width);
@@ -47,7 +47,7 @@ __device__ __forceinline__ void quantize_decode_l1_rows(
         uint32_t magnitude = 0;
         #pragma unroll
         for (uint32_t i = 0; i < vectors_per_lane; ++i)
-            loaded[i] = __builtin_nontemporal_load(values + lane + i * kWarpSize);
+            loaded[i] = __builtin_nontemporal_load(values + lane + i * Lanes);
         #pragma unroll
         for (uint32_t i = 0; i < vectors_per_lane; ++i) {
             #pragma unroll
@@ -57,7 +57,7 @@ __device__ __forceinline__ void quantize_decode_l1_rows(
             }
         }
         #pragma unroll
-        for (uint32_t mask = kWarpSize / 2; mask; mask /= 2)
+        for (uint32_t mask = Lanes / 2; mask; mask /= 2)
             magnitude = max(magnitude, __shfl_xor(magnitude, mask));
         const float amax = fmaxf(__uint_as_float(magnitude << 16), 1.0e-10f);
         const float scale = QuantMode == 3 ? amax / 448.0f : amax * (1.0f / 448.0f);
@@ -81,7 +81,7 @@ __device__ __forceinline__ void quantize_decode_l1_rows(
                 const auto fp8 = __hip_cvt_float2_to_fp8x2(values2, __HIP_SATFINITE, __HIP_E4M3);
                 packed[j / 2] |= static_cast<uint32_t>(__builtin_bit_cast(uint16_t, fp8)) << ((j % 2) * 16);
             }
-            quantized[lane + i * kWarpSize] = make_uint2(packed[0], packed[1]);
+            quantized[lane + i * Lanes] = make_uint2(packed[0], packed[1]);
         }
     }
 }

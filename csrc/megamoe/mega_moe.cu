@@ -600,10 +600,10 @@ static void fp8_mega_moe_launch(
     const size_t expert_count_bytes = static_cast<size_t>(num_experts) * sizeof(uint32_t);
     const size_t expert_count_aligned = ((expert_count_bytes + 255) / 256) * 256;
 
-    // Decode phased backend: 8 KB dynamic smem.  The 16x128 A staging buffer
-    // (2 stages) and the 16x256 BF16 scatter tile share the same region -- the
+    // Decode phased backend: 8 KB (BM16) or 16 KB (BM32) dynamic smem.  The
+    // A staging buffer and the BF16 scatter tile share the same region -- the
     // scatter reads it only after the tile's last LDS barrier.
-    constexpr size_t smem_bytes_decode = 16 * 256 * sizeof(hip_bfloat16);
+    constexpr size_t smem_bytes_decode_16 = 16 * 256 * sizeof(hip_bfloat16);
 
     // Scatter address fast path is permanently enabled (LDS peer_delta[]):
     // verified no regression and 2~3% win across 1~4096 tokens.
@@ -721,26 +721,74 @@ static void fp8_mega_moe_launch(
     // Structure-level alternative to the unified LL path for very small token
     // counts: 3 CTAs/CU, whole-grid phase barriers, source-driven dispatch and
     // the 7D pair32 weight gather.  It is a PREFERENCE, not a replacement:
-    // any mismatch falls back to the unified path, and the caller can force
-    // that with DG_MEGA_DECODE_PHASED=0.
-    //   DG_MEGA_DECODE_PHASED    0 disables it (old unified LL/HT flow)
-    //   DG_MEGA_DECODE_MAX_CAP   advisory capacity bound (64)
-    //   DG_MEGA_DECODE_VARIANT   "phased" = Step5 baseline, default = the
-    //                            best measured Step5 schedule
-    //                            (packed-row scatter + fused completion)
+    // any mismatch falls back to the unified path.
+    //
+    // Initial ON/OFF state:
+    //   MEGAMOE_W8A8_DECODE_OPT_ENABLE=1  force ON
+    //   MEGAMOE_W8A8_DECODE_OPT_ENABLE=0  force OFF
+    //   unset/empty              auto: ON when num_max_tokens_per_rank is
+    //                            <= MEGAMOE_W8A8_DECODE_OPT_THRESHOLD (256)
+    // After that the usual shape/topology/weight checks decide whether the
+    // compiled decode instance can actually run.
+    //   MEGAMOE_W8A8_DECODE_OPT_THRESHOLD  auto-enable capacity threshold (256)
+    //   DG_MEGA_DECODE_MAX_CAP           advisory warning bound (256)
+    //   DG_MEGA_DECODE_VARIANT           "phased" = Step5 baseline, default =
+    //                                    the best measured Step5 schedule
+    //                                    (packed-row scatter + fused completion)
+    const char* decode_env = std::getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE");
+    const bool decode_env_set =
+        decode_env != nullptr && decode_env[0] != '\0';
     const bool decode_env_on =
-        !std::getenv("DG_MEGA_DECODE_PHASED") ||
-        std::atoi(std::getenv("DG_MEGA_DECODE_PHASED")) != 0;
+        decode_env_set && std::atoi(decode_env) != 0;
+    const char* decode_threshold_env =
+        std::getenv("MEGAMOE_W8A8_DECODE_OPT_THRESHOLD");
+    int64_t decode_threshold = 256;
+    if (decode_threshold_env != nullptr) {
+        char* end = nullptr;
+        const long long parsed =
+            std::strtoll(decode_threshold_env, &end, 10);
+        if (end != decode_threshold_env && *end == '\0' && parsed >= 0) {
+            decode_threshold = static_cast<int64_t>(parsed);
+        }
+    }
+    const bool decode_auto_on =
+        !decode_env_set &&
+        static_cast<int64_t>(num_max_tokens_per_rank) <= decode_threshold;
+    const bool decode_requested = decode_env_on || decode_auto_on;
+    // BM32 wins clearly at 96/128 and is neutral at 64; keep BM16 at the
+    // low-token end where the extra 16 rows only add staging/register pressure.
+    // Shape thresholds from the nmz-21 sweep:
+    //   step5:      64 (T32 BM16 wins by ~0.7%)
+    //   V4.1 k6/k3: 96 (T32/T64 within noise; K3 below 32 was not swept,
+    //                   so keep it on BM16 rather than extrapolating)
+    // DG_MEGA_DECODE_BM=16/32 remains an explicit override for A/B.
+    const char* decode_bm_env = std::getenv("DG_MEGA_DECODE_BM");
+    const uint32_t decode_bm32_min_tokens =
+        (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) ? 64u : 96u;
+    const bool decode_bm32 = decode_bm_env != nullptr
+        ? std::atoi(decode_bm_env) != 16
+        : static_cast<uint32_t>(num_max_tokens_per_rank) >= decode_bm32_min_tokens;
+    const size_t smem_bytes_decode =
+        decode_bm32 ? 32 * 256 * sizeof(hip_bfloat16) : smem_bytes_decode_16;
     // Advisory capacity bound only: the buffer tail and the pair32 weights are
-    // already sized/packed from the same env+shape decision, so switching the
-    // backend here on capacity alone would desynchronise them.  Exceeding it
-    // prints a warning once per rank instead (see below).
+    // already sized/packed from the same env/capacity+shape decision, so
+    // switching the backend here on capacity alone would desynchronise them.
+    // Exceeding it prints a warning once per rank instead (see below).
     const int64_t decode_max_cap = std::getenv("DG_MEGA_DECODE_MAX_CAP")
-        ? std::atoll(std::getenv("DG_MEGA_DECODE_MAX_CAP")) : 64;
-    bool use_decode_phased = decode_env_on && !is_int8 &&
-        num_ranks == 8 && num_topk == 8 &&
-        hidden == 4096 && intermediate_hidden == 1536 &&
-        num_experts_per_rank == 44 && pair32_weights && decode_buffer;
+        ? std::atoll(std::getenv("DG_MEGA_DECODE_MAX_CAP")) : 256;
+    // Decode-capable shapes.  Keep this list in sync with Python
+    // _DECODE_PHASED_SHAPES and LAUNCH_MEGA_MOE_DECODE below.  Expert/rank
+    // counts are NOT fixed here: exact topologies take <EPR,NR> decode
+    // instances, every other compatible topology takes the generic <0,0>
+    // decode instance with runtime topology.
+    const bool decode_shape_ok =
+        (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) ||
+        (num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304) ||
+        (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304);
+    bool use_decode_phased = decode_requested && !is_int8 &&
+        num_ranks > 0 && num_experts_per_rank > 0 &&
+        num_ranks <= kWarpSize && num_experts_per_rank <= kWarpSize &&
+        decode_shape_ok && pair32_weights && decode_buffer;
     if (use_decode_phased && use_ring_buffer) {
         // The phased pool addressing assumes a full (non-ring) L1 staging area.
         use_decode_phased = false;
@@ -758,11 +806,11 @@ static void fp8_mega_moe_launch(
         if (!cap_warned) {
             cap_warned = true;
             fprintf(stderr,
-                "[megamoe][WARNING] DG_MEGA_DECODE_PHASED is enabled but "
+                "[megamoe][WARNING] MEGAMOE_W8A8_DECODE_OPT_ENABLE is enabled but "
                 "num_max_tokens_per_rank=%d exceeds DG_MEGA_DECODE_MAX_CAP=%lld; "
                 "the decode phased kernel is tuned for small token counts, "
                 "expect lower throughput at this capacity "
-                "(DG_MEGA_DECODE_PHASED=0 switches to the unified LL/HT flow).\n",
+                "(MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 switches to the unified LL/HT flow).\n",
                 num_max_tokens_per_rank, static_cast<long long>(decode_max_cap));
             fflush(stderr);
         }
@@ -772,10 +820,11 @@ static void fp8_mega_moe_launch(
     if (pair32_weights && !use_decode_phased) {
         TORCH_CHECK(false,
             "pair32 (7D) MegaMoE weights require the decode phased kernel, which "
-            "is not active: DG_MEGA_DECODE_PHASED=0, num_ranks!=8, topk!=8, "
-            "hidden/ih/epr != 4096/1536/44, is_int8=1, the L1 ring buffer is "
-            "enabled, or the SymmBuffer was created without the decode tail. "
-            "Set DG_MEGA_DECODE_PHASED=0 and re-pack the weights ("
+            "is not active: MEGAMOE_W8A8_DECODE_OPT_ENABLE=0, capacity is above "
+            "MEGAMOE_W8A8_DECODE_OPT_THRESHOLD in auto mode, the shape/topology "
+            "is not decode-capable, is_int8=1, the L1 ring buffer is enabled, "
+            "or the SymmBuffer was created without the decode tail. "
+            "Set MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 and re-pack the weights ("
             "transform_weights_for_mega_moe then emits the w6 layout) to use "
             "the unified path instead.");
     }
@@ -877,6 +926,18 @@ static void fp8_mega_moe_launch(
         } else {
             n_disp_sms = (num_ranks >= 8) ? 4 : 2;
         }
+    }
+
+    // step5 (topk8 / hidden 4096 / ih 1536) on the W16 L1+L2 path (1024/16-warp
+    // both stages) prefers the widest kept dispatch count: measured 2026-11-20
+    // on 8x64CU against ndisp=4 -> -7.0% balanced 8192, -3.4% balanced 4096,
+    // -11.0% skewed 8192, -7.5% skewed 4096; ndisp=2 collapses (8K 37.6ms).
+    // The table above was tuned for the 8/12-wave GEMM, where more dispatch
+    // blocks steal consumer throughput; with 1024-thread blocks the dispatch
+    // phase is proportionally cheaper, so 6 wins.  Env still overrides.
+    if (std::getenv("DG_MEGA_NDISP_SMS") == nullptr && use_ht &&
+        num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) {
+        n_disp_sms = 6;
     }
 
     // ---- Per-family GEMM config -----------------------------------------
@@ -1027,18 +1088,31 @@ static void fp8_mega_moe_launch(
     // only ~+1% under hot2 (vs +5~6% for the old 12-wave), see perf_history
     // 续8/续9.  DG_MEGA_HT_L1W16=0 restores the 8-wave L1.  Shape gates are
     // unconditional so an env value can only switch a valid instance off/on.
-    const bool l1w16_shape_ok = is_hy4_shape && (block_m_ht == 128) &&
-        !is_int8 && (2 * intermediate_hidden) % 1024 == 0 &&
+    // W16 geometry: 1024-wide L1 tiles tile 2*ih and the 512 group tiles ih.
+    // hy4 (4096/2048) and step5 (3072/1536) satisfy it; V4.1 (4608/2304) does
+    // not (ih % 512 != 0), so no shape whitelist is needed for correctness --
+    // the explicit default-on list below keeps other eligible shapes (7168/
+    // 3072, 4096/2048) on their previously measured path until they get their
+    // own regression run.
+    const bool l1w16_shape_ok = (block_m_ht == 128) && !is_int8 &&
+        (2 * intermediate_hidden) % 1024 == 0 &&
         intermediate_hidden % 512 == 0;
+    const bool is_step5_shape = (num_topk == 8 && hidden == 4096 &&
+                                 intermediate_hidden == 1536);
+    const bool l1w16_default_on = is_hy4_shape || is_step5_shape;
     // Capacity gate: the 4 x 1024-wide tiles need enough m-blocks per expert to
     // fill 16 warps.  Same-batch A/B (perf_history 续10): +21% at 128, +22% at
     // 256, -1.8% at 512, -4.9% at 1024, -11.5% at 2048 (balanced), so 1024 is
-    // the first clearly positive bucket.  DG_MEGA_HT_L1W16_MIN_TOKENS overrides.
+    // the first clearly positive bucket.  step5 routes fewer rows per expert
+    // (0.182*T vs hy4's 0.25*T), so its default starts one notch higher.
+    // DG_MEGA_HT_L1W16_MIN_TOKENS overrides both.
     const int64_t l1w16_min_tokens = std::getenv("DG_MEGA_HT_L1W16_MIN_TOKENS")
-        ? std::atoll(std::getenv("DG_MEGA_HT_L1W16_MIN_TOKENS")) : 1024;
+        ? std::atoll(std::getenv("DG_MEGA_HT_L1W16_MIN_TOKENS"))
+        : (is_step5_shape ? 2048 : 1024);
     const bool use_l1w16 = l1w16_shape_ok &&
         (sel_tokens >= l1w16_min_tokens) &&
-        ((l1w16_env != nullptr) ? (std::atoi(l1w16_env) != 0) : true);
+        ((l1w16_env != nullptr) ? (std::atoi(l1w16_env) != 0)
+                                : l1w16_default_on);
     // W16 + L2-W12X: L1 1024/16w (4 tiles) and L2 768/12w (8 tiles, 6144 =
     // 8x768, no tail).  L2 widening measured -1.5..-3.1% under skew (续6) and
     // should cancel the last ~1% W16 loss at 2048/4096; group stays 512.
@@ -1053,8 +1127,16 @@ static void fp8_mega_moe_launch(
     // first 8 warps compute and the remaining columns hold stale scratch.
     // Shares the W16 shape/capacity gates; env-only and default off.
     const char* w16l2w16_env = std::getenv("DG_MEGA_HT_W16_L2W16");
+    // step5 (hidden 4096 = 4x1024, L2 K = ih = 1536 short) measurably prefers
+    // the 1024/16-warp L2: -5.3% balanced 8192 / -6.9% skew 4096 vs the 512/8w
+    // L2 (perf_history 2026-11-20), i.e. the opposite sign from hy4 (+3.5%).
+    // The short L2 K makes the per-pass prologue/epilogue share bigger than the
+    // extra fragment pressure, which is exactly the hypothesis recorded in
+    // step5_gemm_wave_tuning_plan.md §0.4.  hy4 keeps the env-only default.
+    const bool w16l2w16_default_on = is_step5_shape;
     const bool use_w16_l2w16 = use_l1w16 &&
-        (w16l2w16_env != nullptr) && (std::atoi(w16l2w16_env) != 0) &&
+        ((w16l2w16_env != nullptr) ? (std::atoi(w16l2w16_env) != 0)
+                                   : w16l2w16_default_on) &&
         (hidden % 1024 == 0);
 
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
@@ -1101,8 +1183,8 @@ static void fp8_mega_moe_launch(
     size_t cfg_smem;
 #if !defined(DG_MEGA_SKIP_HT) && !defined(DG_MEGA_SKIP_LL)
     if (use_decode_phased) {
-        // 16-row tiles, 256-wide G2, 256 threads (4 waves), 8 KB smem.
-        cfg_bm = 16; cfg_bn = 256; cfg_lb = 256;
+        // 16/32-row tiles, 256-wide G2, 256 threads (4 waves).
+        cfg_bm = decode_bm32 ? 32 : 16; cfg_bn = 256; cfg_lb = 256;
         cfg_math = 4; cfg_smem = smem_bytes_decode;
     } else if (use_ht) {
         cfg_bm = block_m_ht; cfg_bn = block_n_ht; cfg_lb = ht_lb;
@@ -1120,7 +1202,7 @@ static void fp8_mega_moe_launch(
     cfg_smem = smem_bytes_ht;
 #else
     if (use_decode_phased) {
-        cfg_bm = 16; cfg_bn = 256; cfg_lb = 256;
+        cfg_bm = decode_bm32 ? 32 : 16; cfg_bn = 256; cfg_lb = 256;
         cfg_math = 4; cfg_smem = smem_bytes_decode;
     } else {
         cfg_bm = block_m_tile; cfg_bn = 256; cfg_lb = ll_lb;
@@ -1443,6 +1525,29 @@ static void fp8_mega_moe_launch(
             LAUNCH_BN768_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
             LAUNCH_BN768_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
+    // BN512 selection chain WITHOUT the W16 family: 768-wide W12-P first (when
+    // 2*ih tiles by it), else the 128-divisible L1W12 variants, else plain
+    // BN512/8 warps.  Extracted so the W16 branch can fall back to it when a
+    // runtime knob is off.
+    #define LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
+        do { \
+            /* W12P is default-on for every dispatch count LAUNCH_HT_FOR_SMS \
+               uses ({2,4,6}); no per-NDISP gate is needed here -- the \
+               caller macro is the only source of NDISP values. */ \
+            if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
+                if (use_w12p) { LAUNCH_W12P_SEL(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+            else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
+                if (use_l1w12_mix) { \
+                    LAUNCH_BN512_L1W12_MIX_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if (use_l1w12_tail12) { \
+                    LAUNCH_BN512_L1W12_G128_TAIL12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if (use_l1w12) { \
+                    LAUNCH_BN512_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+            else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+        } while (0)
+
     #define LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
         if (block_m_ht == 128 && block_n_ht == 768) { \
             /* L2-W12X: L2 runs 768-wide / 12 warps.  The L1 pass is 768 wide \
@@ -1458,30 +1563,26 @@ static void fp8_mega_moe_launch(
                 else { TORCH_CHECK(false, "L2W12 BN768 needs 2*ih % 512 == 0 or DG_MEGA_HT_L1W12=1"); } } \
             else { TORCH_CHECK(false, "L2W12 BN768 requires 2*ih % 768 == 0 (L1 768) or 2*ih % 512 == 0 (L1 512)"); } } \
         else if (block_m_ht == 128 && block_n_ht == 512) { \
-            /* The 768-column L1 pass only tiles ih=2304/3072 (2*ih % 768 == 0). \
-               Other shapes must not even instantiate it -- a runtime if() would \
-               still instantiate both sides and trip the tile asserts. */ \
-            /* W12P is default-on for every dispatch count LAUNCH_HT_FOR_SMS \
-               uses ({2,4,6}); no per-NDISP gate is needed here -- the \
-               caller macro is the only source of NDISP values. */ \
-            if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
-                if (use_w12p) { LAUNCH_W12P_SEL(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
-            else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
+            /* The W16 family is selected FIRST and its geometry predicate is \
+               orthogonal to the 768 one: step5 (2*ih = 3072 = 4x768 = 3x1024, \
+               ih 1536 = 3x512) satisfies both, and with the old ordering the \
+               W12P predicate won at compile time so the W16 branches were \
+               never even instantiated for it (hy4 only reached them because \
+               4096 % 768 != 0).  W16 geometry: 2*ih % 1024 == 0 and \
+               ih % 512 == 0 (group 512). */ \
+            if constexpr ((2 * (IH)) % 1024 == 0 && (IH) % 512 == 0) { \
                 if (use_w16_l2w16) { \
-                    LAUNCH_W16_L2W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                    if constexpr ((HIDDEN) % 1024 == 0) { \
+                        LAUNCH_W16_L2W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                    else { LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
                 else if (use_w16_l2w12) { \
-                    LAUNCH_W16_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                    if constexpr ((HIDDEN) % 768 == 0) { \
+                        LAUNCH_W16_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                    else { LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
                 else if (use_l1w16) { \
                     LAUNCH_BN512_L1W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                else if (use_l1w12_mix) { \
-                    LAUNCH_BN512_L1W12_MIX_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                else if (use_l1w12_tail12) { \
-                    LAUNCH_BN512_L1W12_G128_TAIL12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                else if (use_l1w12) { \
-                    LAUNCH_BN512_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
-            else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+                else { LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+            else { LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
         /* env-only variants (DG_MEGA_HT_BM / DG_MEGA_HT_4W / DG_MEGA_HT_BN), */ \
         /* never auto-selected -- commented out to cut template instantiations: */ \
         /* else if (block_m_ht == 128 && use_4warp_gemm) { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
@@ -1502,18 +1603,21 @@ static void fp8_mega_moe_launch(
         /* else if (block_m_ht == 64) { LAUNCH_MEGA_MOE_HT_SPLIT_BM64(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
         else { TORCH_CHECK(false, "HT compiled config is BM128/BN512 or BM64/BN512; got bm=", block_m_ht, " bn=", block_n_ht); }
 
-    // HT dispatch SM counts kept instantiated: {2, 4, 6} (post-12-wave sweep
-    // in megamoe/perf_history.md: the heuristic auto-selects 2/4; 6 is kept
-    // as the env-reachable runner-up band; 3/5/7/8 never beat 4 outside
-    // noise and are pruned).  Every kept value has BOTH the BN512/8-warp
-    // instance and (where the 768-column pass tiles) the W12P/12-wave one.
-    // Values outside {2,4,6} TORCH_CHECK.
+    // HT dispatch SM counts kept instantiated: {2, 4, 6, 8}.  The {2,4,6} set
+    // came from the 8/12-wave sweeps in megamoe/perf_history.md (3/5/7 never
+    // beat 4 outside noise and stay pruned).  8 was pruned back then but is
+    // back as a re-sweep value: on the 16-warp W16 path the dispatch phase is
+    // proportionally cheaper, and step5 already flipped 4 -> 6 (perf_history
+    // 2026-11-20).  Every kept value carries BOTH the BN512/8-warp instance and
+    // (where the 768/1024-column pass tiles) the 12/16-wave ones.
+    // Values outside the kept set TORCH_CHECK.
     #define LAUNCH_HT_FOR_SMS(NUM_SMS, TOPK, HIDDEN, IH, EPR, NR) \
         do { \
             if (n_disp_sms == 2) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 2, EPR, NR); } \
             else if (n_disp_sms == 4) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 4, EPR, NR); } \
             else if (n_disp_sms == 6) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 6, EPR, NR); } \
-            else { TORCH_CHECK(false, "HT dispatch SM count not instantiated (kept: 2/4/6): ", n_disp_sms); } \
+            else if (n_disp_sms == 8) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 8, EPR, NR); } \
+            else { TORCH_CHECK(false, "HT dispatch SM count not instantiated (kept: 2/4/6/8): ", n_disp_sms); } \
         } while (0)
 #endif // DG_MEGA_SKIP_HT
 
@@ -1618,43 +1722,69 @@ static void fp8_mega_moe_launch(
 #endif // DG_MEGA_SKIP_LL
 
     // ---- Decode phased launch (3 CTAs/CU x 256 threads) -------------------
-    // Instantiated shapes: one row per decode-capable model.  The Step5 row is
-    // the only one for now; adding another model means adding one `if constexpr`
-    // arm below plus a matching row in DG_MEGA_DISPATCH_TABLE.
+    // Instantiated shapes: one row per decode-capable model (Step5 and V4.1
+    // topk6/topk3).  Adding another model means adding one `if constexpr` arm below
+    // plus a matching row in DG_MEGA_DISPATCH_TABLE.
 #if !defined(DG_MEGA_SKIP_DECODE)
-    #define DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, SCHED_, PACKED_, FUSED_) \
+    #define DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, SCHED_, PACKED_, FUSED_) \
         do { \
             constexpr uint32_t decode_blocks = 3u * static_cast<uint32_t>(NUM_SMS); \
             static_assert(decode_blocks % 3u == 0 && decode_blocks <= 65535u, \
                           "decode grid must be a multiple of 3 CTAs/CU"); \
+            constexpr size_t decode_smem = \
+                static_cast<size_t>(BM_) * 256 * sizeof(hip_bfloat16); \
             auto decode_kernel = mega_moe_fp8_kernel_decode_phased< \
-                TOPK_, H_, IH_, EPR_, NR_, decode_blocks, SCHED_, PACKED_, FUSED_>; \
+                TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_>; \
             int decode_resident = 0; \
             TORCH_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor( \
-                            &decode_resident, decode_kernel, 256, smem_bytes_decode) == hipSuccess \
+                            &decode_resident, decode_kernel, 256, decode_smem) == hipSuccess \
                         && decode_resident >= 3, \
                         "decode phased kernel needs three resident CTAs per CU (got ", \
                         decode_resident, ")"); \
             uint64_t* decode_prof = mega_moe_prof_ptr(decode_blocks, y.options()); \
             hipLaunchKernelGGL(decode_kernel, dim3(decode_blocks), dim3(256), \
-                               smem_bytes_decode, stream, \
+                               decode_smem, stream, \
                                DG_MEGA_LAUNCH_ARGS, decode_prof); \
         } while (0)
     // Default variant == the best measured Step5 schedule (packed-row scatter +
     // fused completion).  DG_MEGA_DECODE_VARIANT=phased reproduces the plain
     // Step5 baseline for same-run A/B.
+    #define DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_) \
+        do { \
+            const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT"); \
+            if (decode_variant != nullptr && std::strcmp(decode_variant, "phased") == 0) { \
+                DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, \
+                    DecodeG1Schedule::Narrow, false, false); \
+            } else { \
+                DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, \
+                    DecodeG1Schedule::Narrow, true, true); \
+            } \
+        } while (0)
+    #define DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \
+        do { \
+            if (decode_bm32) { \
+                DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, 32); \
+            } else { \
+                DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, 16); \
+            } \
+        } while (0)
     #define LAUNCH_MEGA_MOE_DECODE(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_) \
         do { \
             if constexpr ((TOPK_) == 8 && (H_) == 4096 && (IH_) == 1536 && \
                           (EPR_) == 44 && (NR_) == 8) { \
-                const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT"); \
-                if (decode_variant != nullptr && std::strcmp(decode_variant, "phased") == 0) { \
-                    DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, \
-                        DecodeG1Schedule::Narrow, false, false); \
-                } else { \
-                    DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, \
-                        DecodeG1Schedule::Narrow, true, true); \
-                } \
+                DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_); \
+            } else if constexpr ((TOPK_) == 6 && (H_) == 5120 && (IH_) == 2304 && \
+                                 ((EPR_) == 48 || (EPR_) == 52) && (NR_) == 8) { \
+                DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_); \
+            } else if constexpr ((TOPK_) == 3 && (H_) == 5120 && (IH_) == 2304 && \
+                                 ((EPR_) == 16 || (EPR_) == 20) && (NR_) == 8) { \
+                DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_); \
+            } else if constexpr (((TOPK_) == 8 && (H_) == 4096 && (IH_) == 1536) || \
+                                 ((TOPK_) == 6 && (H_) == 5120 && (IH_) == 2304) || \
+                                 ((TOPK_) == 3 && (H_) == 5120 && (IH_) == 2304)) { \
+                /* Generic <0,0> decode fallback: runtime experts-per-rank and \
+                   rank count, mirroring the unified topology fallback. */ \
+                DG_MEGA_DECODE_LAUNCH_VARIANT(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_); \
             } else { \
                 TORCH_CHECK(false, "no decode phased instance for " \
                             "(topk, hidden, ih, experts_per_rank, ranks) = (", \

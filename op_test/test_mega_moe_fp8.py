@@ -1436,6 +1436,12 @@ def test(
     # NV-style weight transform: gate/up interleave (granularity 8) +
     # Marlin w6 pack; returns (w6, sf) tuples consumed by fp8_mega_moe.
     print(f"[rank {rank_idx}] >>> preparing MegaMoE weights (transform_weights_for_mega_moe)", flush=True)
+    # This test packs weights BEFORE creating SymmBuffer, so it must publish
+    # the capacity explicitly; otherwise transform_weights_for_mega_moe falls
+    # back to the default 256 and may pick a different layout than the buffer.
+    # If your flow creates SymmBuffer first, its __init__ already records the
+    # capacity via set_megamoe_w8a8_decode_opt_max_tokens, and this call is unnecessary.
+    megamoe.set_megamoe_w8a8_decode_opt_max_tokens(max_tokens)
     transformed_l1_weights, transformed_l2_weights = \
         megamoe.transform_weights_for_mega_moe(
             (l1_weights_fp8, l1_weights_sf),

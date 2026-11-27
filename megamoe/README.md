@@ -166,7 +166,7 @@ PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_fp8.py 4 
   | `normal` | 强制 normal / HT ref |
 
   日志 `[REF-FW] DG_REF_MODE=ll -> low_latency` 可确认实际选择。
-- **fused kernel** 由 C++ host launcher 按 `expected_tokens_per_expert` 自动分档（`mega_moe.cu:580-631`）：`<=12` → LL BM16、`<=24` → LL BM32、`<=56` → HT BM64、`>56` → HT BM128；覆盖阈值 `DG_MEGA_HT_EXPECTED` 默认 **13.0**，Python 侧没有阈值。若 `DG_MEGA_DECODE_PHASED=1` 且命中 §5 的 shape，则 **decode phased 优先于该分档**（权重已按 pair32 打包，不能再进 HT）。
+- **fused kernel** 由 C++ host launcher 按 `expected_tokens_per_expert` 自动分档（`mega_moe.cu:580-631`）：`<=12` → LL BM16、`<=24` → LL BM32、`<=56` → HT BM64、`>56` → HT BM128；覆盖阈值 `DG_MEGA_HT_EXPECTED` 默认 **13.0**，Python 侧没有阈值。若 decode 被显式打开（`MEGAMOE_W8A8_DECODE_OPT_ENABLE=1`），或未设置时容量 `<= MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` 且命中 §5 的 shape，则 **decode phased 优先于该分档**（权重已按 pair32 打包，不能再进 HT）。
 
 因此默认路径下 `32` token 走 LL、`4096` token 走 HT；D 端开启 decode 后两者都由 phased kernel 处理。
 
@@ -211,8 +211,9 @@ PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_fp8.py 4 
 | `DG_MEGA_PEER_MEMORY` | 选择 IPC / fabric（见 4.2） |
 | `MEGAMOE_HCU_PEER_MEMORY` | 上者的兼容别名 |
 | `DG_MEGA_CFG_ALLGATHER` / `DG_MEGA_TOPK_STATS` | token 总数 all-gather / topk 统计 |
-| `DG_MEGA_DECODE_PHASED` | `1`（默认）选择 decode phased 后端，`0` 强制原 unified LL/HT + w6（见 §5） |
-| `DG_MEGA_DECODE_MAX_CAP` | 容量告警阈值（默认 64），**只告警不切换后端**；建议按 §5 实测设置 |
+| `MEGAMOE_W8A8_DECODE_OPT_ENABLE` | 不设置时按容量自动：`num_max_tokens_per_rank <= threshold` 开启；`1` 强制开，`0` 强制原 unified LL/HT + w6（见 §5） |
+| `MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` | 自动开启的容量阈值（默认 256） |
+| `DG_MEGA_DECODE_MAX_CAP` | 容量告警阈值（默认 256），**只告警不切换后端**；建议按 §5 实测设置 |
 | `DG_MEGA_DECODE_VARIANT` | `phased` 复现 Step5 基线调度；默认值为实测最优调度，仅作 A/B |
 
 C++ host launcher 另有一批**运行时**调优开关（`DG_MEGA_HT_EXPECTED`、`DG_MEGA_HT_BM*`、`DG_MEGA_LL_LB`、`DG_MEGA_PROF` 等，见 `mega_moe.cu:577-910`），与构建期 `DG_MEGA_BUILD_*` 是两套东西。Decode 后端与 buffer/权重打包读取同一组 env + shape 判定，详见 §5。
@@ -410,25 +411,38 @@ decode phased 是 **LL 家族在小 token decode 场景的替代实现**：源�
 3 CTA/CU、pair32 权重布局、独立量化 phase、packed scatter 与 fused completion。
 它**只替代 LL**，不替代 HT；大 token 请继续走原有 unified LL/HT 自动分档。
 
-> **仅支持 PD 分离部署中单独部署的 D 实例，在 D 端进程启动时开启。**
+> **仅支持 PD 分离部署中单独部署的 D 实例，在 D 端进程启动时决定。**
 > **PD 混合模式暂不支持**：同一实例同时承载 prefill 与 decode（或同一批请求 token 数跨越
-> LL/HT 交叉点）时不要开启，请保持 `DG_MEGA_DECODE_PHASED=0` 走 unified LL/HT + w6 权重。
+> LL/HT 交叉点）时不要开启，请保持 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=0` 走 unified LL/HT + w6 权重。
 
-原因：后端由进程级环境变量决定，权重打包（`pair32` 7D vs `w6` 6D）和 `SymmBuffer` 尾部字段
-在启动时一次性确定，运行期不能按请求切换。所有 rank 必须设置**相同** env 并使用同一份权重；
+原因：后端由进程级环境变量/容量阈值决定，权重打包（`pair32` 7D vs `w6` 6D）和 `SymmBuffer` 尾部字段
+在启动时一次性确定，运行期不能按请求切换。所有 rank 必须使用**相同**的容量和 env，并使用同一份权重；
 否则 launcher 会直接 `TORCH_CHECK` 报错，不会静默产出错误结果。
 
-当前编译实例只覆盖：**FP8、8 rank、topk=8、hidden=4096、intermediate_hidden=1536、
-每 rank 44 专家（总 352 专家）、非 INT8、非 ring**。其它 shape 即使 env 打开也会自动走原
-unified 路径，权重仍是 w6。
+当前编译实例覆盖 **FP8、非 INT8、非 ring**；decode shape 为：
+
+- step5：`topk=8 / hidden=4096 / ih=1536`
+- V4.1：`topk=6 / hidden=5120 / ih=2304`
+- V4.1 topk3：`topk=3 / hidden=5120 / ih=2304`
+
+每个 rank 的专家数支持 1..64，rank 数支持 1..64。精确 `(experts_per_rank, num_ranks)` 拓扑使用专用
+decode 实例；其它兼容拓扑回退到 generic `<0,0>` decode 实例，从 launch 参数读取运行时拓扑。
+
+其它 shape 即使 env 打开也会自动走原 unified 路径，权重仍是 w6。
 
 ### 5.2 开启方式（仅 D 实例）
 
 ```bash
-# D 实例：所有 rank 在进程启动前设置，P 实例保持默认即可
-export DG_MEGA_DECODE_PHASED=1          # 默认即为 1；0 强制原 unified LL/HT + w6
-export DG_MEGA_DECODE_MAX_CAP=64        # 仅告警阈值，建议按 §5.4 实测设置
-export DG_MEGA_DISABLE_RING=1           # decode 要求非 ring pool
+# D 实例：所有 rank 在进程启动前设置，P 实例保持默认即可。
+# 不设置 MEGAMOE_W8A8_DECODE_OPT_ENABLE 时按容量自动：
+#   num_max_tokens_per_rank <= MEGAMOE_W8A8_DECODE_OPT_THRESHOLD（默认 256）则开启。
+# 如需强制关闭：
+# export MEGAMOE_W8A8_DECODE_OPT_ENABLE=0
+# 如需强制开启（不受容量阈值限制）：
+# export MEGAMOE_W8A8_DECODE_OPT_ENABLE=1
+export MEGAMOE_W8A8_DECODE_OPT_THRESHOLD=256   # 自动开启阈值
+export DG_MEGA_DECODE_MAX_CAP=256              # 仅告警阈值
+export DG_MEGA_DISABLE_RING=1                   # decode 要求非 ring pool
 
 # A/B 用：复现 Step5 原始调度；默认调度已是最优，不要在生产设置
 # export DG_MEGA_DECODE_VARIANT=phased
@@ -440,34 +454,73 @@ export DG_MEGA_DISABLE_RING=1           # decode 要求非 ring pool
 `decode_route_buffer` 与 `decode_l1_activation_buffer`；未命中时分配量与原来逐字节相同，
 HT 部署不受影响。
 
-如果要在同一个 D 实例上切回 unified，必须设 `DG_MEGA_DECODE_PHASED=0` **并重新调用**
+如果要在同一个 D 实例上切回 unified，必须设 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=0` **并重新调用**
 `transform_weights_for_mega_moe` 生成 w6 权重；仅改 env 而不换权重会被 launcher 拒绝。
+
+#### 5.2.1 框架层调用顺序注意（sglang-das）
+
+**权重打包发生在 SymmBuffer 之前**：
+
+1. 模型加载阶段，`process_weights_after_loading` 调用
+   `build_mega_moe_experts_weights(layer)`；
+2. 该函数内部调用 `transform_weights_for_mega_moe(...)` 决定 pair32/w6；
+3. 第一次 forward 才调用 `_get_mega_moe_symm_buffer(...)` 创建 buffer。
+
+因此自动阈值模式下，权重打包时拿不到真实的 `num_max_tokens_per_rank`。如果框架不处理，
+`transform_weights_for_mega_moe` 会按默认容量 **256** 打包：
+
+- 实际容量 `<= 256`：默认值与实际一致，可以工作；
+- 实际容量 `> 256`（例如 4096）：权重被打成 pair32，但 buffer 按真实容量自动关闭 decode，
+  会变成 “pair32 权重 + 无 decode tail”，launcher 直接报错。
+
+框架层若要保持自动阈值，必须在打包权重前把真实容量同步给 DeepGEMM，例如在
+`build_mega_moe_experts_weights()` 开头加：
+
+```python
+import deepgemm.mega as _dg_mega
+
+_dg_mega.set_megamoe_w8a8_decode_opt_max_tokens(
+    envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+)
+```
+
+这样 buffer、权重打包和 launcher 会使用同一个容量。`SymmBuffer.__init__` 本身也会调用
+`set_megamoe_w8a8_decode_opt_max_tokens`，所以如果某个框架是先创建 buffer、后打包权重，就不需要额外调用。
+
+如果暂时不改框架层，则只能显式设置：
+
+- 容量 `> 256`：`MEGAMOE_W8A8_DECODE_OPT_ENABLE=0`，使用 w6 / unified；
+- 确认要 decode：`MEGAMOE_W8A8_DECODE_OPT_ENABLE=1`，此时不受容量阈值影响。
 
 ### 5.3 环境变量
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `DG_MEGA_DECODE_PHASED` | `1` | `0` 关闭 decode，回到 unified LL/HT + w6；`1` 在命中实例时使用 phased kernel |
-| `DG_MEGA_DECODE_MAX_CAP` | `64` | 容量告警阈值：超过时每个 rank 打一条 `[megamoe][WARNING]`，**不切换后端** |
+| `MEGAMOE_W8A8_DECODE_OPT_ENABLE` | 按容量自动 | `0` 关闭 decode，回到 unified LL/HT + w6；`1` 强制在命中实例时使用 phased kernel；不设置时按下一行阈值自动 |
+| `MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` | `256` | 自动开启的容量阈值：`num_max_tokens_per_rank <= 256` 时默认开启 |
+| `DG_MEGA_DECODE_MAX_CAP` | `256` | 容量告警阈值：超过时每个 rank 打一条 `[megamoe][WARNING]`，**不切换后端** |
 | `DG_MEGA_DECODE_VARIANT` | 默认（最优） | `phased` 为 Step5 基线调度，仅用于 A/B |
 | `DG_MEGA_BUILD_DECODE` | `1` | 编译期开关；`0` / `DG_MEGA_SKIP_DECODE=1` 不编入 decode 实例 |
 
-`DG_MEGA_DECODE_MAX_CAP` 不参与后端选择：权重和 buffer 是按 env+shape 决定的，若运行期因容量
-自动回退到 unified，就会用 pair32 权重喂 w6 kernel，属于静默错结果。因此容量超限只告警。
+`DG_MEGA_DECODE_MAX_CAP` 不参与后端选择：权重和 buffer 是按 env + 容量阈值 + shape 决定的，
+若运行期因容量自动回退到 unified，就会用 pair32 权重喂 w6 kernel，属于静默错结果。
+因此容量超限只告警，真正改变后端的是 `MEGAMOE_W8A8_DECODE_OPT_ENABLE` / 阈值。
 
 ### 5.4 实测性能与容量建议
 
-s5（8 rank × 64CU，step5 shape，2 轮，取每 rank median 的中位数）：
+s7（8 rank × 64CU，`dev_llbn512_1126`，2 轮，取每 rank median 的中位数；单位 ms）：
 
-| tok/rank | decode phased | unified | 更快方 |
-|---|---|---|---|
-| 1 / 8 / 16 / 32 / 64 | 0.18 / 0.42 / 0.52 / 0.53 / 0.59 ms | 0.24 / 0.50 / 0.61 / 0.62 / 0.66 ms（LL） | decode 快 11–25% |
-| 98 | 0.766–0.777 ms | 0.677–0.684 ms（HT） | unified HT 快 13–15% |
-| 128 / 8192 | 0.87 / 39.6 ms | 0.68 / 13.0 ms（HT） | unified HT |
+| shape | tok | 默认 HT | 强制 decode | decode 相对默认 |
+|---|---:|---:|---:|---:|
+| step5 | 128 | 0.7886 | **0.6899** | **−12.5%** |
+| step5 | 256 | **0.7929** | 1.2918 | **+62.9%** |
+| V4.1 topk6 | 128 | 1.1956 | **1.1413** | **−4.5%** |
+| V4.1 topk6 | 256 | **1.2380** | 1.8943 | **+53.0%** |
 
-交叉点约 **70 token/rank**（与 unified 自身的 LL→HT 阈值一致）。98 已明显越过交叉点，
-所以 `DG_MEGA_DECODE_MAX_CAP=98` 仍然偏大，默认值已设为 **64**；
-生产上若单 rank token 长期超过 70，直接 `DG_MEGA_DECODE_PHASED=0` 并换回 w6 权重。
+128 token 时 decode 仍有收益；**256 token 已明显退化**。当前自动阈值仍按用户要求默认 **256**，
+因此 256 会被默认选中。生产上若以 256 为主，应把
+`MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` 降到 **128**，或设
+`MEGAMOE_W8A8_DECODE_OPT_ENABLE=0` 换回 w6 权重。
 完整数据与日志见 `megamoe/perf_history.md`、`megamoe/decode_phased_migration_plan.md` §11。
 
 ## 附：查证索引
